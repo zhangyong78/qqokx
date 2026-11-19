@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 import copy
+from types import SimpleNamespace
 from hashlib import sha256
 from bisect import bisect_right
 from dataclasses import dataclass, field, replace
@@ -109,7 +110,7 @@ from roll_terminal_qt.kline_trade_recommendation_dialog import KlineTradeRecomme
 from okx_quant.okx_client import OkxFillHistoryItem, OkxPosition, OkxPositionHistoryItem, OkxRestClient, infer_inst_type
 from okx_quant.engine import _dynamic_two_taker_fee_offset_live
 from okx_quant.pricing import format_decimal, format_decimal_by_increment, format_decimal_fixed, snap_to_increment
-from okx_quant.ui_shell import _format_history_size_amount, _history_display_amount
+from okx_quant.ui_shell import _format_history_size_amount, _format_position_size, _history_display_amount
 from okx_quant.persistence import (
     _write_json_atomic,
     deribit_volatility_cache_file_path,
@@ -3930,6 +3931,7 @@ if QChartView is not None:
             self._show_atr = False
             self._chart_note_lines: list[str] = []
             self._workspace_lines: list[dict[str, object]] = []
+            self._account_order_position_lines: list[dict[str, object]] = []
             self._workspace_rr_items: list[dict[str, object]] = []
             self._signal_markers: list[dict[str, Any]] = []
             self._history_trade_markers: list[dict[str, Any]] = []
@@ -4048,6 +4050,10 @@ if QChartView is not None:
 
         def set_preview_line(self, preview_line: dict[str, object] | None) -> None:
             self._preview_line = dict(preview_line) if isinstance(preview_line, dict) else None
+            self.viewport().update()
+
+        def set_account_order_position_lines(self, lines: list[dict[str, object]]) -> None:
+            self._account_order_position_lines = [dict(item) for item in lines if isinstance(item, dict)]
             self.viewport().update()
 
         def set_preview_rr_item(self, preview_rr_item: dict[str, object] | None) -> None:
@@ -4549,6 +4555,7 @@ if QChartView is not None:
                 painter = QPainter(self.viewport())
                 painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
                 self._draw_latest_price_indicator(painter, plot_area)
+                self._draw_account_order_position_lines(painter, plot_area)
                 self._draw_visible_extrema(painter, plot_area)
                 self._draw_atr_overlay(painter, plot_area)
                 self._draw_volume_overlay(painter, plot_area)
@@ -4654,6 +4661,66 @@ if QChartView is not None:
                 )
             except Exception:
                 self._hide_hover_overlays()
+
+        def _draw_account_order_position_lines(self, painter: QPainter, plot_area: QRectF) -> None:
+            if not self._account_order_position_lines or self._axis_y is None:
+                return
+            symbol = self._symbol.strip().upper()
+            y_min, y_max = float(self._axis_y.min()), float(self._axis_y.max())
+            visible: list[tuple[float, dict[str, object]]] = []
+            for item in self._account_order_position_lines:
+                if str(item.get("inst_id", "") or "").strip().upper() != symbol:
+                    continue
+                try:
+                    price = float(item.get("price", 0.0) or 0.0)
+                except (TypeError, ValueError):
+                    continue
+                if not math.isfinite(price) or price <= 0 or not y_min <= price <= y_max:
+                    continue
+                visible.append((price, item))
+            if not visible:
+                return
+
+            painter.save()
+            painter.setClipRect(plot_area)
+            metrics = painter.fontMetrics()
+            badge_height = max(18.0, float(metrics.height()) + 5.0)
+            last_badge_bottom = float(plot_area.top()) - badge_height
+            for price, item in sorted(visible, key=lambda row: self._y_for_value(row[0], plot_area)):
+                color = QColor(str(item.get("color", "#16a34a") or "#16a34a"))
+                y = self._y_for_value(price, plot_area)
+                pen = QPen(color, 1.5 if item.get("kind") == "position" else 1.2)
+                pen.setCosmetic(True)
+                pen.setStyle(Qt.PenStyle.DashLine)
+                painter.setPen(pen)
+                painter.drawLine(QPointF(plot_area.left(), y), QPointF(plot_area.right(), y))
+
+                label = str(item.get("label", "") or "").strip()
+                if not label:
+                    continue
+                font = painter.font()
+                font.setPointSize(8)
+                font.setBold(item.get("kind") == "position")
+                painter.setFont(font)
+                metrics = painter.fontMetrics()
+                badge_width = min(float(metrics.horizontalAdvance(label)) + 14.0, float(plot_area.width()) * 0.55)
+                badge_y = max(float(plot_area.top()) + 2.0, min(y - badge_height / 2.0, float(plot_area.bottom()) - badge_height - 2.0))
+                if badge_y < last_badge_bottom + 2.0:
+                    badge_y = min(last_badge_bottom + 2.0, float(plot_area.bottom()) - badge_height - 2.0)
+                last_badge_bottom = badge_y + badge_height
+                badge_rect = QRectF(float(plot_area.right()) - badge_width - 4.0, badge_y, badge_width, badge_height)
+                fill = QColor("#0b1220")
+                fill.setAlpha(238)
+                painter.setPen(QPen(color, 1.0))
+                painter.setBrush(fill)
+                painter.drawRoundedRect(badge_rect, 3.0, 3.0)
+                painter.setPen(color)
+                painter.drawText(
+                    badge_rect.adjusted(6.0, 1.0, -6.0, -1.0),
+                    Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
+                    label,
+                )
+            painter.restore()
 
         def _draw_latest_price_indicator(self, painter: QPainter, plot_area: QRectF) -> None:
             """Draw a small right-axis price tag without adding a chart series."""
@@ -7415,6 +7482,9 @@ class KlineAnalysisWindow(QMainWindow):
         self._control_tabs: QTabWidget | None = None
         self._layout_context_panel: QFrame | None = None
         self._account_drawer: KlineAccountDrawer | None = None
+        self._account_chart_overlay_lines: list[dict[str, object]] = []
+        self._account_chart_realtime_snapshot: object | None = None
+        self._account_overlay_sync_timer: QTimer | None = None
         self._chart_fullscreen_button: QPushButton | None = None
         self._chart_fullscreen_enabled = False
         self._chart_fullscreen_restore_body_sizes: list[int] = []
@@ -8678,7 +8748,14 @@ class KlineAnalysisWindow(QMainWindow):
         self._trading_day_separators_check.setToolTip("显示或关闭1小时、4小时图的每日分隔线及日期标签")
         self._trading_day_separators_check.toggled.connect(self._on_trading_day_separators_toggled)
 
-        # 这三个选项使用频率较高，直接放到主工具栏；数量、本地优先等
+        self._account_price_lines_check = QCheckBox("委托/持仓价线")
+        self._account_price_lines_check.setToolTip("在匹配交易对的K线上显示当前持仓均价、未成交委托价和止盈止损触发价")
+        self._account_price_lines_check.setChecked(
+            QSettings("qqokx", "roll-terminal-qt").value("kline/account_price_lines_visible", True, type=bool)
+        )
+        self._account_price_lines_check.toggled.connect(self._on_account_price_lines_toggled)
+
+        # 这些选项使用频率较高，直接放到主工具栏；数量、本地优先等
         # 低频设置仍保留在“视图选项”菜单中，避免每次操作都要展开菜单。
         kline_display_group = QFrame()
         kline_display_group.setObjectName("ToolbarGroup")
@@ -8699,6 +8776,7 @@ class KlineAnalysisWindow(QMainWindow):
             self._secondary_average_kline_check,
             self._reverse_kline_check,
             self._trading_day_separators_check,
+            self._account_price_lines_check,
         ):
             kline_display_layout.addWidget(display_widget)
         self._primary_average_secondary_normal_check.hide()
@@ -9462,6 +9540,12 @@ class KlineAnalysisWindow(QMainWindow):
         self._chart_account_splitter.setChildrenCollapsible(False)
         self._chart_account_splitter.addWidget(chart_frame)
         self._account_drawer = KlineAccountDrawer()
+        self._account_drawer._realtime_store.snapshot_ready.connect(self._on_account_chart_snapshot_ready)
+        self._account_drawer._shared_order_store.snapshot_changed.connect(self._on_account_chart_orders_changed)
+        self._account_overlay_sync_timer = QTimer(self)
+        self._account_overlay_sync_timer.setInterval(1200)
+        self._account_overlay_sync_timer.timeout.connect(self._sync_account_overlays_from_drawer)
+        self._account_overlay_sync_timer.start()
         self._account_drawer.chase_context_provider = self._current_order_chase_context
         self._account_drawer.position_flatten_callback = getattr(self, "position_flatten_callback", None)
         self._account_drawer.action_access_provider = lambda: self._ensure_profile_access(self._active_profile_name())
@@ -11326,13 +11410,252 @@ class KlineAnalysisWindow(QMainWindow):
     def _sync_account_drawer_context(self, *, refresh_if_visible: bool = True) -> None:
         if self._account_drawer is None:
             return
+        profile_name = self._active_profile_name()
+        environment = self._active_environment()
         self._account_drawer.set_context(
             runtime=self._runtime,
-            profile_name=self._active_profile_name(),
-            environment=self._active_environment(),
+            profile_name=profile_name,
+            environment=environment,
             symbol=self._selected_symbol(),
             refresh_if_visible=refresh_if_visible,
         )
+        snapshot = self._account_drawer._realtime_store.snapshot_for(
+            profile_name=profile_name,
+            environment=environment,
+        )
+        self._account_chart_realtime_snapshot = snapshot
+        shared_orders = self._account_drawer._shared_order_store.snapshot_for(
+            profile_name=profile_name,
+            environment=environment,
+        )
+        self._replace_account_chart_overlays(snapshot, orders_override=shared_orders.current_order_items)
+
+    @Slot(object)
+    def _on_account_chart_snapshot_ready(self, snapshot: object) -> None:
+        if not self._account_snapshot_matches_active_context(snapshot):
+            return
+        self._account_chart_realtime_snapshot = snapshot
+        orders = ()
+        if self._account_drawer is not None:
+            shared = self._account_drawer._shared_order_store.snapshot_for(
+                profile_name=self._active_profile_name(),
+                environment=self._active_environment(),
+            )
+            orders = shared.current_order_items
+        self._replace_account_chart_overlays(snapshot, orders_override=orders)
+
+    @Slot(str, str, object)
+    def _on_account_chart_orders_changed(self, profile_name: str, environment: str, snapshot: object) -> None:
+        if (
+            profile_name.strip() != self._active_profile_name().strip()
+            or environment.strip().lower() != self._active_environment().strip().lower()
+        ):
+            return
+        self._replace_account_chart_overlays(
+            self._account_chart_realtime_snapshot,
+            orders_override=getattr(snapshot, "current_order_items", ()),
+        )
+
+    @Slot()
+    def _sync_account_overlays_from_drawer(self) -> None:
+        drawer = self._account_drawer
+        if drawer is None:
+            return
+        profile_name = self._active_profile_name().strip()
+        environment = self._active_environment().strip()
+        if (
+            not profile_name
+            or drawer._profile_name.strip() != profile_name
+            or drawer._environment.strip().lower() != environment.lower()
+        ):
+            if self._account_chart_overlay_lines:
+                self._replace_account_chart_overlays(None)
+            return
+        account_snapshot = drawer._snapshot
+        chart_snapshot = SimpleNamespace(
+            profile_name=profile_name,
+            environment=environment,
+            positions=tuple(account_snapshot.positions),
+            orders=tuple(account_snapshot.orders),
+            position_instruments=dict(account_snapshot.position_instruments or {}),
+        )
+        self._account_chart_realtime_snapshot = chart_snapshot
+        self._replace_account_chart_overlays(
+            chart_snapshot,
+            orders_override=account_snapshot.orders,
+        )
+
+    def _account_snapshot_matches_active_context(self, snapshot: object) -> bool:
+        if snapshot is None:
+            return False
+        return (
+            str(getattr(snapshot, "profile_name", "") or "").strip() == self._active_profile_name().strip()
+            and str(getattr(snapshot, "environment", "") or "").strip().lower()
+            == self._active_environment().strip().lower()
+            and bool(self._active_profile_name().strip())
+        )
+
+    @staticmethod
+    def _account_chart_number(value: object) -> str:
+        try:
+            number = Decimal(str(value))
+        except Exception:
+            return ""
+        if not number.is_finite():
+            return ""
+        text = format(number, "f")
+        if "." in text:
+            text = text.rstrip("0").rstrip(".")
+        return text or "0"
+
+    def _replace_account_chart_overlays(
+        self,
+        snapshot: object | None,
+        *,
+        orders_override: object | None = None,
+    ) -> None:
+        lines: list[dict[str, object]] = []
+        if self._account_snapshot_matches_active_context(snapshot):
+            seen: set[tuple[str, str, str]] = set()
+
+            def add_line(inst_id: object, price: object, label: str, color: str, kind: str) -> None:
+                instrument = str(inst_id or "").strip().upper()
+                try:
+                    numeric_price = float(price)
+                except (TypeError, ValueError):
+                    return
+                if not instrument or not math.isfinite(numeric_price) or numeric_price <= 0:
+                    return
+                key = (instrument, format(numeric_price, ".12g"), label)
+                if key in seen:
+                    return
+                seen.add(key)
+                lines.append({"inst_id": instrument, "price": numeric_price, "label": label, "color": color, "kind": kind})
+
+            for position in getattr(snapshot, "positions", ()) or ():
+                inst_id = getattr(position, "inst_id", "")
+                raw = getattr(position, "raw", {})
+                raw = raw if isinstance(raw, dict) else {}
+                avg_price = getattr(position, "avg_price", None) or raw.get("avgPx")
+                amount = getattr(position, "position", None) or raw.get("pos")
+                try:
+                    amount_decimal = Decimal(str(amount))
+                except Exception:
+                    amount_decimal = Decimal("0")
+                if avg_price is None or amount_decimal == 0:
+                    continue
+                pos_side = str(getattr(position, "pos_side", "") or raw.get("posSide") or "").strip().lower()
+                is_short = pos_side == "short" or (pos_side not in {"long", "short"} and amount_decimal < 0)
+                color = "#f87171" if is_short else "#4ade80"
+                position_instruments = getattr(snapshot, "position_instruments", {})
+                try:
+                    quantity = _format_position_size(position, position_instruments if isinstance(position_instruments, dict) else {})
+                except Exception:
+                    quantity = "-"
+                if not quantity or quantity == "-":
+                    quantity = f"{self._account_chart_number(abs(amount_decimal))}张"
+                label = f"持仓 {quantity} · 均价 {self._account_chart_number(avg_price)}"
+                upl = getattr(position, "unrealized_pnl", None)
+                if upl is not None:
+                    label += f" · 浮盈 {self._account_chart_number(upl)}"
+                add_line(inst_id, avg_price, label, color, "position")
+                for raw_keys, title, protection_color in (
+                    (("tpTriggerPx", "takeProfitTriggerPrice"), "止盈", "#16a34a"),
+                    (("slTriggerPx", "stopLossTriggerPrice"), "止损", "#ef4444"),
+                ):
+                    protection_price = next((raw.get(key) for key in raw_keys if raw.get(key) not in (None, "", "0", 0)), None)
+                    if protection_price is not None:
+                        add_line(
+                            inst_id,
+                            protection_price,
+                            f"{title}触发 {quantity} @ {self._account_chart_number(protection_price)}",
+                            protection_color,
+                            "order",
+                        )
+
+            order_items = orders_override if orders_override is not None else getattr(snapshot, "orders", ())
+            for order in order_items or ():
+                state = str(getattr(order, "state", "") or "").strip().lower()
+                if state and state not in {"live", "partially_filled", "partially-filled", "pending", "effective"}:
+                    continue
+                raw = getattr(order, "raw", {})
+                raw = raw if isinstance(raw, dict) else {}
+                inst_id = getattr(order, "inst_id", "")
+                side = str(getattr(order, "side", "") or raw.get("side") or "").strip().lower()
+                color = "#4ade80" if side == "buy" else "#f87171" if side == "sell" else "#60a5fa"
+                size = getattr(order, "size", None)
+                filled = getattr(order, "filled_size", None)
+                try:
+                    remaining = max(Decimal("0"), Decimal(str(size or 0)) - Decimal(str(filled or 0)))
+                except Exception:
+                    remaining = Decimal("0")
+                quantity = self._account_chart_number(remaining or size)
+                side_label = "买入" if side == "buy" else "卖出" if side == "sell" else "委托"
+                trigger = raw.get("triggerPx") or raw.get("triggerPrice") or getattr(order, "trigger_price", None)
+                limit_price = getattr(order, "price", None) or raw.get("px") or raw.get("orderPx")
+                line_price = trigger if trigger not in (None, "", "0", 0) else limit_price
+                if line_price not in (None, "", "0", 0):
+                    line_kind = "条件委托" if trigger not in (None, "", "0", 0) else "委托"
+                    label = f"{side_label}{line_kind} {quantity} @ {self._account_chart_number(line_price)}"
+                    add_line(inst_id, line_price, label, color, "order")
+
+                protection_records = [raw]
+                attached = raw.get("attachAlgoOrds")
+                if isinstance(attached, list):
+                    protection_records.extend(item for item in attached if isinstance(item, dict))
+                for prefix, title, protection_color, attr_name in (
+                    ("tp", "止盈", "#4ade80", "take_profit_trigger_price"),
+                    ("sl", "止损", "#f87171", "stop_loss_trigger_price"),
+                ):
+                    direct_price = getattr(order, attr_name, None)
+                    if direct_price not in (None, "", "0", 0):
+                        add_line(
+                            inst_id,
+                            direct_price,
+                            f"{title}触发 {quantity} @ {self._account_chart_number(direct_price)}",
+                            protection_color,
+                            "order",
+                        )
+                for protection_record in protection_records:
+                    for prefix, title, protection_color in (("tp", "止盈", "#4ade80"), ("sl", "止损", "#f87171")):
+                        protection_price = (
+                            protection_record.get(f"{prefix}TriggerPx")
+                            or protection_record.get(f"{prefix}TriggerPrice")
+                        )
+                        if protection_price not in (None, "", "0", 0):
+                            add_line(
+                                inst_id,
+                                protection_price,
+                                f"{title}触发 {quantity} @ {self._account_chart_number(protection_price)}",
+                                protection_color,
+                                "order",
+                            )
+
+        if lines == self._account_chart_overlay_lines:
+            return
+        self._account_chart_overlay_lines = lines
+        self._sync_account_chart_price_lines()
+
+    @Slot(bool)
+    def _on_account_price_lines_toggled(self, visible: bool) -> None:
+        QSettings("qqokx", "roll-terminal-qt").setValue("kline/account_price_lines_visible", bool(visible))
+        self._sync_account_chart_price_lines()
+
+    def _sync_account_chart_price_lines(self) -> None:
+        visible = bool(getattr(self, "_account_price_lines_check", None) and self._account_price_lines_check.isChecked())
+        lines = self._account_chart_overlay_lines if visible else []
+        if not self._use_native_chart and self._web is not None:
+            symbol = self._selected_symbol().strip().upper()
+            chart_lines = [item for item in lines if str(item.get("inst_id", "") or "").strip().upper() == symbol]
+            self._run_js(f"window.syncAccountOrderPriceLines({json.dumps(chart_lines)});")
+        for view in (
+            self._native_chart_view,
+            self._secondary_native_chart_view,
+            self._tertiary_native_chart_view,
+            self._quaternary_native_chart_view,
+        ):
+            if isinstance(view, InteractiveKlineChartView):
+                view.set_account_order_position_lines(lines)
 
     def set_position_flatten_callback(self, callback) -> None:
         self.position_flatten_callback = callback
@@ -12978,6 +13301,7 @@ class KlineAnalysisWindow(QMainWindow):
         }
         try:
             self._run_js(f"window.applyChartData({json.dumps(payload_map)});")
+            self._sync_account_chart_price_lines()
         except Exception as exc:
             self._set_status(f"图表渲染异常：{exc}")
 
@@ -19036,6 +19360,7 @@ class KlineAnalysisWindow(QMainWindow):
                 let volumeSeries = null;
                 let atrSeries = null;
                 let latestPriceLine = null;
+                let accountOrderPriceLines = [];
                 let trendByTime = {};
                 let signalByTime = {};
                 let currentCandles = [];
@@ -19202,6 +19527,27 @@ class KlineAnalysisWindow(QMainWindow):
                     axisLabelVisible: true,
                     title: '最新',
                   });
+                }
+
+                function syncAccountOrderPriceLines(items) {
+                  if (!candlestickSeries) return;
+                  for (const line of accountOrderPriceLines) {
+                    try { candlestickSeries.removePriceLine(line); } catch (_) {}
+                  }
+                  accountOrderPriceLines = [];
+                  for (const item of Array.isArray(items) ? items : []) {
+                    const price = Number(item?.price);
+                    if (!Number.isFinite(price) || price <= 0) continue;
+                    const isPosition = item?.kind === 'position';
+                    accountOrderPriceLines.push(candlestickSeries.createPriceLine({
+                      price,
+                      color: typeof item?.color === 'string' ? item.color : '#16a34a',
+                      lineWidth: isPosition ? 2 : 1,
+                      lineStyle: 2,
+                      axisLabelVisible: true,
+                      title: String(item?.label || ''),
+                    }));
+                  }
                 }
 
                 function syncChannelSeries(channels, candles) {
