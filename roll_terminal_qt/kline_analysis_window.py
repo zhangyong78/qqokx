@@ -110,7 +110,13 @@ from roll_terminal_qt.kline_trade_recommendation_dialog import KlineTradeRecomme
 from okx_quant.okx_client import OkxFillHistoryItem, OkxPosition, OkxPositionHistoryItem, OkxRestClient, infer_inst_type
 from okx_quant.engine import _dynamic_two_taker_fee_offset_live
 from okx_quant.pricing import format_decimal, format_decimal_by_increment, format_decimal_fixed, snap_to_increment
-from okx_quant.ui_shell import _format_history_size_amount, _format_position_size, _history_display_amount
+from okx_quant.ui_shell import (
+    _format_history_size_amount,
+    _format_position_size,
+    _history_display_amount,
+    _infer_upl_currency,
+    _pnl_display_places,
+)
 from okx_quant.persistence import (
     _write_json_atomic,
     deribit_volatility_cache_file_path,
@@ -3902,6 +3908,7 @@ if QChartView is not None:
         chartPointerPressed = Signal(float, float)
         chartPointerMoved = Signal(float, float)
         chartPointerReleased = Signal(float, float)
+        accountProtectionLineDropped = Signal(object, float)
 
         def __init__(self, chart: QChart, parent: QWidget | None = None) -> None:
             super().__init__(chart, parent)
@@ -3932,6 +3939,9 @@ if QChartView is not None:
             self._chart_note_lines: list[str] = []
             self._workspace_lines: list[dict[str, object]] = []
             self._account_order_position_lines: list[dict[str, object]] = []
+            self._dragging_account_protection_line: dict[str, object] | None = None
+            self._dragging_account_protection_price: float | None = None
+            self._account_protection_line_dragged = False
             self._workspace_rr_items: list[dict[str, object]] = []
             self._signal_markers: list[dict[str, Any]] = []
             self._history_trade_markers: list[dict[str, Any]] = []
@@ -4055,6 +4065,51 @@ if QChartView is not None:
         def set_account_order_position_lines(self, lines: list[dict[str, object]]) -> None:
             self._account_order_position_lines = [dict(item) for item in lines if isinstance(item, dict)]
             self.viewport().update()
+
+        def _account_protection_line_at(self, position: QPointF, plot_area: QRectF) -> dict[str, object] | None:
+            symbol = self._symbol.strip().upper()
+            candidates = []
+            for item in self._account_order_position_lines:
+                if not item.get("editable_field") or not item.get("order_item"):
+                    continue
+                if str(item.get("inst_id", "") or "").strip().upper() != symbol:
+                    continue
+                try:
+                    y = self._y_for_value(float(item.get("price", 0.0) or 0.0), plot_area)
+                except (TypeError, ValueError):
+                    continue
+                distance = abs(float(position.y()) - y)
+                if distance <= 9.0:
+                    candidates.append((distance, item))
+            return min(candidates, key=lambda row: row[0])[1] if candidates else None
+
+        def _is_dragging_account_protection_line(self, item: dict[str, object]) -> bool:
+            active = self._dragging_account_protection_line
+            if active is None:
+                return False
+            if item is active:
+                return True
+            active_order = active.get("order_item")
+            item_order = item.get("order_item")
+            if active_order is None or item_order is None:
+                return False
+            source_kind = str(getattr(active_order, "source_kind", "") or "").strip().lower()
+            active_reference = (
+                getattr(active_order, "algo_id", None) or getattr(active_order, "algo_client_order_id", None)
+                if source_kind == "algo"
+                else getattr(active_order, "order_id", None) or getattr(active_order, "client_order_id", None)
+            )
+            item_reference = (
+                getattr(item_order, "algo_id", None) or getattr(item_order, "algo_client_order_id", None)
+                if source_kind == "algo"
+                else getattr(item_order, "order_id", None) or getattr(item_order, "client_order_id", None)
+            )
+            return bool(
+                active_reference
+                and active_reference == item_reference
+                and active.get("editable_field") == item.get("editable_field")
+                and str(active.get("inst_id", "") or "").upper() == str(item.get("inst_id", "") or "").upper()
+            )
 
         def set_preview_rr_item(self, preview_rr_item: dict[str, object] | None) -> None:
             self._preview_rr_item = dict(preview_rr_item) if isinstance(preview_rr_item, dict) else None
@@ -4402,6 +4457,17 @@ if QChartView is not None:
             plot_area = self.chart().plotArea()
             if event.button() == Qt.MouseButton.LeftButton and plot_area.contains(event.position()):
                 self.chartActivated.emit()
+                protection_line = self._account_protection_line_at(event.position(), plot_area)
+                if protection_line is not None:
+                    self._dragging_account_protection_line = protection_line
+                    self._dragging_account_protection_price = float(protection_line.get("price", 0.0) or 0.0)
+                    self._account_protection_line_dragged = False
+                    self._press_pos = QPointF(event.position())
+                    self._pan_anchor_x = None
+                    self._right_padding_drag = None
+                    self.viewport().setCursor(Qt.CursorShape.SizeVerCursor)
+                    event.accept()
+                    return
                 self._press_pos = QPointF(event.position())
                 self._last_pointer_pos = QPointF(event.position())
                 if self._is_right_padding_position(float(event.position().x()), plot_area):
@@ -4424,6 +4490,19 @@ if QChartView is not None:
                 event.accept()
                 return
             plot_area = self.chart().plotArea()
+            if self._dragging_account_protection_line is not None and event.buttons() & Qt.MouseButton.LeftButton:
+                if self._press_pos is not None and abs(float(event.position().y()) - float(self._press_pos.y())) >= 3.0:
+                    self._account_protection_line_dragged = True
+                self._dragging_account_protection_price = self._value_for_y(float(event.position().y()), plot_area)
+                self.viewport().update()
+                event.accept()
+                return
+            if plot_area.contains(event.position()) and not (event.buttons() & Qt.MouseButton.LeftButton):
+                self.viewport().setCursor(
+                    Qt.CursorShape.SizeVerCursor
+                    if self._account_protection_line_at(event.position(), plot_area) is not None
+                    else Qt.CursorShape.ArrowCursor
+                )
             if plot_area.contains(event.position()) and self._right_padding_drag is None:
                 self._last_pointer_pos = QPointF(event.position())
                 point = self.chart().mapToValue(event.position())
@@ -4498,6 +4577,19 @@ if QChartView is not None:
                 event.accept()
                 return
             plot_area = self.chart().plotArea()
+            if event.button() == Qt.MouseButton.LeftButton and self._dragging_account_protection_line is not None:
+                line = self._dragging_account_protection_line
+                price = self._dragging_account_protection_price
+                if self._account_protection_line_dragged and price is not None and math.isfinite(price) and price > 0:
+                    self.accountProtectionLineDropped.emit(line, float(price))
+                self._dragging_account_protection_line = None
+                self._dragging_account_protection_price = None
+                self._account_protection_line_dragged = False
+                self._press_pos = None
+                self.viewport().setCursor(Qt.CursorShape.ArrowCursor)
+                self.viewport().update()
+                event.accept()
+                return
             was_padding_drag = self._right_padding_drag is not None
             if event.button() == Qt.MouseButton.LeftButton:
                 self._last_pointer_pos = QPointF(event.position())
@@ -4672,7 +4764,11 @@ if QChartView is not None:
                 if str(item.get("inst_id", "") or "").strip().upper() != symbol:
                     continue
                 try:
-                    price = float(item.get("price", 0.0) or 0.0)
+                    price = float(
+                        self._dragging_account_protection_price
+                        if self._is_dragging_account_protection_line(item) and self._dragging_account_protection_price is not None
+                        else item.get("price", 0.0) or 0.0
+                    )
                 except (TypeError, ValueError):
                     continue
                 if not math.isfinite(price) or price <= 0 or not y_min <= price <= y_max:
@@ -11508,6 +11604,16 @@ class KlineAnalysisWindow(QMainWindow):
             text = text.rstrip("0").rstrip(".")
         return text or "0"
 
+    @staticmethod
+    def _format_account_chart_pnl(value: object, currency: object) -> str:
+        try:
+            number = Decimal(str(value))
+        except Exception:
+            return ""
+        if not number.is_finite():
+            return ""
+        return format_decimal_fixed(number, _pnl_display_places(currency))
+
     def _replace_account_chart_overlays(
         self,
         snapshot: object | None,
@@ -11516,9 +11622,18 @@ class KlineAnalysisWindow(QMainWindow):
     ) -> None:
         lines: list[dict[str, object]] = []
         if self._account_snapshot_matches_active_context(snapshot):
-            seen: set[tuple[str, str, str]] = set()
+            seen: set[tuple[str, str, str, str, str]] = set()
 
-            def add_line(inst_id: object, price: object, label: str, color: str, kind: str) -> None:
+            def add_line(
+                inst_id: object,
+                price: object,
+                label: str,
+                color: str,
+                kind: str,
+                *,
+                editable_field: str | None = None,
+                order_item: object | None = None,
+            ) -> None:
                 instrument = str(inst_id or "").strip().upper()
                 try:
                     numeric_price = float(price)
@@ -11526,11 +11641,32 @@ class KlineAnalysisWindow(QMainWindow):
                     return
                 if not instrument or not math.isfinite(numeric_price) or numeric_price <= 0:
                     return
-                key = (instrument, format(numeric_price, ".12g"), label)
+                source_kind = str(getattr(order_item, "source_kind", "") or "").strip().lower() if order_item is not None else ""
+                source_id = ""
+                if order_item is not None:
+                    source_id = str(
+                        (getattr(order_item, "algo_id", None) or getattr(order_item, "algo_client_order_id", None))
+                        if source_kind == "algo"
+                        else (getattr(order_item, "order_id", None) or getattr(order_item, "client_order_id", None))
+                        or ""
+                    )
+                key = (instrument, format(numeric_price, ".12g"), label, str(editable_field or ""), f"{source_kind}:{source_id}")
                 if key in seen:
                     return
                 seen.add(key)
-                lines.append({"inst_id": instrument, "price": numeric_price, "label": label, "color": color, "kind": kind})
+                line = {"inst_id": instrument, "price": numeric_price, "label": label, "color": color, "kind": kind}
+                if editable_field and order_item is not None:
+                    source_kind = str(getattr(order_item, "source_kind", "") or "").strip().lower()
+                    has_reference = bool(
+                        (source_kind == "algo" and (getattr(order_item, "algo_id", None) or getattr(order_item, "algo_client_order_id", None)))
+                        or (source_kind != "algo" and (getattr(order_item, "order_id", None) or getattr(order_item, "client_order_id", None)))
+                    )
+                    if has_reference:
+                        line["editable_field"] = editable_field
+                        line["order_item"] = order_item
+                        line["profile_name"] = str(getattr(snapshot, "profile_name", "") or "").strip()
+                        line["environment"] = str(getattr(snapshot, "environment", "") or "").strip().lower()
+                lines.append(line)
 
             for position in getattr(snapshot, "positions", ()) or ():
                 inst_id = getattr(position, "inst_id", "")
@@ -11557,7 +11693,10 @@ class KlineAnalysisWindow(QMainWindow):
                 label = f"持仓 {quantity} · 均价 {self._account_chart_number(avg_price)}"
                 upl = getattr(position, "unrealized_pnl", None)
                 if upl is not None:
-                    label += f" · 浮盈 {self._account_chart_number(upl)}"
+                    pnl_currency = _infer_upl_currency(position)
+                    pnl_text = self._format_account_chart_pnl(upl, pnl_currency)
+                    if pnl_text:
+                        label += f" · 浮盈 {pnl_text} {pnl_currency}" if pnl_currency else f" · 浮盈 {pnl_text}"
                 add_line(inst_id, avg_price, label, color, "position")
                 for raw_keys, title, protection_color in (
                     (("tpTriggerPx", "takeProfitTriggerPrice"), "止盈", "#16a34a"),
@@ -11568,12 +11707,121 @@ class KlineAnalysisWindow(QMainWindow):
                         add_line(
                             inst_id,
                             protection_price,
-                            f"{title}触发 {quantity} @ {self._account_chart_number(protection_price)}",
+                            f"{title}触发（持仓）{quantity} @ {self._account_chart_number(protection_price)}",
                             protection_color,
                             "order",
                         )
 
             order_items = orders_override if orders_override is not None else getattr(snapshot, "orders", ())
+
+            def estimated_position_pnl(order: object, trigger_price: object) -> tuple[Decimal, str] | None:
+                """Estimate the account PnL at trigger using the matching live position."""
+                try:
+                    trigger = Decimal(str(trigger_price))
+                except Exception:
+                    return None
+                if not trigger.is_finite() or trigger <= 0:
+                    return None
+                inst_id = str(getattr(order, "inst_id", "") or "").strip().upper()
+                order_side = str(getattr(order, "side", "") or "").strip().lower()
+                order_pos_side = str(getattr(order, "pos_side", "") or "").strip().lower()
+                order_raw = getattr(order, "raw", {})
+                order_raw = order_raw if isinstance(order_raw, dict) else {}
+                attached_protection = bool(order_raw.get("attachAlgoOrds"))
+                closes_position = bool(getattr(order, "reduce_only", False)) or (
+                    str(getattr(order, "source_kind", "") or "").strip().lower() == "algo"
+                )
+                candidates = []
+                for position in getattr(snapshot, "positions", ()) or ():
+                    if str(getattr(position, "inst_id", "") or "").strip().upper() != inst_id:
+                        continue
+                    try:
+                        contracts = abs(Decimal(str(getattr(position, "position", 0) or 0)))
+                        entry = Decimal(str(getattr(position, "avg_price", None) or getattr(position, "raw", {}).get("avgPx")))
+                    except Exception:
+                        continue
+                    if contracts <= 0 or entry <= 0 or not entry.is_finite():
+                        continue
+                    raw_position = getattr(position, "raw", {})
+                    raw_position = raw_position if isinstance(raw_position, dict) else {}
+                    position_side = str(getattr(position, "pos_side", "") or raw_position.get("posSide") or "").strip().lower()
+                    if position_side not in {"long", "short"}:
+                        signed_position = Decimal(str(getattr(position, "position", 0) or 0))
+                        position_side = "long" if signed_position > 0 else "short"
+                    if order_pos_side in {"long", "short"} and position_side != order_pos_side:
+                        continue
+                    if order_pos_side not in {"long", "short"} and order_side in {"buy", "sell"}:
+                        if closes_position:
+                            expected_side = "long" if order_side == "sell" else "short"
+                        elif attached_protection:
+                            expected_side = "long" if order_side == "buy" else "short"
+                        else:
+                            expected_side = "long" if order_side == "buy" else "short"
+                        if position_side != expected_side:
+                            continue
+                    candidates.append((position, contracts, entry, position_side))
+                if len(candidates) != 1:
+                    return None
+                position, contracts, entry, position_side = candidates[0]
+                instrument_map = getattr(snapshot, "position_instruments", {})
+                instrument = instrument_map.get(inst_id) if isinstance(instrument_map, dict) else None
+                instrument = instrument or self._instrument_for_symbol(inst_id)
+                instrument_type = str(getattr(position, "inst_type", "") or getattr(instrument, "inst_type", "") or "").upper()
+                direction = Decimal("1") if position_side == "long" else Decimal("-1")
+                raw_pnl: Decimal
+                if instrument_type == "OPTION":
+                    # OKX option premium and option-position PnL are settled in the margin currency.
+                    raw_pnl = direction * (trigger - entry) * contracts
+                    currency = str(getattr(position, "margin_ccy", "") or "").strip().upper()
+                    if not currency:
+                        currency = inst_id.split("-", 1)[0]
+                elif instrument_type == "SPOT":
+                    raw_pnl = direction * (trigger - entry) * contracts
+                    currency = inst_id.split("-")[1] if "-" in inst_id else ""
+                else:
+                    try:
+                        contract_value = Decimal(str(getattr(instrument, "ct_val", None)))
+                        multiplier_raw = getattr(instrument, "ct_mult", None)
+                        multiplier = Decimal(str(multiplier_raw)) if multiplier_raw not in (None, "") else Decimal("1")
+                    except Exception:
+                        return None
+                    if contract_value <= 0 or multiplier <= 0:
+                        return None
+                    contract_currency = str(getattr(instrument, "ct_val_ccy", "") or "").strip().upper()
+                    parts = inst_id.split("-")
+                    base_currency = parts[0] if parts else ""
+                    quote_currency = parts[1] if len(parts) > 1 else ""
+                    if contract_currency == base_currency:
+                        raw_pnl = direction * (trigger - entry) * contracts * contract_value * multiplier
+                        currency = quote_currency
+                    elif quote_currency == "USD" and contract_currency == "USD":
+                        raw_pnl = direction * contracts * contract_value * multiplier * (Decimal("1") / entry - Decimal("1") / trigger)
+                        currency = base_currency
+                    elif contract_currency == quote_currency and quote_currency in {"USDT", "USDC"}:
+                        raw_pnl = direction * contracts * contract_value * multiplier * (trigger - entry) / entry
+                        currency = quote_currency
+                    else:
+                        return None
+                realized = getattr(position, "realized_pnl", None)
+                if realized is not None:
+                    try:
+                        realized_value = Decimal(str(realized))
+                        if realized_value.is_finite():
+                            raw_pnl += realized_value
+                    except Exception:
+                        pass
+                return raw_pnl, currency
+
+            def protection_label(order: object, title: str, quantity: str, price: object) -> str:
+                label = f"{title}触发 {quantity} @ {self._account_chart_number(price)}"
+                estimate = estimated_position_pnl(order, price)
+                if estimate is not None:
+                    pnl, currency = estimate
+                    pnl_text = self._format_account_chart_pnl(pnl, currency)
+                    if pnl_text:
+                        label += f" · 预估 {pnl_text} {currency}" if currency else f" · 预估 {pnl_text}"
+                return label
+
             for order in order_items or ():
                 state = str(getattr(order, "state", "") or "").strip().lower()
                 if state and state not in {"live", "partially_filled", "partially-filled", "pending", "effective"}:
@@ -11612,9 +11860,11 @@ class KlineAnalysisWindow(QMainWindow):
                         add_line(
                             inst_id,
                             direct_price,
-                            f"{title}触发 {quantity} @ {self._account_chart_number(direct_price)}",
+                            protection_label(order, title, quantity, direct_price),
                             protection_color,
                             "order",
+                            editable_field=attr_name,
+                            order_item=order,
                         )
                 for protection_record in protection_records:
                     for prefix, title, protection_color in (("tp", "止盈", "#4ade80"), ("sl", "止损", "#f87171")):
@@ -11626,9 +11876,11 @@ class KlineAnalysisWindow(QMainWindow):
                             add_line(
                                 inst_id,
                                 protection_price,
-                                f"{title}触发 {quantity} @ {self._account_chart_number(protection_price)}",
+                                protection_label(order, title, quantity, protection_price),
                                 protection_color,
                                 "order",
+                                editable_field="take_profit_trigger_price" if prefix == "tp" else "stop_loss_trigger_price",
+                                order_item=order,
                             )
 
         if lines == self._account_chart_overlay_lines:
@@ -11646,7 +11898,11 @@ class KlineAnalysisWindow(QMainWindow):
         lines = self._account_chart_overlay_lines if visible else []
         if not self._use_native_chart and self._web is not None:
             symbol = self._selected_symbol().strip().upper()
-            chart_lines = [item for item in lines if str(item.get("inst_id", "") or "").strip().upper() == symbol]
+            chart_lines = [
+                {key: value for key, value in item.items() if key not in {"order_item", "editable_field"}}
+                for item in lines
+                if str(item.get("inst_id", "") or "").strip().upper() == symbol
+            ]
             self._run_js(f"window.syncAccountOrderPriceLines({json.dumps(chart_lines)});")
         for view in (
             self._native_chart_view,
@@ -11656,6 +11912,102 @@ class KlineAnalysisWindow(QMainWindow):
         ):
             if isinstance(view, InteractiveKlineChartView):
                 view.set_account_order_position_lines(lines)
+
+    @Slot(object, float)
+    def _on_account_protection_line_dropped(self, line: object, raw_price: float) -> None:
+        if not isinstance(line, dict):
+            return
+        field_name = str(line.get("editable_field", "") or "").strip()
+        if field_name not in {"take_profit_trigger_price", "stop_loss_trigger_price"}:
+            return
+        item = line.get("order_item")
+        if item is None:
+            return
+        drawer = self._account_drawer
+        actions = getattr(drawer, "_order_actions", None) if drawer is not None else None
+        if actions is None or actions.busy or actions.closing:
+            QMessageBox.information(self, "修改止盈止损", "委托操作正在处理中，请稍后再试。")
+            return
+        try:
+            profile_name = self._active_profile_name().strip()
+            if not profile_name or not self._ensure_profile_access(profile_name):
+                raise ValueError("请先解锁当前 API 配置")
+            if str(line.get("profile_name", "") or "").strip() != profile_name:
+                raise ValueError("该委托来自之前的 API 配置，请刷新账户后重试")
+            if str(line.get("environment", "") or "").strip().lower() != self._active_environment().strip().lower():
+                raise ValueError("该委托来自之前的交易环境，请刷新账户后重试")
+            if self._runtime is None:
+                raise ValueError("当前 API 配置未连接")
+            runtime = actions.runtime_provider()
+            if runtime is None:
+                raise ValueError("持仓面板账户尚未就绪，请刷新账户后再试")
+            runtime_profile = str(
+                getattr(runtime, "credential_profile_name", "")
+                or getattr(getattr(runtime, "credentials", None), "profile_name", "")
+                or ""
+            ).strip()
+            if runtime_profile and runtime_profile != profile_name:
+                raise ValueError("图表与持仓面板的 API 配置不一致，请刷新后重试")
+            runtime_fingerprint = _api_key_fingerprint(runtime)
+            if not runtime_fingerprint or runtime_fingerprint != _api_key_fingerprint(self._runtime):
+                raise ValueError("图表与持仓面板的 API 密钥不一致，请刷新后重试")
+            if str(getattr(runtime, "environment", "") or "").strip().lower() != self._active_environment().strip().lower():
+                raise ValueError("图表与持仓面板的交易环境不一致，请刷新后重试")
+            instrument_id = str(getattr(item, "inst_id", "") or "").strip().upper()
+            if not instrument_id or instrument_id != str(line.get("inst_id", "") or "").strip().upper():
+                raise ValueError("委托合约与图表标记不一致，请刷新后重试")
+            source_kind = str(getattr(item, "source_kind", "") or "").strip().lower()
+            if source_kind == "algo":
+                order_reference = getattr(item, "algo_id", None) or getattr(item, "algo_client_order_id", None)
+                order_type_label = "条件/算法委托"
+            else:
+                order_reference = getattr(item, "order_id", None) or getattr(item, "client_order_id", None)
+                order_type_label = "普通委托"
+            if not order_reference:
+                raise ValueError("委托缺少可核对的交易所 ID，无法安全改单")
+            instrument = self._instrument_for_symbol(instrument_id)
+            tick_size = getattr(instrument, "tick_size", None)
+            tick = Decimal(str(tick_size)) if tick_size is not None else Decimal("0")
+            if not tick.is_finite() or tick <= 0:
+                raise ValueError("无法读取该合约的最小变动价位，请先刷新合约信息")
+            proposed = Decimal(str(raw_price))
+            if not proposed.is_finite() or proposed <= 0:
+                raise ValueError("新触发价无效")
+            new_price = snap_to_increment(proposed, tick, "nearest")
+            old_price = Decimal(str(line.get("price", "0")))
+            if new_price == old_price:
+                return
+            price_title = "止盈触发价" if field_name == "take_profit_trigger_price" else "止损触发价"
+            price_text = format_decimal(new_price)
+            old_text = format_decimal(old_price)
+            prompt = (
+                f"合约：{instrument_id}\n委托类型：{order_type_label}\n委托 ID：{order_reference}\n"
+                f"修改项目：{price_title}\n原价格：{old_text}\n新价格：{price_text}\n\n确认向交易所提交改单吗？"
+            )
+            if QMessageBox.question(
+                self,
+                "确认修改止盈止损",
+                prompt,
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            ) != QMessageBox.StandardButton.Yes:
+                return
+            from okx_quant.manual_order_protection import amend_protection
+
+            actions.busy = True
+            actions._run(
+                lambda client: amend_protection(
+                    client,
+                    runtime,
+                    item,
+                    new_price if field_name == "take_profit_trigger_price" else None,
+                    new_price if field_name == "stop_loss_trigger_price" else None,
+                ),
+                lambda result: actions._amended(runtime, result),
+                actions._error,
+            )
+        except Exception as exc:
+            QMessageBox.warning(self, "修改止盈止损", str(exc))
 
     def set_position_flatten_callback(self, callback) -> None:
         self.position_flatten_callback = callback
@@ -13624,6 +13976,7 @@ class KlineAnalysisWindow(QMainWindow):
         chart.setTitle(title)
         if InteractiveKlineChartView is not None:
             view: QChartView = InteractiveKlineChartView(chart)
+            view.accountProtectionLineDropped.connect(self._on_account_protection_line_dropped)  # type: ignore[attr-defined]
             if allow_draw_clicks:
                 view.chartPointClicked.connect(self._on_native_chart_clicked)  # type: ignore[attr-defined]
                 view.drawToolCancelled.connect(self._cancel_draw_tool_from_chart)  # type: ignore[attr-defined]
