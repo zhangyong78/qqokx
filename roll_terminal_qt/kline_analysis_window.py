@@ -69,6 +69,7 @@ from PySide6.QtWidgets import (
 )
 
 from okx_quant.candle_cache import load_candle_cache, merge_candles, replace_candle_cache, save_candle_cache
+from okx_quant.candle_store import get_candles
 from okx_quant.candle_continuity import bar_step_ms, find_candle_gaps_half_open_range
 from okx_quant.analysis import ChannelDetectionConfig
 from okx_quant.analysis.box_detector import BoxDetectionConfig, detect_boxes
@@ -292,7 +293,12 @@ def _send_queued_trade_notification(row: dict[str, object], settings: dict[str, 
     ))
     kind = str(row.get("kind", ""))
     labels = {"signal": "信号触发", "accepted": "委托已受理", "filled": "首次入场成交", "error": "交易异常"}
-    event_label = "纸面模拟入场（未向交易所报单）" if payload.get("simulated") else labels.get(kind, "交易提醒")
+    if payload.get("simulated"):
+        event_label = "纸面模拟入场（未向交易所报单）"
+    elif payload.get("source") == "account_order_update" and kind == "filled":
+        event_label = "账户委托成交"
+    else:
+        event_label = labels.get(kind, "交易提醒")
     subject = str(payload.get("subject") or f"[QQOKX] {event_label} | {payload.get('inst_id', '-')}")
     body = "\n".join((
         f"计划：{row.get('plan_id', '-')}", f"账户：{payload.get('profile', '-')}",
@@ -3528,6 +3534,248 @@ def _history_trade_markers_for_candles(
     return result
 
 
+def _build_swing_structure_overlay(
+    candles: list[dict[str, Any]],
+    *,
+    pivot_bars: int = 2,
+) -> dict[str, Any]:
+    """Build causal swing levels, ATR reference bands, state, and break markers."""
+    count = len(candles)
+    empty: dict[str, Any] = {
+        "swing_high": [None] * count,
+        "swing_low": [None] * count,
+        "high_buffer": [None] * count,
+        "low_buffer": [None] * count,
+        "states": [0] * count,
+        "markers": [],
+        "context": "结构等待确认",
+    }
+    if pivot_bars < 1 or count < (pivot_bars * 2 + 2):
+        return empty
+
+    highs: list[float] = []
+    lows: list[float] = []
+    closes: list[float] = []
+    for candle in candles:
+        try:
+            highs.append(float(candle["high"]))
+            lows.append(float(candle["low"]))
+            closes.append(float(candle["close"]))
+        except (KeyError, TypeError, ValueError):
+            return empty
+
+    atr_values = _atr_chart_values(candles, 14)
+    last_swing_high: float | None = None
+    last_swing_low: float | None = None
+    state = 0
+    markers: list[dict[str, Any]] = []
+    swing_high_values: list[float | None] = [None] * count
+    swing_low_values: list[float | None] = [None] * count
+    high_buffer_values: list[float | None] = [None] * count
+    low_buffer_values: list[float | None] = [None] * count
+    states: list[int] = [0] * count
+    for index in range(pivot_bars * 2, len(candles)):
+        pivot_index = index - pivot_bars
+        window_start = index - (pivot_bars * 2)
+        pivot_high = highs[pivot_index]
+        pivot_low = lows[pivot_index]
+        high_window = highs[window_start : index + 1]
+        low_window = lows[window_start : index + 1]
+        if pivot_high == max(high_window) and high_window.count(pivot_high) == 1:
+            last_swing_high = pivot_high
+        if pivot_low == min(low_window) and low_window.count(pivot_low) == 1:
+            last_swing_low = pivot_low
+
+        atr_value = atr_values[index]
+        swing_high_values[index] = last_swing_high
+        swing_low_values[index] = last_swing_low
+        if atr_value is not None:
+            high_buffer_values[index] = (
+                last_swing_high + float(atr_value) if last_swing_high is not None else None
+            )
+            low_buffer_values[index] = (
+                last_swing_low - float(atr_value) if last_swing_low is not None else None
+            )
+
+        crossed_up = last_swing_high is not None and closes[index] > last_swing_high
+        crossed_down = last_swing_low is not None and closes[index] < last_swing_low
+        # A wide candle can span both levels; without intrabar ordering, leave it ambiguous.
+        if crossed_up == crossed_down:
+            states[index] = state
+            continue
+        new_state = 1 if crossed_up else -1
+        if new_state == state:
+            states[index] = state
+            continue
+        state = new_state
+        states[index] = state
+        markers.append(
+            {
+                "index": index,
+                "direction": "long" if state > 0 else "short",
+                "label": "结构多" if state > 0 else "结构空",
+                "color": "#facc15" if state > 0 else "#22d3ee",
+            }
+        )
+    # Carry the last known state and levels across the initial warm-up bars.
+    for index in range(1, count):
+        if swing_high_values[index] is None:
+            swing_high_values[index] = swing_high_values[index - 1]
+        if swing_low_values[index] is None:
+            swing_low_values[index] = swing_low_values[index - 1]
+        if high_buffer_values[index] is None:
+            high_buffer_values[index] = high_buffer_values[index - 1]
+        if low_buffer_values[index] is None:
+            low_buffer_values[index] = low_buffer_values[index - 1]
+        if states[index] == 0:
+            states[index] = states[index - 1]
+    return {
+        "swing_high": swing_high_values,
+        "swing_low": swing_low_values,
+        "high_buffer": high_buffer_values,
+        "low_buffer": low_buffer_values,
+        "states": states,
+        "markers": markers,
+        "context": "结构等待确认",
+    }
+
+
+def _build_wenhua_candle_color_formula(candles: list[dict[str, Any]]) -> dict[str, Any]:
+    """Translate the supplied Wenhua formula's final STICKLINE conditions."""
+    if not candles:
+        return {"colors": [], "a": [], "b": [], "ema50": [], "context": ""}
+    highs = [float(item["high"]) for item in candles]
+    lows = [float(item["low"]) for item in candles]
+    closes = [float(item["close"]) for item in candles]
+    a1_values: list[float] = []
+    b1_values: list[float] = []
+    for index, close in enumerate(closes):
+        start = max(0, index - 29)
+        range_low = min(lows[start : index + 1])
+        range_high = max(highs[start : index + 1])
+        span = range_high - range_low
+        if span <= 0:
+            a1_values.append(0.0)
+            b1_values.append(0.0)
+        else:
+            a1_values.append((close - range_low) / span * 10_000.0)
+            b1_values.append((range_high - close) / span * 10_000.0)
+
+    # VAR8/VAR9 feed A1 and B1. VAR10/VAR11, VAR1-VAR7, A2 and B2
+    # are not referenced by either final STICKLINE condition.
+    a_values = _to_ema(a1_values, 2)
+    b_values = _to_ema(b1_values, 250)
+    ema50_values = _to_ema(closes, 50)
+    colors: list[str] = []
+    for close, a_value, b_value, ema50_value in zip(closes, a_values, b_values, ema50_values):
+        is_bearish = a_value < b_value or close < ema50_value
+        colors.append("#00ff00" if is_bearish else "#ff0000")
+
+    latest_a = a_values[-1]
+    latest_b = b_values[-1]
+    latest_close = closes[-1]
+    latest_ema50 = ema50_values[-1]
+    reasons = []
+    if latest_a < latest_b:
+        reasons.append("A<B")
+    if latest_close < latest_ema50:
+        reasons.append("收盘低于EMA50")
+    context = (
+        f"XZZB公式：偏空/绿（{'、'.join(reasons)}）  A={latest_a:.0f} B={latest_b:.0f}"
+        if reasons
+        else f"XZZB公式：偏多/红（A≥B且收盘≥EMA50）  A={latest_a:.0f} B={latest_b:.0f}"
+    )
+    return {"colors": colors, "a": a_values, "b": b_values, "ema50": ema50_values, "context": context}
+
+
+def _xzzb_ma_chart_specs(candles: list[dict[str, Any]]) -> tuple[tuple[str, list[dict[str, float | int]], str], ...]:
+    """Build the four composite moving averages declared by the XZZB formula."""
+    closes = [float(item["close"]) for item in candles]
+    specs = (
+        ("XZZB VAR1", 4, 8, 16, "#facc15"),
+        ("XZZB VAR2", 6, 12, 24, "#38bdf8"),
+        ("XZZB VAR3", 9, 18, 36, "#c084fc"),
+        ("XZZB VAR4", 13, 26, 52, "#fb923c"),
+    )
+    result = []
+    for label, ema_period, ma_period_1, ma_period_2, color in specs:
+        ema_values = _to_ema(closes, ema_period)
+        ma_values_1 = _to_sma(closes, ma_period_1)
+        ma_values_2 = _to_sma(closes, ma_period_2)
+        values = [(ema + ma_1 + ma_2) / 3.0 for ema, ma_1, ma_2 in zip(ema_values, ma_values_1, ma_values_2)]
+        points = [
+            {"time": int(candle["time"]), "value": value}
+            for candle, value in zip(candles, values)
+        ]
+        result.append((label, points, color))
+    return tuple(result)
+
+
+def _higher_structure_period(period: str) -> str | None:
+    return {
+        "15M": "1H", "30M": "1H", "1H": "4H", "4H": "1D", "1D": "1W",
+    }.get(str(period or "").strip().upper())
+
+
+def _current_structure_context(
+    candles: list[dict[str, Any]],
+    overlay: dict[str, Any],
+    *,
+    symbol: str,
+    period: str,
+    include_ema60: bool = False,
+    include_higher: bool = False,
+) -> str:
+    if not candles:
+        return "结构等待确认"
+    states = overlay.get("states", [])
+    current_state = int(states[-1]) if states else 0
+    state_label = "结构多" if current_state > 0 else "结构空" if current_state < 0 else "结构等待确认"
+
+    context_parts = [state_label]
+    if include_ema60:
+        closes = [float(item["close"]) for item in candles]
+        ema60 = _to_ema(closes, 60)
+        close = closes[-1]
+        ema_label = "数据不足"
+        if ema60:
+            price_label = "价在EMA60上" if close >= ema60[-1] else "价在EMA60下"
+            slope = ema60[-1] - ema60[max(0, len(ema60) - 6)]
+            slope_label = "上行" if slope > 0 else "下行" if slope < 0 else "走平"
+            ema_label = f"{price_label}/{slope_label}"
+        context_parts.append(f"EMA60 {ema_label}")
+
+    higher_period = _higher_structure_period(period) if include_higher else None
+    if higher_period is not None:
+        higher_label = "高周期暂无"
+        try:
+            end_ts = int(candles[-1]["time"]) * 1000 + _display_step_ms(period, candles)
+            higher_step = bar_step_ms(higher_period)
+            higher_candles = get_candles(
+                symbol.strip().upper(),
+                higher_period,
+                end_ts=end_ts,
+                limit=500,
+            )
+            higher_rows = [
+                {"time": int(item.ts) // 1000, "high": float(item.high), "low": float(item.low), "close": float(item.close)}
+                for item in higher_candles
+                if item.confirmed and int(item.ts) + higher_step <= end_ts
+            ]
+            if higher_rows:
+                higher_overlay = _build_swing_structure_overlay(higher_rows)
+                higher_states = higher_overlay.get("states", [])
+                higher_state = int(higher_states[-1]) if higher_states else 0
+                if higher_state:
+                    higher_label = f"{higher_period}结构{'多' if higher_state > 0 else '空'}"
+                    if current_state:
+                        higher_label += "·同向" if higher_state == current_state else "·分歧"
+        except Exception:
+            higher_label = f"{higher_period}结构不可用"
+        context_parts.append(higher_label)
+    return "  |  ".join(context_parts)
+
+
 def _pair_kline_trade_markers(
     markers: list[dict[str, Any]] | tuple[dict[str, Any], ...],
 ) -> tuple[
@@ -3952,6 +4200,7 @@ if QChartView is not None:
             self._area_replay_label_pressed = False
             self._box_overlays: list[dict[str, Any]] = []
             self._channel_overlays: list[dict[str, Any]] = []
+            self._structure_overlay: dict[str, Any] = {}
             self._future_projection: dict[str, Any] | None = None
             self._future_ma_specs: list[tuple[str, int, str, int]] = []
             self._selected_workspace_line_index = -1
@@ -4171,6 +4420,7 @@ if QChartView is not None:
             history_trade_markers: list[dict[str, Any]] | None = None,
             box_overlays: list[dict[str, Any]] | None = None,
             channel_overlays: list[dict[str, Any]] | None = None,
+            structure_overlay: dict[str, Any] | None = None,
             selected_workspace_line_index: int = -1,
             selected_workspace_rr_index: int = -1,
             hovered_workspace_line_index: int = -1,
@@ -4215,6 +4465,7 @@ if QChartView is not None:
             self._history_trade_markers = [dict(item) for item in (history_trade_markers or []) if isinstance(item, dict)]
             self._box_overlays = [dict(item) for item in (box_overlays or []) if isinstance(item, dict)]
             self._channel_overlays = [dict(item) for item in (channel_overlays or []) if isinstance(item, dict)]
+            self._structure_overlay = dict(structure_overlay or {})
             self._selected_workspace_line_index = int(selected_workspace_line_index)
             self._selected_workspace_rr_index = int(selected_workspace_rr_index)
             self._hovered_workspace_line_index = int(hovered_workspace_line_index)
@@ -4340,6 +4591,7 @@ if QChartView is not None:
             self._history_trade_markers = []
             self._box_overlays = []
             self._channel_overlays = []
+            self._structure_overlay = {}
             self._future_projection = None
             self._selected_workspace_rr_index = -1
             self._preview_rr_item = None
@@ -4654,6 +4906,8 @@ if QChartView is not None:
                 self._draw_trading_day_separators(painter, plot_area)
                 self._draw_channel_overlays(painter, plot_area)
                 self._draw_box_overlays(painter, plot_area)
+                self._draw_swing_structure_overlay(painter, plot_area)
+                self._draw_wenhua_candle_wicks(painter, plot_area)
                 self._draw_workspace_ray_extensions(painter, plot_area)
                 self._draw_workspace_rr_items(painter, plot_area)
                 self._draw_preview_rr_item(painter, plot_area)
@@ -4981,6 +5235,32 @@ if QChartView is not None:
                         ("   ", QColor(_CHART_AXIS_TEXT_COLOR)),
                     ]
                 )
+            if self._structure_overlay:
+                for key, label, color in (
+                    ("swing_high", "前高", "#22d3ee"),
+                    ("swing_low", "前低", "#f87171"),
+                    ("high_buffer", "高+1ATR", "#38bdf8"),
+                    ("low_buffer", "低-1ATR", "#fb7185"),
+                ):
+                    values = self._structure_overlay.get(key, [])
+                    if candle_index < len(values) and values[candle_index] is not None:
+                        indicator_segments.extend(
+                            [
+                                (f"{label} ", QColor(color)),
+                                (self._format_hover_value(float(values[candle_index])), QColor(color)),
+                                ("   ", QColor(_CHART_AXIS_TEXT_COLOR)),
+                            ]
+                        )
+                for key, label in (("formula_a", "公式A"), ("formula_b", "公式B"), ("formula_ema50", "EMA50")):
+                    values = self._structure_overlay.get(key, [])
+                    if candle_index < len(values) and values[candle_index] is not None:
+                        indicator_segments.extend(
+                            [
+                                (f"{label} ", QColor("#facc15")),
+                                (self._format_hover_value(float(values[candle_index])), QColor("#facc15")),
+                                ("   ", QColor(_CHART_AXIS_TEXT_COLOR)),
+                            ]
+                        )
             if self._show_atr and candle_index < len(self._atr_values):
                 atr_value = self._atr_values[candle_index]
                 if atr_value is not None:
@@ -5989,6 +6269,128 @@ if QChartView is not None:
                         QPointF(self._x_for_index(visible_start, plot_area), self._y_for_value(_price_at(prefix, visible_start), plot_area)),
                         QPointF(self._x_for_index(visible_end, plot_area), self._y_for_value(_price_at(prefix, visible_end), plot_area)),
                     )
+
+        def _draw_swing_structure_overlay(self, painter: QPainter, plot_area: QRectF) -> None:
+            if not self._structure_overlay or not self._candles:
+                return
+            left_index, right_index = self._visible_index_range()
+            specifications = (
+                ("swing_high", "#22d3ee", Qt.PenStyle.DotLine, 1.2),
+                ("swing_low", "#f87171", Qt.PenStyle.DotLine, 1.2),
+                ("high_buffer", "#38bdf8", Qt.PenStyle.DashLine, 1.0),
+                ("low_buffer", "#fb7185", Qt.PenStyle.DashLine, 1.0),
+            )
+            for key, color, style, width in specifications:
+                if key in {"high_buffer", "low_buffer"} and not bool(
+                    self._structure_overlay.get("show_atr_buffers", False)
+                ):
+                    continue
+                values = self._structure_overlay.get(key, [])
+                if not values:
+                    continue
+                pen = QPen(QColor(color), width, style)
+                pen.setCosmetic(True)
+                painter.setPen(pen)
+                previous_index: int | None = None
+                previous_value: float | None = None
+                for index in range(max(0, left_index), min(right_index + 1, len(values), len(self._candles))):
+                    raw_value = values[index]
+                    if raw_value is None:
+                        previous_index = None
+                        previous_value = None
+                        continue
+                    value = float(raw_value)
+                    if previous_index is not None and previous_value is not None:
+                        x1 = self._x_for_index(previous_index, plot_area)
+                        x2 = self._x_for_index(index, plot_area)
+                        y1 = self._y_for_value(previous_value, plot_area)
+                        y2 = self._y_for_value(value, plot_area)
+                        painter.drawLine(QPointF(x1, y1), QPointF(x2, y1))
+                        if value != previous_value:
+                            painter.drawLine(QPointF(x2, y1), QPointF(x2, y2))
+                    previous_index = index
+                    previous_value = value
+                if previous_index is not None and previous_value is not None:
+                    x1 = self._x_for_index(previous_index, plot_area)
+                    x2 = self._x_for_index(min(right_index + 1, len(self._candles) - 1), plot_area)
+                    y = self._y_for_value(previous_value, plot_area)
+                    painter.drawLine(QPointF(x1, y), QPointF(x2, y))
+
+            context = str(self._structure_overlay.get("context", "") or "").strip()
+            formula_context = str(self._structure_overlay.get("formula_context", "") or "").strip()
+            if formula_context:
+                painter.save()
+                font = painter.font()
+                font.setPointSize(8)
+                font.setBold(True)
+                painter.setFont(font)
+                metrics = painter.fontMetrics()
+                text_width = float(metrics.horizontalAdvance(formula_context))
+                box = QRectF(
+                    float(plot_area.left()) + 8.0,
+                    float(plot_area.top()) + 8.0,
+                    text_width + 12.0,
+                    float(metrics.height()) + 6.0,
+                )
+                is_bearish = "偏空/绿" in formula_context
+                color = QColor("#4ade80" if is_bearish else "#fb7185")
+                painter.setPen(QPen(QColor(55, 65, 81, 220), 1))
+                painter.setBrush(QColor(11, 15, 20, 210))
+                painter.drawRoundedRect(box, 4.0, 4.0)
+                painter.setPen(QPen(color))
+                painter.drawText(QPointF(box.left() + 6.0, box.bottom() - 4.0), formula_context)
+                painter.restore()
+            if context:
+                painter.save()
+                font = painter.font()
+                font.setPointSize(8)
+                font.setBold(True)
+                painter.setFont(font)
+                metrics = painter.fontMetrics()
+                text_width = float(metrics.horizontalAdvance(context))
+                box = QRectF(
+                    float(plot_area.right()) - text_width - 20.0,
+                    float(plot_area.top()) + 8.0,
+                    text_width + 12.0,
+                    float(metrics.height()) + 6.0,
+                )
+                painter.setPen(QPen(QColor(55, 65, 81, 220), 1))
+                painter.setBrush(QColor(11, 15, 20, 210))
+                painter.drawRoundedRect(box, 4.0, 4.0)
+                state = self._structure_overlay.get("current_state", 0)
+                state_color = QColor("#34d399" if int(state or 0) > 0 else "#fb7185" if int(state or 0) < 0 else "#cbd5e1")
+                painter.setPen(QPen(state_color))
+                painter.drawText(QPointF(box.left() + 6.0, box.bottom() - 4.0), context)
+                painter.restore()
+
+        def _draw_wenhua_candle_wicks(self, painter: QPainter, plot_area: QRectF) -> None:
+            colors = self._structure_overlay.get("formula_colors", [])
+            if not colors or len(colors) < len(self._candles):
+                return
+            painter.save()
+            left_index, right_index = self._visible_index_range()
+            for index in range(max(0, left_index), min(right_index + 1, len(self._candles))):
+                candle = self._candles[index]
+                color = QColor(str(colors[index]))
+                pen = QPen(color, 1.0)
+                pen.setCosmetic(True)
+                painter.setPen(pen)
+                x = self._x_for_index(index, plot_area)
+                high = float(candle["high"])
+                low = float(candle["low"])
+                body_high = max(float(candle["open"]), float(candle["close"]))
+                body_low = min(float(candle["open"]), float(candle["close"]))
+                if high > body_high:
+                    painter.drawLine(
+                        QPointF(x, self._y_for_value(high, plot_area)),
+                        QPointF(x, self._y_for_value(body_high, plot_area)),
+                    )
+                if low < body_low:
+                    painter.drawLine(
+                        QPointF(x, self._y_for_value(body_low, plot_area)),
+                        QPointF(x, self._y_for_value(low, plot_area)),
+                    )
+            painter.restore()
 
         def _draw_box_overlays(self, painter: QPainter, plot_area: QRectF) -> None:
             if not self._box_overlays or not self._candles:
@@ -8267,6 +8669,12 @@ class KlineAnalysisWindow(QMainWindow):
                 "shape1d": self._show_1d_shape_signal_check, "shape1w": self._show_1w_shape_signal_check,
                 "shape_ma_touch": self._shape_signal_ma_touch_check,
                 "history_trades": self._show_history_trades_check,
+                "swing_breakout": self._swing_breakout_check,
+                "swing_atr_buffers": self._swing_atr_buffers_check,
+                "swing_ema60": self._swing_ema60_check,
+                "swing_higher_context": self._swing_higher_context_check,
+                "wenhua_formula": self._wenhua_formula_check,
+                "xzzb_ma": self._xzzb_ma_check,
             }.items()},
         }
 
@@ -8329,7 +8737,9 @@ class KlineAnalysisWindow(QMainWindow):
                     self._secondary_average_kline_check, self._primary_average_secondary_normal_check, self._reverse_kline_check,
                     self._trading_day_separators_check, self._show_1h_shape_signal_check, self._show_4h_shape_signal_check,
                     self._show_1d_shape_signal_check, self._show_1w_shape_signal_check, self._shape_signal_ma_touch_check,
-                    self._show_history_trades_check]
+                    self._show_history_trades_check, self._swing_breakout_check, self._swing_atr_buffers_check,
+                    self._swing_ema60_check, self._swing_higher_context_check, self._wenhua_formula_check,
+                    self._xzzb_ma_check]
         old = [widget.blockSignals(True) for widget in widgets]
         try:
             for widget, value in zip(widgets[:4], view.get("symbols", [])): widget.setCurrentText(str(value))
@@ -8341,7 +8751,7 @@ class KlineAnalysisWindow(QMainWindow):
             self._limit_spin.setValue(max(50, min(5000, int(view.get("limit", 1200)))))
             self._prefer_local_checkbox.setChecked(bool(view.get("local", False)))
             opts = view.get("options", {})
-            for key, widget in zip(("ema15", "sma50", "ema21_55", "atr10", "best", "average", "primary_average_secondary_normal", "reverse", "day_separators", "shape1h", "shape4h", "shape1d", "shape1w", "shape_ma_touch", "history_trades"), widgets[13:]):
+            for key, widget in zip(("ema15", "sma50", "ema21_55", "atr10", "best", "average", "primary_average_secondary_normal", "reverse", "day_separators", "shape1h", "shape4h", "shape1d", "shape1w", "shape_ma_touch", "history_trades", "swing_breakout", "swing_atr_buffers", "swing_ema60", "swing_higher_context", "wenhua_formula", "xzzb_ma"), widgets[13:]):
                 widget.setChecked(bool(opts.get(key, widget.isChecked())))
             self._secondary_layout_mode_value = str(view.get("layout", "horizontal"))
             self._secondary_chart_kind_mode = str(view.get("kind", "kline"))
@@ -8543,6 +8953,39 @@ class KlineAnalysisWindow(QMainWindow):
             "显示当前品种已固化的最佳参数均线；会按当前 K 线周期重新计算，开启时隐藏手动选择的均线。"
         )
         self._best_parameter_indicators_check.toggled.connect(self._on_best_parameter_indicators_changed)
+        self._swing_breakout_check = QCheckBox("结构突破（实验）")
+        self._swing_breakout_check.setChecked(True)
+        self._swing_breakout_check.setToolTip(
+            "实验性结构状态：收盘价突破最近确认的摆动高点转多，跌破最近确认的摆动低点转空。"
+            "摆动点左右各需2根K线确认。默认只显示前高/前低和结构转向标记。"
+            "仅供观察，不连接交易执行。"
+        )
+        self._swing_breakout_check.toggled.connect(self._sync_chart_options)
+        self._swing_atr_buffers_check = QCheckBox("1 ATR缓冲线")
+        self._swing_atr_buffers_check.setChecked(False)
+        self._swing_atr_buffers_check.setToolTip("显示摆动高低点外侧各1 ATR的参考线；默认隐藏，具体数值仍可在悬停K线时查看。")
+        self._swing_atr_buffers_check.toggled.connect(self._sync_chart_options)
+        self._swing_ema60_check = QCheckBox("EMA60背景")
+        self._swing_ema60_check.setChecked(False)
+        self._swing_ema60_check.setToolTip("可选显示EMA60线及价格位置/均线方向提示；不参与结构信号计算。")
+        self._swing_ema60_check.toggled.connect(self._sync_chart_options)
+        self._swing_higher_context_check = QCheckBox("高周期背景")
+        self._swing_higher_context_check.setChecked(False)
+        self._swing_higher_context_check.setToolTip("可选显示对应高周期的结构方向及同向/分歧提示；不参与结构信号计算。")
+        self._swing_higher_context_check.toggled.connect(self._sync_chart_options)
+        self._wenhua_formula_check = QCheckBox("XZZB公式着色")
+        self._wenhua_formula_check.setChecked(True)
+        self._wenhua_formula_check.setToolTip(
+            "按XZZB公式条件将K线严格着为纯绿或纯红：A<B 或收盘价低于EMA50时着绿，否则着红；"
+            "不根据单根K线自身涨跌混色。"
+            "其他图层分别由各自选项控制。"
+            "EMA250按当前图表加载的历史K线预热；仅为显示，不是交易指令。"
+        )
+        self._wenhua_formula_check.toggled.connect(self._sync_chart_options)
+        self._xzzb_ma_check = QCheckBox("XZZB均线")
+        self._xzzb_ma_check.setChecked(True)
+        self._xzzb_ma_check.setToolTip("显示XZZB公式中的VAR1–VAR4组合均线；可单独关闭，不参与K线红绿波段判断。")
+        self._xzzb_ma_check.toggled.connect(self._sync_chart_options)
 
         self._history_trade_group = QFrame()
         self._history_trade_group.setObjectName("ToolbarGroup")
@@ -8927,6 +9370,12 @@ class KlineAnalysisWindow(QMainWindow):
         workspace_row.setSpacing(8)
         self._header_menu_buttons = {}
         ma_group_layout.addWidget(self._best_parameter_indicators_check)
+        ma_group_layout.addWidget(self._swing_breakout_check)
+        ma_group_layout.addWidget(self._swing_atr_buffers_check)
+        ma_group_layout.addWidget(self._swing_ema60_check)
+        ma_group_layout.addWidget(self._swing_higher_context_check)
+        ma_group_layout.addWidget(self._wenhua_formula_check)
+        ma_group_layout.addWidget(self._xzzb_ma_check)
         for button_text, content_widget in (("均线", ma_group),):
             menu = QMenu(header)
             action = QWidgetAction(menu)
@@ -14150,14 +14599,7 @@ class KlineAnalysisWindow(QMainWindow):
         if len(display_times_ms) >= 2:
             display_step_ms = max(1, int(display_times_ms[1] - display_times_ms[0]))
 
-        candle_series = QCandlestickSeries()
-        candle_series.setName("K线")
-        candle_series.setIncreasingColor(QColor(_CHART_UP_COLOR))
-        candle_series.setDecreasingColor(QColor(_CHART_DOWN_COLOR))
-        candle_series.setBodyOutlineVisible(True)
-        candle_series.setCapsVisible(False)
-        if hasattr(candle_series, "setBodyWidth"):
-            candle_series.setBodyWidth(0.72)
+        show_wenhua_formula = not is_secondary and self._wenhua_formula_check.isChecked()
 
         min_price = min(float(item["low"]) for item in candles)
         max_price = max(float(item["high"]) for item in candles)
@@ -14169,6 +14611,46 @@ class KlineAnalysisWindow(QMainWindow):
         workspace_lines: list[dict[str, object]] = []
         workspace_rr_items: list[dict[str, object]] = []
         trend_indicators = payload.trend_indicator if _supports_trend_indicator(period) else []
+        symbol = (display_symbol or self._selected_symbol()).strip().upper()
+        show_structure_overlay = (
+            not is_secondary
+            and self._swing_breakout_check.isChecked()
+        )
+        show_atr_buffers = show_structure_overlay and self._swing_atr_buffers_check.isChecked()
+        show_ema60_context = show_structure_overlay and self._swing_ema60_check.isChecked()
+        show_higher_context = show_structure_overlay and self._swing_higher_context_check.isChecked()
+        structure_overlay: dict[str, Any] = {}
+        if show_structure_overlay:
+            structure_overlay = _build_swing_structure_overlay(candles)
+            states = structure_overlay.get("states", [])
+            structure_overlay["current_state"] = int(states[-1]) if states else 0
+            structure_overlay["show_atr_buffers"] = show_atr_buffers
+            structure_overlay["context"] = _current_structure_context(
+                candles,
+                structure_overlay,
+                symbol=symbol,
+                period=period,
+                include_ema60=show_ema60_context,
+                include_higher=show_higher_context,
+            )
+            visible_structure_keys = ["swing_high", "swing_low"]
+            if show_atr_buffers:
+                visible_structure_keys.extend(("high_buffer", "low_buffer"))
+            for key in visible_structure_keys:
+                for value in structure_overlay.get(key, []):
+                    if value is not None:
+                        min_price = min(min_price, float(value))
+                        max_price = max(max_price, float(value))
+        formula_colors: list[str] = []
+        if show_wenhua_formula:
+            formula_overlay = _build_wenhua_candle_color_formula(candles)
+            formula_colors = list(formula_overlay.get("colors", []))
+            structure_overlay.update({
+                "formula_a": formula_overlay.get("a", []),
+                "formula_b": formula_overlay.get("b", []),
+                "formula_ema50": formula_overlay.get("ema50", []),
+                "formula_colors": formula_colors,
+            })
         history_trade_markers: list[dict[str, Any]] = []
         if not is_secondary:
             history_trade_markers = _history_trade_markers_for_candles(
@@ -14185,6 +14667,31 @@ class KlineAnalysisWindow(QMainWindow):
                     is_secondary=False,
                 )
 
+        if show_wenhua_formula:
+            candle_series_by_color: dict[str, Any] = {}
+            for color, label in (("#ff0000", "红"), ("#00ff00", "绿")):
+                series = QCandlestickSeries()
+                series.setName(f"XZZB{label}色波段")
+                series_color = QColor(color)
+                series.setIncreasingColor(series_color)
+                series.setDecreasingColor(series_color)
+                series.setBodyOutlineVisible(False)
+                series.setCapsVisible(False)
+                if hasattr(series, "setBodyWidth"):
+                    series.setBodyWidth(0.72)
+                candle_series_by_color[color] = series
+            candle_series = None
+        else:
+            candle_series = QCandlestickSeries()
+            candle_series.setName("K线")
+            candle_series.setIncreasingColor(QColor(_CHART_UP_COLOR))
+            candle_series.setDecreasingColor(QColor(_CHART_DOWN_COLOR))
+            candle_series.setBodyOutlineVisible(True)
+            candle_series.setCapsVisible(False)
+            if hasattr(candle_series, "setBodyWidth"):
+                candle_series.setBodyWidth(0.72)
+            candle_series_by_color = {}
+
         for index, item in enumerate(candles):
             candle_set = QCandlestickSet(
                 float(item["open"]),
@@ -14193,8 +14700,12 @@ class KlineAnalysisWindow(QMainWindow):
                 float(item["close"]),
                 float(display_times_ms[index]),
             )
-            candle_color = QColor(_CHART_UP_COLOR if float(item["close"]) >= float(item["open"]) else _CHART_DOWN_COLOR)
-            candle_pen = QPen(candle_color)
+            candle_color = (
+                QColor(formula_colors[index])
+                if index < len(formula_colors)
+                else QColor(_CHART_UP_COLOR if float(item["close"]) >= float(item["open"]) else _CHART_DOWN_COLOR)
+            )
+            candle_pen = QPen(QColor(0, 0, 0, 0)) if show_wenhua_formula else QPen(candle_color)
             candle_pen.setWidth(
                 _candle_body_pen_width(
                     float(item["open"]),
@@ -14204,9 +14715,19 @@ class KlineAnalysisWindow(QMainWindow):
             )
             candle_set.setPen(candle_pen)
             candle_set.setBrush(candle_color)
-            candle_series.append(candle_set)
+            if show_wenhua_formula:
+                formula_series = candle_series_by_color.get(formula_colors[index])
+                if formula_series is not None:
+                    formula_series.append(candle_set)
+            elif candle_series is not None:
+                candle_series.append(candle_set)
 
-        chart.addSeries(candle_series)
+        if show_wenhua_formula:
+            for series in candle_series_by_color.values():
+                if series.count() > 0:
+                    chart.addSeries(series)
+        elif candle_series is not None:
+            chart.addSeries(candle_series)
 
         if not is_secondary and self._best_parameter_indicators_check.isChecked():
             best_closes = [float(item["close"]) for item in candles]
@@ -14250,6 +14771,10 @@ class KlineAnalysisWindow(QMainWindow):
                     _SMA50_LINE_WIDTH,
                 ),
             )
+        if not is_secondary and self._xzzb_ma_check.isChecked():
+            line_specs = (*line_specs, *((label, points, True, color, 1) for label, points, color in _xzzb_ma_chart_specs(candles)))
+        if show_ema60_context:
+            line_specs = (*line_specs, ("EMA60背景", _ema_chart_points(candles, 60), True, "#fb923c", 1))
         for label, points, enabled, color, width in line_specs:
             if not enabled:
                 continue
@@ -14484,9 +15009,15 @@ class KlineAnalysisWindow(QMainWindow):
             series.attachAxis(axis_x)
             series.attachAxis(axis_y)
 
-        symbol = (display_symbol or self._selected_symbol()).strip().upper()
         chart.setTitle("")
         if isinstance(chart_view, InteractiveKlineChartView):
+            chart_signal_markers = self._filter_replay_signal_markers_for_chart(
+                payload.signal_markers,
+                period=period,
+                is_secondary=is_secondary,
+            )
+            if show_structure_overlay:
+                chart_signal_markers = [*chart_signal_markers, *structure_overlay.get("markers", [])]
             chart_view.set_trading_day_separators_visible(self._trading_day_separators_check.isChecked())
             chart_view.set_chart_context(
                 axis_x=axis_x,
@@ -14502,14 +15033,11 @@ class KlineAnalysisWindow(QMainWindow):
                 show_atr=show_atr,
                 chart_note_lines=chart_note_lines,
                 trend_indicators=trend_indicators,
-                signal_markers=self._filter_replay_signal_markers_for_chart(
-                    payload.signal_markers,
-                    period=period,
-                    is_secondary=is_secondary,
-                ),
+                signal_markers=chart_signal_markers,
                 history_trade_markers=history_trade_markers,
                 box_overlays=self._visible_box_overlays(payload),
                 channel_overlays=self._visible_channel_overlays(payload),
+                structure_overlay=structure_overlay,
                 workspace_lines=workspace_lines if include_workspace_lines else [],
                 workspace_rr_items=workspace_rr_items if include_workspace_lines else [],
                 selected_workspace_line_index=self._selected_line_index if include_workspace_lines else -1,

@@ -14,6 +14,51 @@ from okx_quant.ui_shell import _build_position_instrument_map, _build_position_t
 from roll_terminal_qt.order_service import OrderFeedThread, OrderStatusView
 
 
+def _enqueue_account_fill_notifications(
+    profile_name: str,
+    environment: str,
+    orders: list[OrderStatusView],
+    *,
+    queue: object | None = None,
+) -> None:
+    """Queue confirmed account-order fills; the queue deduplicates repeated WS snapshots."""
+    from okx_quant.trade_notifications import TradeNotificationQueue
+
+    target_queue = queue or TradeNotificationQueue()
+    for order in orders:
+        if str(getattr(order, "state", "") or "").strip().lower() != "filled":
+            continue
+        raw = order.raw if isinstance(order.raw, dict) else {}
+        order_id = str(order.ord_id or order.client_order_id or raw.get("algoId") or "").strip()
+        if not order_id:
+            continue
+        fill_size = str(order.filled_size if order.filled_size is not None else order.size or "-")
+        update_time = str(order.update_time or order.created_time or "")
+        source_kind = str(raw.get("_source_kind") or "normal").strip().lower()
+        source_label = "条件/算法委托" if source_kind == "algo" else "普通委托"
+        try:
+            target_queue.enqueue(
+                event_id=f"account-fill:{source_kind}:{order_id}:{fill_size}:{update_time}",
+                plan_id=f"account:{profile_name}:{source_kind}:{order_id}",
+                kind="filled",
+                payload={
+                    "source": "account_order_update",
+                    "profile": profile_name,
+                    "environment": environment,
+                    "inst_id": order.inst_id,
+                    "order_id": order_id,
+                    "status": "已成交",
+                    "filled_size": fill_size,
+                    "average_price": str(order.avg_price or "-") ,
+                    "message": f"{source_label} | {order.side or '-'} {order.ord_type or '-'} | 持仓方向 {order.pos_side or '-'}",
+                },
+                eligible=True,
+            )
+        except Exception:
+            # Trade updates must not be interrupted by a local notification-store failure.
+            continue
+
+
 @dataclass(frozen=True)
 class AccountRealtimeSnapshot:
     profile_name: str
@@ -578,6 +623,7 @@ class RealtimeAccountStore(QObject):
         if algo_payload is not None:
             updates.extend(self._views_from_algo_orders(list(algo_payload[1])))
         if updates:
+            _enqueue_account_fill_notifications(self._profile_name, self._environment, updates)
             self._orders = self._merge_order_updates(self._orders, updates)
         self._ws_revision += 1
         self._source = "ws"
