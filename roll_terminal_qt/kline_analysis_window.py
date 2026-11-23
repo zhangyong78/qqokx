@@ -7935,7 +7935,18 @@ class KlineAnalysisWindow(QMainWindow):
         self._quad_grid_layout = None
         self._primary_period_buttons: dict[str, QPushButton] = {}
         self._active_chart_target = "primary"
-        self._chart_display_options = {target: {"average": False, "reverse": False} for target in ("primary", "secondary", "tertiary", "quaternary")}
+        self._chart_display_options = {
+            target: {
+                "average": False,
+                "reverse": False,
+                # These chart overlays are independently controlled per pane.
+                # Keep their existing startup defaults when a pane is first used.
+                "wenhua_formula": True,
+                "xzzb_ma": True,
+                "swing_breakout": True,
+            }
+            for target in ("primary", "secondary", "tertiary", "quaternary")
+        }
         self._trade_recommendation_dialog: KlineTradeRecommendationDialog | None = None
         self._symbol_tab_bar: QTabBar | None = None
         self._view_preset_bar: QTabBar | None = None
@@ -8769,6 +8780,11 @@ class KlineAnalysisWindow(QMainWindow):
                 saved = {}
             options["average"] = bool(saved.get("average", legacy_options.get("average", False) or (target == "primary" and legacy_options.get("primary_average_secondary_normal", False))))
             options["reverse"] = bool(saved.get("reverse", legacy_options.get("reverse", False)))
+            # Newer presets store indicator state per chart. Older presets only
+            # stored a single global checkbox state; retain that as the fallback.
+            options["wenhua_formula"] = bool(saved.get("wenhua_formula", legacy_options.get("wenhua_formula", True)))
+            options["xzzb_ma"] = bool(saved.get("xzzb_ma", legacy_options.get("xzzb_ma", True)))
+            options["swing_breakout"] = bool(saved.get("swing_breakout", legacy_options.get("swing_breakout", True)))
         previous = self._primary_average_secondary_normal_check.blockSignals(True)
         self._primary_average_secondary_normal_check.setChecked(False)
         self._primary_average_secondary_normal_check.blockSignals(previous)
@@ -8874,10 +8890,15 @@ class KlineAnalysisWindow(QMainWindow):
         self._period_combo.activated.connect(lambda index: self._on_period_activated("primary", self._period_combo.itemText(index)))
 
         period_toolbar = QWidget()
+        period_toolbar.setObjectName("PeriodToolbarGroup")
+        period_toolbar.setStyleSheet(
+            "QWidget#PeriodToolbarGroup { background: #eff6ff; border: 1px solid #bfdbfe; border-radius: 7px; }"
+            "QWidget#PeriodToolbarGroup QLabel { color: #1d4ed8; font-weight: 600; }"
+        )
         period_toolbar_layout = QHBoxLayout(period_toolbar)
-        period_toolbar_layout.setContentsMargins(0, 0, 0, 0)
-        period_toolbar_layout.setSpacing(10)
-        period_toolbar_layout.addWidget(QLabel("级别"))
+        period_toolbar_layout.setContentsMargins(8, 3, 8, 3)
+        period_toolbar_layout.setSpacing(7)
+        period_toolbar_layout.addWidget(QLabel("周期"))
         for label, period_value in _PRIMARY_PERIOD_OPTIONS:
             button = QPushButton(label)
             button.setCheckable(True)
@@ -8889,6 +8910,17 @@ class KlineAnalysisWindow(QMainWindow):
             period_toolbar_layout.addWidget(button)
         top_row.addWidget(period_toolbar, 0)
 
+        chart_count_group_widget = QFrame()
+        chart_count_group_widget.setObjectName("ChartCountToolbarGroup")
+        chart_count_group_widget.setStyleSheet(
+            "QFrame#ChartCountToolbarGroup { background: #f1f5f9; border: 1px solid #cbd5e1; border-radius: 7px; }"
+            "QFrame#ChartCountToolbarGroup QLabel { color: #475569; font-weight: 600; }"
+            "QFrame#ChartCountToolbarGroup QPushButton:checked { background: #0f766e; border-color: #0f766e; color: white; }"
+        )
+        chart_count_layout = QHBoxLayout(chart_count_group_widget)
+        chart_count_layout.setContentsMargins(8, 3, 8, 3)
+        chart_count_layout.setSpacing(6)
+        chart_count_layout.addWidget(QLabel("图区"))
         chart_count_group = QButtonGroup(header)
         chart_count_group.setExclusive(True)
         for count_label, count in (("1图", 1), ("2图", 2), ("3图", 3), ("4图", 4)):
@@ -8897,11 +8929,12 @@ class KlineAnalysisWindow(QMainWindow):
             button.setFixedHeight(_PRIMARY_PERIOD_BUTTON_HEIGHT)
             chart_count_group.addButton(button, count)
             button.clicked.connect(lambda _checked=False, value=count: self._set_chart_count(value))
-            top_row.addWidget(button)
+            chart_count_layout.addWidget(button)
             if count == 1:
                 self._chart_count_buttons = {}
             self._chart_count_buttons[count] = button
         self._chart_count_buttons[1].setChecked(True)
+        top_row.addWidget(chart_count_group_widget, 0)
         self._refresh_primary_header_button_sizes()
 
         self._toggle_left_panel_btn = QPushButton("显示左栏")
@@ -8960,7 +8993,7 @@ class KlineAnalysisWindow(QMainWindow):
             "摆动点左右各需2根K线确认。默认只显示前高/前低和结构转向标记。"
             "仅供观察，不连接交易执行。"
         )
-        self._swing_breakout_check.toggled.connect(self._sync_chart_options)
+        self._swing_breakout_check.toggled.connect(lambda enabled: self._on_chart_indicator_toggled("swing_breakout", enabled))
         self._swing_atr_buffers_check = QCheckBox("1 ATR缓冲线")
         self._swing_atr_buffers_check.setChecked(False)
         self._swing_atr_buffers_check.setToolTip("显示摆动高低点外侧各1 ATR的参考线；默认隐藏，具体数值仍可在悬停K线时查看。")
@@ -8981,11 +9014,11 @@ class KlineAnalysisWindow(QMainWindow):
             "其他图层分别由各自选项控制。"
             "EMA250按当前图表加载的历史K线预热；仅为显示，不是交易指令。"
         )
-        self._wenhua_formula_check.toggled.connect(self._sync_chart_options)
+        self._wenhua_formula_check.toggled.connect(lambda enabled: self._on_chart_indicator_toggled("wenhua_formula", enabled))
         self._xzzb_ma_check = QCheckBox("XZZB均线")
         self._xzzb_ma_check.setChecked(True)
         self._xzzb_ma_check.setToolTip("显示XZZB公式中的VAR1–VAR4组合均线；可单独关闭，不参与K线红绿波段判断。")
-        self._xzzb_ma_check.toggled.connect(self._sync_chart_options)
+        self._xzzb_ma_check.toggled.connect(lambda enabled: self._on_chart_indicator_toggled("xzzb_ma", enabled))
 
         self._history_trade_group = QFrame()
         self._history_trade_group.setObjectName("ToolbarGroup")
@@ -10149,7 +10182,8 @@ class KlineAnalysisWindow(QMainWindow):
         active_ma = [label for label, widget in (("15", self._ema9), ("50", self._ema21),
                      ("21/55", self._ema21_55_check), ("ATR", self._atr10_check),
                      ("最佳", self._best_parameter_indicators_check)) if widget.isChecked()]
-        self._header_menu_buttons["均线"].setText("均线 " + ("/".join(active_ma) if active_ma else "关"))
+        target_names = {"primary": "主图", "secondary": "副图", "tertiary": "第三图", "quaternary": "第四图"}
+        self._header_menu_buttons["均线"].setText(f"均线·{target_names.get(self._active_chart_target, '主图')} " + ("/".join(active_ma) if active_ma else "关"))
         displays = [label for label, widget in (("平均", self._secondary_average_kline_check),
                     ("主均副普", self._primary_average_secondary_normal_check),
                     ("反转", self._reverse_kline_check), ("日分隔", self._trading_day_separators_check)) if widget.isChecked()]
@@ -11001,11 +11035,24 @@ class KlineAnalysisWindow(QMainWindow):
 
     def _sync_chart_display_controls(self) -> None:
         options = self._chart_display_options[self._active_chart_target]
-        for widget, key in ((self._secondary_average_kline_check, "average"), (self._reverse_kline_check, "reverse")):
+        for widget, key in (
+            (self._secondary_average_kline_check, "average"),
+            (self._reverse_kline_check, "reverse"),
+            (self._wenhua_formula_check, "wenhua_formula"),
+            (self._xzzb_ma_check, "xzzb_ma"),
+            (self._swing_breakout_check, "swing_breakout"),
+        ):
             previous = widget.blockSignals(True)
             widget.setChecked(options[key])
             widget.blockSignals(previous)
         self._refresh_indicator_menu_labels()
+
+    def _on_chart_indicator_toggled(self, key: str, enabled: bool) -> None:
+        """Keep XZZB/structure visibility independent for each chart pane."""
+        if key not in {"wenhua_formula", "xzzb_ma", "swing_breakout"}:
+            return
+        self._chart_display_options[self._active_chart_target][key] = bool(enabled)
+        self._sync_chart_options()
 
     def _set_chart_display_option(self, key: str, enabled: bool) -> None:
         linked = self._symbol_link_all_check is not None and self._symbol_link_all_check.isChecked()
@@ -14599,7 +14646,10 @@ class KlineAnalysisWindow(QMainWindow):
         if len(display_times_ms) >= 2:
             display_step_ms = max(1, int(display_times_ms[1] - display_times_ms[0]))
 
-        show_wenhua_formula = not is_secondary and self._wenhua_formula_check.isChecked()
+        # XZZB and swing-structure overlays use the current pane's OHLC data,
+        # so they can also be shown on DVOL/volatility candles.
+        pane_options = self._chart_display_options[display_target]
+        show_wenhua_formula = pane_options["wenhua_formula"]
 
         min_price = min(float(item["low"]) for item in candles)
         max_price = max(float(item["high"]) for item in candles)
@@ -14612,10 +14662,7 @@ class KlineAnalysisWindow(QMainWindow):
         workspace_rr_items: list[dict[str, object]] = []
         trend_indicators = payload.trend_indicator if _supports_trend_indicator(period) else []
         symbol = (display_symbol or self._selected_symbol()).strip().upper()
-        show_structure_overlay = (
-            not is_secondary
-            and self._swing_breakout_check.isChecked()
-        )
+        show_structure_overlay = pane_options["swing_breakout"]
         show_atr_buffers = show_structure_overlay and self._swing_atr_buffers_check.isChecked()
         show_ema60_context = show_structure_overlay and self._swing_ema60_check.isChecked()
         show_higher_context = show_structure_overlay and self._swing_higher_context_check.isChecked()
@@ -14771,7 +14818,7 @@ class KlineAnalysisWindow(QMainWindow):
                     _SMA50_LINE_WIDTH,
                 ),
             )
-        if not is_secondary and self._xzzb_ma_check.isChecked():
+        if pane_options["xzzb_ma"]:
             line_specs = (*line_specs, *((label, points, True, color, 1) for label, points, color in _xzzb_ma_chart_specs(candles)))
         if show_ema60_context:
             line_specs = (*line_specs, ("EMA60背景", _ema_chart_points(candles, 60), True, "#fb923c", 1))
