@@ -496,6 +496,7 @@ class KlineAccountDrawer(QWidget):
         self._position_history_items: tuple[OkxPositionHistoryItem, ...] = ()
         self._position_history_instruments: dict[str, object] = {}
         self._position_history_usdt_prices: dict[str, Decimal] = {}
+        self._position_history_render_generation = 0
         self._history_generation = 0
         self._history_orders_requested = False
         self._fill_history_loaded = False
@@ -741,6 +742,7 @@ class KlineAccountDrawer(QWidget):
 
     def _reset_history_context(self) -> None:
         self._history_generation += 1
+        self._position_history_render_generation += 1
         self._fill_history_loaded = False
         self._position_history_loaded = False
         self._fill_history_items = ()
@@ -994,64 +996,90 @@ class KlineAccountDrawer(QWidget):
 
     def _populate_position_history_table(self, positions: list[object]) -> None:
         table = self._history_positions_table
-        table.setRowCount(len(positions))
-        for row, position in enumerate(positions):
-            raw_direction = str(
-                getattr(position, "direction", None)
-                or (getattr(position, "pos_side", None) if getattr(position, "pos_side", None) != "net" else "")
-                or ""
-            ).strip().lower()
-            direction_text = {"long": "多头", "short": "空头", "buy": "多头", "sell": "空头"}.get(
-                raw_direction, raw_direction or "-"
-            )
-            values = (
-                _format_okx_ms_timestamp(getattr(position, "update_time", None)),
-                _position_history_open_time_text(position),
-                _position_history_holding_time_text(position),
-                getattr(position, "inst_id", "-") or "-",
-                direction_text,
-                _format_position_history_price(
-                    getattr(position, "open_avg_price", None),
-                    getattr(position, "inst_id", ""),
-                    getattr(position, "inst_type", ""),
-                    instrument=self._position_history_instruments.get(getattr(position, "inst_id", "")),
-                    usdt_prices=self._position_history_usdt_prices,
-                ),
-                _format_position_history_price(
-                    getattr(position, "close_avg_price", None),
-                    getattr(position, "inst_id", ""),
-                    getattr(position, "inst_type", ""),
-                    instrument=self._position_history_instruments.get(getattr(position, "inst_id", "")),
-                    usdt_prices=self._position_history_usdt_prices,
-                ),
-                _position_history_raw_size_text(
-                    position,
-                    self._position_history_instruments,
-                    "openMaxPos",
-                    "maxPos",
-                    "openPos",
-                ),
-                _position_history_raw_size_text(
-                    position,
-                    self._position_history_instruments,
-                    "closeTotalPos",
-                    "closePos",
-                    "closeSz",
-                ),
-                _format_position_history_fee_cell(position, self._position_history_usdt_prices),
-                _format_position_history_pnl(
-                    getattr(position, "realized_pnl", None),
-                    position,
-                    with_sign=True,
-                    usdt_prices=self._position_history_usdt_prices,
-                ),
-                _position_history_status_text(position),
-            )
-            for column, value in enumerate(values):
-                item = QTableWidgetItem(self._format_value(value))
-                if column not in {3, 7, 8}:
-                    item.setTextAlignment(int(Qt.AlignmentFlag.AlignCenter | Qt.AlignmentFlag.AlignVCenter))
-                table.setItem(row, column, item)
+        self._position_history_render_generation += 1
+        generation = self._position_history_render_generation
+        rows = tuple(positions)
+        instruments = dict(self._position_history_instruments)
+        usdt_prices = dict(self._position_history_usdt_prices)
+        table.clearContents()
+        table.setRowCount(len(rows))
+
+        def render_batch(start: int) -> None:
+            if generation != self._position_history_render_generation or table is not self._history_positions_table:
+                return
+            end = min(start + 60, len(rows))
+            for row in range(start, end):
+                position = rows[row]
+                self._render_position_history_row(table, row, position, instruments, usdt_prices)
+            if end < len(rows):
+                QTimer.singleShot(0, lambda next_row=end: render_batch(next_row))
+
+        render_batch(0)
+
+    def _render_position_history_row(
+        self,
+        table: QTableWidget,
+        row: int,
+        position: object,
+        instruments: dict[str, object],
+        usdt_prices: dict[str, Decimal],
+    ) -> None:
+        raw_direction = str(
+            getattr(position, "direction", None)
+            or (getattr(position, "pos_side", None) if getattr(position, "pos_side", None) != "net" else "")
+            or ""
+        ).strip().lower()
+        direction_text = {"long": "多头", "short": "空头", "buy": "多头", "sell": "空头"}.get(
+            raw_direction, raw_direction or "-"
+        )
+        values = (
+            _format_okx_ms_timestamp(getattr(position, "update_time", None)),
+            _position_history_open_time_text(position),
+            _position_history_holding_time_text(position),
+            getattr(position, "inst_id", "-") or "-",
+            direction_text,
+            _format_position_history_price(
+                getattr(position, "open_avg_price", None),
+                getattr(position, "inst_id", ""),
+                getattr(position, "inst_type", ""),
+                instrument=instruments.get(getattr(position, "inst_id", "")),
+                usdt_prices=usdt_prices,
+            ),
+            _format_position_history_price(
+                getattr(position, "close_avg_price", None),
+                getattr(position, "inst_id", ""),
+                getattr(position, "inst_type", ""),
+                instrument=instruments.get(getattr(position, "inst_id", "")),
+                usdt_prices=usdt_prices,
+            ),
+            _position_history_raw_size_text(
+                position,
+                instruments,
+                "openMaxPos",
+                "maxPos",
+                "openPos",
+            ),
+            _position_history_raw_size_text(
+                position,
+                instruments,
+                "closeTotalPos",
+                "closePos",
+                "closeSz",
+            ),
+            _format_position_history_fee_cell(position, usdt_prices),
+            _format_position_history_pnl(
+                getattr(position, "realized_pnl", None),
+                position,
+                with_sign=True,
+                usdt_prices=usdt_prices,
+            ),
+            _position_history_status_text(position),
+        )
+        for column, value in enumerate(values):
+            item = QTableWidgetItem(self._format_value(value))
+            if column not in {3, 7, 8}:
+                item.setTextAlignment(int(Qt.AlignmentFlag.AlignCenter | Qt.AlignmentFlag.AlignVCenter))
+            table.setItem(row, column, item)
 
     def _ensure_fill_history_loaded(self, *, force: bool = False) -> None:
         if self._runtime is None or (self._fill_history_loaded and not force):
