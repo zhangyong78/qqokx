@@ -5038,6 +5038,7 @@ if QChartView is not None:
             last_badge_bottom = float(plot_area.top()) - badge_height
             for price, item in sorted(visible, key=lambda row: self._y_for_value(row[0], plot_area)):
                 color = QColor(str(item.get("color", "#16a34a") or "#16a34a"))
+                badge_color = QColor(str(item.get("label_color", color.name()) or color.name()))
                 y = self._y_for_value(price, plot_area)
                 pen = QPen(color, 1.5 if item.get("kind") == "position" else 1.2)
                 pen.setCosmetic(True)
@@ -5061,10 +5062,10 @@ if QChartView is not None:
                 badge_rect = QRectF(float(plot_area.right()) - badge_width - 4.0, badge_y, badge_width, badge_height)
                 fill = QColor("#0b1220")
                 fill.setAlpha(238)
-                painter.setPen(QPen(color, 1.0))
+                painter.setPen(QPen(badge_color, 1.0))
                 painter.setBrush(fill)
                 painter.drawRoundedRect(badge_rect, 3.0, 3.0)
-                painter.setPen(color)
+                painter.setPen(badge_color)
                 painter.drawText(
                     badge_rect.adjusted(6.0, 1.0, -6.0, -1.0),
                     Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
@@ -12127,6 +12128,7 @@ class KlineAnalysisWindow(QMainWindow):
                 color: str,
                 kind: str,
                 *,
+                label_color: str | None = None,
                 editable_field: str | None = None,
                 order_item: object | None = None,
             ) -> None:
@@ -12151,6 +12153,8 @@ class KlineAnalysisWindow(QMainWindow):
                     return
                 seen.add(key)
                 line = {"inst_id": instrument, "price": numeric_price, "label": label, "color": color, "kind": kind}
+                if label_color:
+                    line["label_color"] = label_color
                 if editable_field and order_item is not None:
                     source_kind = str(getattr(order_item, "source_kind", "") or "").strip().lower()
                     has_reference = bool(
@@ -12178,7 +12182,10 @@ class KlineAnalysisWindow(QMainWindow):
                     continue
                 pos_side = str(getattr(position, "pos_side", "") or raw.get("posSide") or "").strip().lower()
                 is_short = pos_side == "short" or (pos_side not in {"long", "short"} and amount_decimal < 0)
-                color = "#f87171" if is_short else "#4ade80"
+                # Keep the position price line visually stable; color only the
+                # PnL badge according to the current unrealized result.
+                color = "#60a5fa"
+                label_color = "#94a3b8"
                 position_instruments = getattr(snapshot, "position_instruments", {})
                 try:
                     quantity = _format_position_size(position, position_instruments if isinstance(position_instruments, dict) else {})
@@ -12192,8 +12199,14 @@ class KlineAnalysisWindow(QMainWindow):
                     pnl_currency = _infer_upl_currency(position)
                     pnl_text = self._format_account_chart_pnl(upl, pnl_currency)
                     if pnl_text:
-                        label += f" · 浮盈 {pnl_text} {pnl_currency}" if pnl_currency else f" · 浮盈 {pnl_text}"
-                add_line(inst_id, avg_price, label, color, "position")
+                        label += f" · 浮盈亏 {pnl_text} {pnl_currency}" if pnl_currency else f" · 浮盈亏 {pnl_text}"
+                    try:
+                        upl_value = Decimal(str(upl))
+                        if upl_value.is_finite():
+                            label_color = "#4ade80" if upl_value > 0 else "#f87171" if upl_value < 0 else "#94a3b8"
+                    except Exception:
+                        pass
+                add_line(inst_id, avg_price, label, color, "position", label_color=label_color)
                 for raw_keys, title, protection_color in (
                     (("tpTriggerPx", "takeProfitTriggerPrice"), "止盈", "#16a34a"),
                     (("slTriggerPx", "stopLossTriggerPrice"), "止损", "#ef4444"),
@@ -12308,15 +12321,18 @@ class KlineAnalysisWindow(QMainWindow):
                         pass
                 return raw_pnl, currency
 
-            def protection_label(order: object, title: str, quantity: str, price: object) -> str:
+            def protection_label(order: object, title: str, quantity: str, price: object, default_color: str) -> tuple[str, str]:
                 label = f"{title}触发 {quantity} @ {self._account_chart_number(price)}"
+                color = default_color
                 estimate = estimated_position_pnl(order, price)
                 if estimate is not None:
                     pnl, currency = estimate
                     pnl_text = self._format_account_chart_pnl(pnl, currency)
                     if pnl_text:
                         label += f" · 预估 {pnl_text} {currency}" if currency else f" · 预估 {pnl_text}"
-                return label
+                    if pnl.is_finite():
+                        color = "#4ade80" if pnl > 0 else "#f87171" if pnl < 0 else "#94a3b8"
+                return label, color
 
             for order in order_items or ():
                 state = str(getattr(order, "state", "") or "").strip().lower()
@@ -12353,11 +12369,12 @@ class KlineAnalysisWindow(QMainWindow):
                 ):
                     direct_price = getattr(order, attr_name, None)
                     if direct_price not in (None, "", "0", 0):
+                        label, pnl_color = protection_label(order, title, quantity, direct_price, protection_color)
                         add_line(
                             inst_id,
                             direct_price,
-                            protection_label(order, title, quantity, direct_price),
-                            protection_color,
+                            label,
+                            pnl_color,
                             "order",
                             editable_field=attr_name,
                             order_item=order,
@@ -12369,11 +12386,12 @@ class KlineAnalysisWindow(QMainWindow):
                             or protection_record.get(f"{prefix}TriggerPrice")
                         )
                         if protection_price not in (None, "", "0", 0):
+                            label, pnl_color = protection_label(order, title, quantity, protection_price, protection_color)
                             add_line(
                                 inst_id,
                                 protection_price,
-                                protection_label(order, title, quantity, protection_price),
-                                protection_color,
+                                label,
+                                pnl_color,
                                 "order",
                                 editable_field="take_profit_trigger_price" if prefix == "tp" else "stop_loss_trigger_price",
                                 order_item=order,
