@@ -32,6 +32,33 @@ class ReplayWindowTests(unittest.TestCase):
         self.root.destroy()
         self.temp.cleanup()
 
+    def test_reason_popup_focus_moves_to_controls_and_detail(self):
+        self.w.selected=[]
+        self.w.reasons()
+        self.root.update()
+        popup=self.w._reason_popup
+        def walk(widget):
+            for child in widget.winfo_children():
+                yield child
+                yield from walk(child)
+        widgets=list(walk(popup))
+        check=next(w for w in widgets if w.winfo_class()=='TCheckbutton')
+        detail=next(w for w in widgets if w.winfo_class()=='TButton' and w.cget('text')=='详细…')
+        check.focus_force()
+        self.root.update()
+        self.assertTrue(popup.winfo_exists())
+        check.invoke()
+        self.assertEqual(len(self.w.selected),1)
+        self.assertIn('已选1',self.w.reason_text.get())
+        with patch('okx_quant.replay_training_ui.manage_reasons',return_value=None) as manage:
+            detail.focus_force()
+            self.root.update()
+            self.assertTrue(popup.winfo_exists())
+            detail.invoke()
+            manage.assert_called_once()
+        self.assertIsNone(self.w._reason_popup)
+        self.assertTrue(self.w.preferences_path.exists())
+
     def test_startup_loads_btc_and_resumes_its_saved_training(self):
         from okx_quant.replay_training import save_state
         with tempfile.TemporaryDirectory() as td:
@@ -168,6 +195,7 @@ class ReplayWindowTests(unittest.TestCase):
         self.assertEqual(len(self.w.session.trades),1)
         self.assertIsNotNone(self.w.session.pending_trade)
         self.w.move(1)
+        self.root.update()
         self.assertIsNotNone(self.w.session.open_trade)
         labels=[item for item in self.w.canvas.find_withtag('trade_marker') if self.w.canvas.type(item)=='text']
         self.assertTrue(labels)
@@ -177,7 +205,8 @@ class ReplayWindowTests(unittest.TestCase):
         from okx_quant.replay_training import ReplayTrade
         self.w.session.trades=[
             ReplayTrade('long',290,100,95,110,5,qty=1,exit_i=291,exit=110,
-                        status='closed',fees=1,id=1,reason='止盈触发'),
+                        status='closed',fees=1,id=1,reason='TP',
+                        params={'rr':2,'fee_offset_multiplier':2,'dynamic_stop_enabled':False}),
             ReplayTrade('short',292,100,105,90,5,qty=1,exit_i=293,exit=110,
                         status='closed',fees=1,id=2,reason='止损触发'),
             ReplayTrade('long',294,100,95,110,5,qty=1,status='open',id=3),
@@ -194,12 +223,20 @@ class ReplayWindowTests(unittest.TestCase):
         self.assertEqual({self.w.canvas.itemcget(item,'fill') for item in close_items},
                          {'#36c49a','#f0717d'})
         self.assertIn('净盈亏：+9.00 U',self.w._trade_marker_details['trade_detail_1_exit'])
+        self.assertIn('退出条件：固定盈亏比止盈：净目标 2R（2倍手续费补偿）',
+                      self.w._trade_marker_details['trade_detail_1_exit'])
         self.assertIn('退出条件：止损触发',self.w._trade_marker_details['trade_detail_2_exit'])
         text_id=close_items[1]
         x,y=self.w.canvas.coords(text_id)
+        status_before=self.w.status.get()
         self.w.hover(SimpleNamespace(widget=self.w.canvas,x=int(x),y=int(y)))
-        self.assertIn('退出条件：止损触发',self.w.status.get())
-        self.assertTrue(self.w.canvas.find_withtag('trade_hover_tip'))
+        tooltip=self.w.canvas.find_withtag('trade_hover_tip')
+        self.assertTrue(tooltip)
+        self.assertEqual(self.w.status.get(),status_before)
+        self.w.hover(SimpleNamespace(widget=self.w.canvas,x=int(x),y=int(y)))
+        self.assertEqual(self.w.canvas.find_withtag('trade_hover_tip'),tooltip)
+        self.w._hide_trade_tooltip(SimpleNamespace(widget=self.w.canvas))
+        self.assertFalse(self.w.canvas.find_withtag('trade_hover_tip'))
 
     def test_actions_are_below_charts_and_legend_follows_visible_chart(self):
         self.assertEqual(self.w.action_panel.pack_info()['side'],'bottom')

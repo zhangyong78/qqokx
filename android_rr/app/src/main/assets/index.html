@@ -23,26 +23,26 @@
 <div class="app" id="app">
   <header class="topbar">
     <div class="brand"><div class="brand-mark">Q</div><div><span class="brand-name">QQOKX</span><span class="brand-sub">RR 限价报单</span></div></div>
-    <div class="top-right"><span class="sample" id="dataMode">离线示例数据</span><span class="environment">DEMO 模拟盘</span><span class="refresh-time" id="refreshTime">示例行情</span><button class="icon-button" id="refresh" title="刷新示例数据" aria-label="刷新示例数据">↻</button></div>
+    <div class="top-right"><span class="sample" id="dataMode">OKX 公共行情连接中</span><span class="environment">报单 Demo</span><span class="refresh-time" id="refreshTime">行情连接中</span><button class="icon-button" id="refresh" title="刷新 OKX 行情" aria-label="刷新 OKX 行情">↻</button></div>
   </header>
   <div class="workspace">
     <aside class="sidebar">
       <div><div class="side-heading">USDT 永续</div><div id="pairs"></div></div>
       <div class="side-divider"></div>
-      <div><div class="side-heading" id="sidebarPositionHeading">当前仓位 · 示例</div><div class="position-mini" id="sidebarPositionCard"><div class="mini-top"><span>BTC-USDT-SWAP</span><span class="long">● 多 · 示例</span></div><div class="mini-stats"><div><span>仓位</span><strong>0.08 BTC</strong></div><div><span>浮动盈亏</span><strong class="long">+48.36 U</strong></div></div></div></div>
-      <div class="sidebar-note" id="dataNote">离线示例数据；连接 Demo 服务后显示 OKX 行情与仓位。</div>
+      <div><div class="side-heading" id="sidebarPositionHeading">当前仓位 · OKX Demo</div><div class="position-mini" id="sidebarPositionCard">连接 Demo 服务后读取仓位</div></div>
+      <div class="sidebar-note" id="dataNote">行情直连 OKX 公共接口；连接 Demo 服务后可查看仓位并报单。</div>
     </aside>
     <main class="main">
-      <div class="market-head"><div><div class="symbol-title" id="symbolTitle">BTC-USDT-SWAP <small>永续合约</small></div><div class="market-price"><strong id="livePrice">91,842.6</strong><span>USDT · 示例最新价</span></div></div><div class="market-meta">标记价格 <b id="markPrice">91,838.2</b><br>24h 涨跌 <b style="color:#77d9ba">+2.34%</b></div></div>
+      <div class="market-head"><div><div class="symbol-title" id="symbolTitle">BTC-USDT-SWAP <small>永续合约</small></div><div class="market-price"><strong id="livePrice">—</strong><span>USDT · 最新价</span></div></div><div class="market-meta">标记价格 <b id="markPrice">—</b><br>24h 涨跌 <b id="change24h">—</b></div></div>
       <section class="card chart-card" aria-label="K线和RR计划示意图"><div class="chart-toolbar"><div class="timeframes"><button data-tf="5m">5m</button><button data-tf="15m">15m</button><button data-tf="1H" class="active">1H</button><button data-tf="4H">4H</button><button data-tf="1D">1D</button></div><div class="toolbar-actions"><button class="tool-button" id="connectApi">连接 Demo</button><button class="tool-button" id="checkOrder">查委托</button><button class="tool-button" id="openSettings">交易参数</button><button class="tool-button accent" id="createLong">RR 多</button><button class="tool-button" id="createShort">RR 空</button><button class="tool-button order" id="chartSubmit" disabled>确认报单</button><button class="panel-toggle" id="toggleLeft">收起左侧</button><button class="panel-toggle" id="toggleRight">收起右侧</button><button class="panel-toggle" id="toggleBottom">收起持仓</button><button class="panel-toggle" id="expandChart">图表全屏</button></div></div><div class="chart-wrap"><svg id="chart" viewBox="0 0 620 340" preserveAspectRatio="none" role="img" aria-label="K线及入场、止损、止盈价格线"></svg><div class="chart-legend"><b id="chartLabel">BTC / USDT</b><span id="chartStatus">点击 RR 多，根据当前 K 线生成计划</span></div><div class="chart-empty" id="chartEmpty">参数设置 → RR 多 → 拖动 E / S / T → 确认报单</div></div><div class="chart-foot"><span>委托入场 <strong id="footEntry">—</strong></span><span>止损 <strong id="footStop">—</strong></span><span>止盈 <strong id="footTarget">—</strong></span></div></section>
-      <div class="section-top"><h2>当前持仓</h2><span>示例仓位 · 正式版从 OKX 查询</span></div>
-      <section class="card position-card" id="positionCard" aria-label="持仓"><div class="main-position">BTC-USDT-SWAP <span class="pill">多 · 逐仓 5×</span></div><div class="metric"><span>持仓数量</span><strong>0.08 BTC</strong></div><div class="metric"><span>开仓均价</span><strong>91,240.0</strong></div><div class="metric"><span>浮动盈亏</span><strong class="up">+48.36 USDT</strong></div><div class="protection">保护状态 <b>● 止盈止损已挂出</b><span style="color:#8194a0">　止损 90,500 · 止盈 94,000</span></div></section>
+      <div class="section-top"><h2>当前持仓</h2><span>OKX Demo 私有仓位</span></div>
+      <section class="card position-card" id="positionCard" aria-label="持仓">连接 Demo 服务后读取仓位</section>
     </main>
     <aside class="ticket" aria-label="RR限价委托表单"><div class="ticket-title"><h1>RR 限价报单</h1><span>委托限价 · 开仓</span></div>
       <div class="direction"><button class="active long-button" data-side="long">买入开多</button><button class="short-button" data-side="short">卖出开空</button></div>
-      <div class="field"><label for="entry">委托入场价 <small>Entry</small></label><div class="input-wrap"><input id="entry" type="number" min="0" step="0.1" value="91800" inputmode="decimal"><span>USDT</span></div></div>
-      <div class="field"><label for="stop">止损触发价 <small>SL</small></label><div class="input-wrap"><input id="stop" type="number" min="0" step="0.1" value="90800" inputmode="decimal"><span>USDT</span></div></div>
-      <div class="field"><label for="target">止盈触发价 <small>TP</small></label><div class="input-wrap"><input id="target" type="number" min="0" step="0.1" value="93800" inputmode="decimal"><span>USDT</span></div></div>
+      <div class="field"><label for="entry">委托入场价 <small>Entry</small></label><div class="input-wrap"><input id="entry" type="number" min="0" step="0.1" placeholder="生成 RR 计划" inputmode="decimal"><span>USDT</span></div></div>
+      <div class="field"><label for="stop">止损触发价 <small>SL</small></label><div class="input-wrap"><input id="stop" type="number" min="0" step="0.1" placeholder="生成 RR 计划" inputmode="decimal"><span>USDT</span></div></div>
+      <div class="field"><label for="target">止盈触发价 <small>TP</small></label><div class="input-wrap"><input id="target" type="number" min="0" step="0.1" placeholder="生成 RR 计划" inputmode="decimal"><span>USDT</span></div></div>
       <div class="divider"></div>
       <div class="field"><label for="risk">本笔风险金额 <small>Risk budget</small></label><div class="input-wrap"><input id="risk" type="number" min="0" step="1" value="100" inputmode="decimal"><span>USDT</span></div><small class="note">输入可承受亏损，预览自动计算委托数量</small></div>
       <div class="risk-result"><div class="risk-top"><span>预计盈亏比</span><strong id="rrValue">1 : 2.00</strong></div><div class="risk-grid"><div><span>粗算币数量</span><b id="baseSize">0.1000 BTC</b></div><div><span>价差风险</span><b id="effectiveRisk">100.00 USDT</b></div><div><span>委托张数</span><b id="contractSize">待服务端核算</b></div><div><span>预计保证金</span><b id="margin">待服务端核算</b></div></div><div class="risk-error" id="error"></div></div>
@@ -54,10 +54,10 @@
 <div class="modal-backdrop" id="settingsModal" role="dialog" aria-modal="true" aria-label="交易参数"><div class="modal"><h2>交易参数</h2><p>设置后点击 RR 多，按当前已收盘 K 线生成委托入场、止损和止盈画线。</p><div class="settings-grid"><label>止损参考 K 线数<input id="settingLookback" type="number" min="1" max="30" step="1" value="3"></label><label>止损 ATR14 缓冲倍数<input id="settingAtr" type="number" min="0" max="10" step="0.1" value="0.5"></label><label>止损额外偏移价差<input id="settingOffset" type="number" min="0" step="0.1" value="0"></label><label>目标风险收益比<input id="settingRr" type="number" min="0.1" max="20" step="0.1" value="2"></label><label class="wide">本笔风险金额 · USDT<input id="settingRisk" type="number" min="1" step="1" value="100"></label></div><p class="settings-help">多头止损 = 最近 N 根最低价 − ATR14 × 缓冲倍数 − 额外偏移。空头对称。拖动入场或止损会按当前 RR 重算止盈。</p><div class="ema-row"><label><input type="checkbox" data-ema="21" checked> EMA21</label><label><input type="checkbox" data-ema="55" checked> EMA55</label><label><input type="checkbox" data-ema="114"> EMA114</label><label><input type="checkbox" data-ema="233"> EMA233</label></div><div class="settings-error" id="settingsError"></div><div class="modal-actions"><button id="closeSettings">取消</button><button class="demo-confirm" id="saveSettings">保存参数</button></div></div></div>
 <script>
   const market = {
-    BTC: { name: 'BTC-USDT-SWAP', price: 91842.6, mark: 91838.2, change: '+2.34%', positive: true },
-    ETH: { name: 'ETH-USDT-SWAP', price: 3248.7, mark: 3248.1, change: '+1.82%', positive: true },
-    SOL: { name: 'SOL-USDT-SWAP', price: 143.28, mark: 143.25, change: '−0.64%', positive: false },
-    DOGE: { name: 'DOGE-USDT-SWAP', price: .1842, mark: .1841, change: '+0.91%', positive: true }
+    BTC: { name: 'BTC-USDT-SWAP', price: null, mark: null, change: '—', positive: true },
+    ETH: { name: 'ETH-USDT-SWAP', price: null, mark: null, change: '—', positive: true },
+    SOL: { name: 'SOL-USDT-SWAP', price: null, mark: null, change: '—', positive: true },
+    DOGE: { name: 'DOGE-USDT-SWAP', price: null, mark: null, change: '—', positive: true }
   };
   const $ = id => document.getElementById(id);
   const format = (value, digits = 2) => Number(value).toLocaleString('en-US', {
@@ -73,28 +73,13 @@
   let dragScale = null;
   let chartScale = null;
   let settings = { lookback: 3, atrMultiplier: .5, offset: 0, rr: 2, risk: 100 };
-  let candles = createCandles(symbol);
-
-  function createCandles(key) {
-    const price = market[key].price;
-    const result = [];
-    let previous = price * .986;
-    for (let index = 0; index < 260; index++) {
-      const distance = index - 259;
-      const close = price * (1 + .0018 * Math.sin(distance * .18)
-        + .003 * Math.sin(distance * .05) + distance / 259 * .004);
-      const spread = price * (.0007 + index % 4 * .00018);
-      result.push({ open: previous, high: Math.max(previous, close) + spread,
-        low: Math.min(previous, close) - spread, close });
-      previous = close;
-    }
-    return result;
-  }
+  let candles = [];
+  let timeframe = '1H';
 
   function renderPairs() {
     $('pairs').innerHTML = Object.entries(market).map(([key, item]) =>
       `<button class="pair ${key === symbol ? 'active' : ''}" data-symbol="${key}">
-        <span><span class="pair-name">${key} / USDT</span><span class="pair-price">${liveMarket && key === symbol ? format(item.price, key === 'DOGE' ? 4 : 2) : (apiBase ? '待刷新' : format(item.price, key === 'DOGE' ? 4 : 2))}</span></span>
+        <span><span class="pair-name">${key} / USDT</span><span class="pair-price">${item.price ? format(item.price, key === 'DOGE' ? 4 : 2) : '—'}</span></span>
         <span class="change ${item.positive ? '' : 'negative'}">${item.change}</span></button>`
     ).join('');
     document.querySelectorAll('[data-symbol]').forEach(button => {
@@ -104,20 +89,20 @@
 
   function selectSymbol(key) {
     symbol = key;
-    candles = createCandles(key);
+    liveMarket = false;
+    candles = [];
     draft = false;
-    const entry = candles.at(-1).close;
-    $('entry').value = entry.toFixed(digits());
-    $('stop').value = (entry * .99).toFixed(digits());
-    $('target').value = (entry * 1.02).toFixed(digits());
+    $('entry').value = '';
+    $('stop').value = '';
+    $('target').value = '';
     $('symbolTitle').innerHTML = market[key].name + ' <small>永续合约</small>';
-    $('livePrice').textContent = format(market[key].price, digits());
-    $('markPrice').textContent = format(market[key].mark, digits());
+    $('livePrice').textContent = '加载中';
+    $('markPrice').textContent = '加载中';
     $('chartLabel').textContent = key + ' / USDT';
-    $('chartStatus').textContent = '点击 RR 多，根据当前 K 线生成计划';
+    $('chartStatus').textContent = '正在连接 OKX 公共行情…';
     renderPairs();
     update();
-    if (apiBase) { liveMarket = false; lockTimeframes(); syncDemo().catch(e => { $('chartStatus').textContent = 'Demo 同步失败，禁止报单：' + e.message; }); }
+    syncMarket().catch(showMarketError);
   }
 
   function averageTrueRange() {
@@ -137,7 +122,7 @@
   }
 
   function createRr(nextSide) {
-    if (apiBase && !liveMarket) { $('chartStatus').textContent = '行情未同步，禁止使用示例 K 线报单'; return; }
+    if (!liveMarket) { $('chartStatus').textContent = 'OKX 实时行情尚未加载，不能生成 RR 计划'; return; }
     setSide(nextSide);
     const recent = candles.slice(-settings.lookback);
     const entry = candles.at(-1).close;
@@ -159,7 +144,7 @@
     $('stop').value = stop.toFixed(digits());
     $('target').value = target.toFixed(digits());
     $('risk').value = settings.risk;
-    $('chartStatus').textContent = `已生成 RR ${nextSide === 'long' ? '多' : '空'} · 最近 ${recent.length} 根 K 线 · ATR14 缓冲 ${settings.atrMultiplier} 倍`;
+    $('chartStatus').textContent = `已生成 RR ${nextSide === 'long' ? '多' : '空'} · ${timeframe} 最近 ${recent.length} 根 K 线 · ATR14 缓冲 ${settings.atrMultiplier} 倍`;
     update();
   }
 
@@ -193,7 +178,7 @@
     const stop = +$('stop').value;
     const target = +$('target').value;
     const risk = +$('risk').value;
-    const valid = draft && entry > 0 && stop > 0 && target > 0 && risk > 0 && (!apiBase || liveMarket)
+    const valid = draft && liveMarket && entry > 0 && stop > 0 && target > 0 && risk > 0
       && (side === 'long' ? stop < entry && target > entry : stop > entry && target < entry);
     $('error').textContent = draft && !valid ? '请检查方向、价格位置和风险金额' : '';
     $('submit').disabled = !valid;
@@ -224,6 +209,11 @@
     const height = Math.max(240, bounds.height);
     svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
     const visible = candles.slice(-42);
+    if (!visible.length) {
+      chartScale = null;
+      svg.innerHTML = `<text x="${width / 2}" y="${height / 2}" text-anchor="middle" fill="#82939f" font-size="13">等待 OKX 公共 K 线数据</text>`;
+      return;
+    }
     const levels = visible.flatMap(bar => [bar.high, bar.low]);
     if (draft) levels.push(+$('entry').value, +$('stop').value, +$('target').value);
     const min = Math.min(...levels);
@@ -278,7 +268,7 @@
     $('confirmTarget').textContent = format(+$('target').value, digits()) + ' / ' + format(+$('risk').value, 0) + ' U';
     $('modal').classList.add('open');
     const confirmButton = $('demoConfirm');
-    if (!apiBase) { currentPreview = null; confirmButton.disabled = false; confirmButton.textContent = '确认效果（离线）'; $('confirmSizeRisk').textContent = '离线示例，不可报单'; $('confirmQuote').textContent = '示例数据'; return; }
+    if (!apiBase) { currentPreview = null; confirmButton.disabled = true; confirmButton.textContent = '请先连接 Demo 服务'; $('confirmSizeRisk').textContent = '未连接 Demo 服务'; $('confirmQuote').textContent = '行情来自 OKX 公共接口'; $('previewError').textContent = '查看行情无需登录；提交报单前请连接 Demo 服务。'; return; }
     confirmButton.disabled = true; confirmButton.textContent = '核算中…'; $('previewError').textContent = ''; $('confirmSizeRisk').textContent = '等待预览'; $('confirmQuote').textContent = '等待预览';
     const params = { instId:market[symbol].name, side, entry:$('entry').value, stop:$('stop').value, target:$('target').value, risk:$('risk').value };
     try {
@@ -339,7 +329,13 @@
   document.querySelectorAll('.timeframes button').forEach(button => {
     button.onclick = () => {
       document.querySelectorAll('.timeframes button').forEach(item => item.classList.toggle('active', item === button));
-      draw();
+      timeframe = button.dataset.tf;
+      liveMarket = false;
+      draft = false;
+      candles = [];
+      update();
+      $('chartStatus').textContent = `正在加载 OKX ${timeframe} K 线…`;
+      syncMarket().catch(showMarketError);
     };
   });
   ['entry', 'stop', 'target'].forEach(key => {
@@ -353,34 +349,88 @@
     });
   });
   $('risk').addEventListener('input', update);
-  $('refresh').onclick = () => { $('refreshTime').textContent = '示例数据已重绘'; draw(); };
+  $('refresh').onclick = async () => {
+    $('refreshTime').textContent = '正在刷新 OKX 行情…';
+    try { await syncMarket(); }
+    catch (e) { showMarketError(e); return; }
+    if (apiBase) try { await syncPositions(); }
+    catch (e) { $('chartStatus').textContent += ' · Demo 仓位读取失败：' + e.message; }
+  };
   $('submit').onclick = showConfirmation;
   $('chartSubmit').onclick = showConfirmation;
   $('closeModal').onclick = () => $('modal').classList.remove('open');
   let apiBase = localStorage.getItem('rrApiBase') || '';
   let apiToken = localStorage.getItem('rrApiToken') || '';
   let liveMarket = false;
+  let marketRequestId = 0;
   function newRequestId() { const b = new Uint8Array(16); crypto.getRandomValues(b); b[6] = (b[6] & 15) | 64; b[8] = (b[8] & 63) | 128; const h = [...b].map(x => x.toString(16).padStart(2,'0')).join(''); return `${h.slice(0,8)}-${h.slice(8,12)}-${h.slice(12,16)}-${h.slice(16,20)}-${h.slice(20)}`; }
-  function lockTimeframes() { document.querySelectorAll('[data-tf]').forEach(b => { const enabled = b.dataset.tf === '1H'; b.disabled = !enabled; b.title = enabled ? 'Demo 服务当前仅提供 1H K 线' : '当前 API 仅支持 1H'; }); }
+  async function okxPublic(path, params) {
+    const query = new URLSearchParams(params);
+    const response = await fetch(`https://www.okx.com${path}?${query.toString()}`, { cache: 'no-store' });
+    if (!response.ok) throw new Error(`OKX HTTP ${response.status}`);
+    const payload = await response.json();
+    if (payload.code !== '0' || !Array.isArray(payload.data)) throw new Error(payload.msg || 'OKX 公共行情接口返回异常');
+    return payload.data;
+  }
+  function showMarketError(error) {
+    liveMarket = false;
+    candles = [];
+    draft = false;
+    market[symbol].price = null;
+    market[symbol].mark = null;
+    $('livePrice').textContent = '—';
+    $('markPrice').textContent = '—';
+    $('change24h').textContent = '—';
+    renderPairs();
+    update();
+    $('chartStatus').textContent = 'OKX 行情连接失败，已禁用 RR 报单：' + error.message;
+    $('refreshTime').textContent = 'OKX 行情不可用';
+    $('dataNote').textContent = '行情直连 OKX 失败；请检查网络后刷新。没有使用示例数据。';
+  }
   async function api(path, options = {}) {
     if (!apiBase || !apiToken) throw new Error('请先连接 Demo 服务');
     const response = await fetch(apiBase + path, { ...options, headers: { 'X-QQOKX-Token': apiToken, 'Content-Type': 'application/json', ...(options.headers || {}) } });
     const payload = await response.json(); if (!response.ok) throw new Error(payload.error || '服务请求失败'); return payload;
   }
-  async function syncDemo() {
-    liveMarket = false; update();
+  async function syncMarket() {
+    liveMarket = false; draft = false; update();
+    const requestId = ++marketRequestId;
     const requestedSymbol = symbol;
-    const data = await api('/v1/market?instId=' + encodeURIComponent(market[requestedSymbol].name));
-    if (requestedSymbol !== symbol) return;
-    if (data.environment !== 'DEMO') throw new Error('服务端环境不是 Demo');
-    market[requestedSymbol].price = Number(data.ticker.last); market[requestedSymbol].mark = Number(data.ticker.mark || data.ticker.last);
-    candles = data.candles.map(c => ({ ...c, ts:Number(c.ts), open:Number(c.open), high:Number(c.high), low:Number(c.low), close:Number(c.close), volume:Number(c.volume), confirmed:true }));
-    $('livePrice').textContent = format(market[requestedSymbol].price, digits()); $('markPrice').textContent = format(market[requestedSymbol].mark, digits());
-    liveMarket = candles.length >= 15; if (!liveMarket) { update(); throw new Error('Demo 已收盘 1H K 线不足 15 根，禁止生成订单'); }
-    draw(); renderPairs(); $('dataMode').textContent = `当前合约 ${market[requestedSymbol].name} · OKX Demo；其他币待刷新`; $('refreshTime').textContent = 'OKX Demo 实时数据 · 1H 已收盘 K 线';
-    const rows = await api('/v1/positions'); if (requestedSymbol !== symbol) return;
+    const requestedTimeframe = timeframe;
+    const instId = market[requestedSymbol].name;
+    let tickers, marks, rows;
+    try {
+      [tickers, marks, rows] = await Promise.all([
+        okxPublic('/api/v5/market/ticker', { instId }),
+        okxPublic('/api/v5/public/mark-price', { instType: 'SWAP', instId }),
+        okxPublic('/api/v5/market/candles', { instId, bar: requestedTimeframe, limit: '300' })
+      ]);
+    } catch (error) { if (requestId !== marketRequestId) return; throw error; }
+    if (requestId !== marketRequestId || requestedSymbol !== symbol || requestedTimeframe !== timeframe) return;
+    if (!tickers.length || !marks.length) throw new Error('OKX 未返回当前合约报价');
+    const ticker = tickers[0];
+    market[requestedSymbol].price = Number(ticker.last);
+    market[requestedSymbol].mark = Number(marks[0].markPx || ticker.last);
+    market[requestedSymbol].change = Number(ticker.last) >= Number(ticker.open24h) ? '+' + ((Number(ticker.last) / Number(ticker.open24h) - 1) * 100).toFixed(2) + '%' : ((Number(ticker.last) / Number(ticker.open24h) - 1) * 100).toFixed(2) + '%';
+    market[requestedSymbol].positive = Number(ticker.last) >= Number(ticker.open24h);
+    candles = rows.filter(c => c[8] === '1').map(c => ({ ts:Number(c[0]), open:Number(c[1]), high:Number(c[2]), low:Number(c[3]), close:Number(c[4]), volume:Number(c[5]), confirmed:true })).reverse();
+    $('livePrice').textContent = format(market[requestedSymbol].price, digits());
+    $('markPrice').textContent = format(market[requestedSymbol].mark, digits());
+    $('change24h').textContent = market[requestedSymbol].change;
+    $('change24h').style.color = market[requestedSymbol].positive ? '#77d9ba' : '#ef8179';
+    renderPairs();
+    liveMarket = candles.length >= 15;
+    if (!liveMarket) { update(); throw new Error('OKX 已收盘 K 线不足 15 根，禁止生成订单计划'); }
+    draw();
+    $('dataMode').textContent = `行情来源：OKX 公共接口 · ${instId}`;
+    $('refreshTime').textContent = `OKX ${timeframe} K 线 · ${new Date(Number(ticker.ts)).toLocaleTimeString()}`;
+    $('dataNote').textContent = apiBase ? '行情来自 OKX 公共接口；仓位和报单服务连接 OKX Demo。' : '行情来自 OKX 公共接口；连接 Demo 服务后可查看仓位并提交限价报单。';
+    $('chartStatus').textContent = `OKX 公共行情已连接 · ${timeframe} · 已收盘 K 线 ${candles.length} 根`;
+  }
+  async function syncPositions() {
+    if (!apiBase) return;
+    const rows = await api('/v1/positions');
     $('sidebarPositionHeading').textContent = '当前仓位 · OKX Demo';
-    $('dataNote').textContent = '在线：行情与仓位来自已连接的 OKX Demo profile；订单仅提交到 Demo。';
     const sideCard = $('sidebarPositionCard'); sideCard.replaceChildren();
     if (!rows.positions.length) sideCard.textContent = '当前无 Demo 持仓';
     else for (const pos of rows.positions) {
@@ -397,18 +447,17 @@
     const card = $('positionCard'); card.replaceChildren();
     if (!rows.positions.length) { card.textContent = '当前无 Demo 持仓'; }
     else for (const pos of rows.positions) { const row = document.createElement('div'); row.className = 'main-position'; row.textContent = `${pos.instId} · ${pos.posSide} · 数量 ${pos.position} · 均价 ${pos.avgPrice ?? '—'} · 浮盈亏 ${pos.unrealizedPnl ?? '—'} USDT`; card.appendChild(row); }
-    $('chartStatus').textContent = 'OKX Demo · 持仓 ' + rows.positions.length + ' 条'; lockTimeframes();
+    $('chartStatus').textContent += ` · Demo 持仓 ${rows.positions.length} 条`;
   }
   $('connectApi').onclick = async () => {
     const base = prompt('Demo API HTTPS 地址（例如 https://电脑IP:8787）', apiBase); if (!base) return;
     const token = prompt('QQOKX_MOBILE_TOKEN', apiToken); if (!token) return;
     apiBase = base.replace(/\/$/, ''); apiToken = token; localStorage.setItem('rrApiBase', apiBase); localStorage.setItem('rrApiToken', apiToken);
-    try { await syncDemo(); lockTimeframes(); alert('已连接 Demo 服务'); } catch (e) { liveMarket = false; update(); $('chartStatus').textContent = 'API 错误，已禁用报单: ' + e.message; $('refreshTime').textContent = 'API 错误: ' + e.message; $('dataNote').textContent = 'Demo 连接失败；仓位不可用。'; $('sidebarPositionCard').textContent = 'Demo 仓位读取失败'; $('positionCard').textContent = 'Demo 仓位读取失败'; }
+    try { await syncPositions(); $('dataNote').textContent = '行情来自 OKX 公共接口；仓位和订单服务连接 OKX Demo。'; alert('已连接 Demo 服务'); } catch (e) { $('chartStatus').textContent = 'Demo 连接失败：' + e.message; $('dataNote').textContent = 'Demo 服务连接失败；OKX 公共行情仍可查看。'; $('sidebarPositionCard').textContent = 'Demo 仓位读取失败'; $('positionCard').textContent = 'Demo 仓位读取失败'; }
   };
-  $('refresh').onclick = async () => { try { await syncDemo(); } catch (e) { liveMarket = false; update(); $('chartStatus').textContent = 'Demo 同步失败，已禁用报单'; $('refreshTime').textContent = '示例数据 · ' + e.message; $('dataNote').textContent = 'Demo 同步失败；仓位不可用。'; $('sidebarPositionCard').textContent = 'Demo 仓位读取失败'; $('positionCard').textContent = 'Demo 仓位读取失败'; } };
   $('checkOrder').onclick = async () => { const pending = JSON.parse(localStorage.getItem('rrPendingOrder') || 'null'); if (!pending) { $('chartStatus').textContent = '没有待查 Demo 委托'; return; } try { const result = pending.clOrdId ? await api('/v1/orders/' + pending.clOrdId) : await api('/v1/orders', { method:'POST', body:JSON.stringify(pending) }); if (result.clOrdId && !pending.clOrdId) { pending.clOrdId = result.clOrdId; localStorage.setItem('rrPendingOrder', JSON.stringify(pending)); } const state = result.order?.state || result.state || 'unknown'; const msg = `Demo 委托 ${pending.clOrdId || ''} · ${state} · 保护需在 OKX 核验`; $('chartStatus').textContent = msg; $('refreshTime').textContent = msg; } catch(e) { $('chartStatus').textContent = '查单失败：' + e.message; } };
   $('demoConfirm').onclick = async () => {
-    if (!apiBase) { $('modal').classList.remove('open'); $('refreshTime').textContent = '离线示例已确认 · 未下单'; return; }
+    if (!apiBase) { $('previewError').textContent = '请先连接 Demo 服务；当前行情预览不会提交订单。'; return; }
     const button = $('demoConfirm'); button.disabled = true;
     try {
       let pending = JSON.parse(localStorage.getItem('rrPendingOrder') || 'null');
@@ -445,7 +494,12 @@
   }
   new ResizeObserver(() => draw()).observe($('chart'));
   renderPairs();
-  if (apiBase) { liveMarket = false; lockTimeframes(); syncDemo().catch(e => { $('chartStatus').textContent = 'Demo 同步失败，禁止报单：' + e.message; }); }
+  $('dataMode').textContent = 'OKX 公共行情连接中';
+  $('sidebarPositionCard').textContent = apiBase ? '正在读取 OKX Demo 仓位…' : '连接 Demo 服务后读取仓位';
+  $('positionCard').textContent = apiBase ? '正在读取 OKX Demo 仓位…' : '连接 Demo 服务后读取仓位';
+  syncMarket().catch(e => { showMarketError(e); }).then(() => {
+    if (apiBase) syncPositions().catch(e => { $('chartStatus').textContent += ' · Demo 仓位读取失败：' + e.message; });
+  });
   update();
 </script>
 </body>

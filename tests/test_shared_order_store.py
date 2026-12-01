@@ -90,6 +90,22 @@ class SharedOrderStoreTest(TestCase):
         store.publish_order_updates(profile_name="moni", environment="demo", orders=[order])
         self.assertEqual(store.snapshot_for(profile_name="moni", environment="demo").current_order_views, ())
 
+    def test_authoritative_empty_refresh_removes_concurrent_stale_live_update(self) -> None:
+        store = SharedOrderStore()
+        stale_ws = _view(timestamp=10)
+        store.publish_order_updates(profile_name="moni", environment="demo", orders=[stale_ws])
+        refresh_started_revision = 0
+        # A delayed realtime snapshot arrives while the REST refresh is in flight.
+        store.publish_order_updates(
+            profile_name="moni", environment="demo", orders=[_view(timestamp=11)]
+        )
+
+        store.publish_current_orders(
+            profile_name="moni", environment="demo", orders=[], started_revision=refresh_started_revision
+        )
+
+        self.assertEqual(store.snapshot_for(profile_name="moni", environment="demo").current_order_views, ())
+
     @patch("roll_terminal_qt.shared_order_store.OkxRestClient")
     @patch("roll_terminal_qt.shared_order_store.load_cached_order_history", return_value=[])
     @patch("roll_terminal_qt.shared_order_store.load_current_order_views")

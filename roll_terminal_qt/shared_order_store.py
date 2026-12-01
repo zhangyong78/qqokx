@@ -222,10 +222,16 @@ class SharedOrderStore(QObject):
             if candidate is not None and _prefer_order(candidate, update):
                 overrides[identity] = (revision, candidate)
             elif (
-                candidate is None and started_revision is not None and revision <= started_revision
+                candidate is None
+                and started_revision is not None
                 and update.raw.get("_feed_source") != "submit_ack"
                 and update.state not in _TERMINAL_ORDER_STATES
             ):
+                # A complete REST snapshot is authoritative for whether an
+                # order is still pending. Do not let a concurrent WS/account
+                # observation resurrect a row that the exchange omitted.
+                # Submit acknowledgements are the sole exception: they may
+                # arrive before the exchange exposes the newly accepted order.
                 del overrides[identity]
             else:
                 rows[identity] = update

@@ -8559,6 +8559,7 @@ class KlineAnalysisWindow(QMainWindow):
     def resizeEvent(self, event) -> None:  # noqa: ANN001
         super().resizeEvent(event)
         self._schedule_chart_layout_refresh(80)
+        QTimer.singleShot(0, self._refresh_header_scroll_content_sizes)
 
     def refresh_global_font(self) -> None:
         """Recompute the header's scroll content after the application font changes."""
@@ -8576,25 +8577,28 @@ class KlineAnalysisWindow(QMainWindow):
 
     def _refresh_primary_header_button_sizes(self) -> None:
         """Keep period and chart-count button cells wide enough for the active font."""
-        buttons = list(self._primary_period_buttons.values())
-        buttons.extend(getattr(self, "_chart_count_buttons", {}).values())
-        for button in buttons:
+        period_buttons = list(self._primary_period_buttons.values())
+        chart_count_buttons = list(getattr(self, "_chart_count_buttons", {}).values())
+        for button in period_buttons + chart_count_buttons:
             button.ensurePolished()
             hint = button.sizeHint()
             text_width = button.fontMetrics().horizontalAdvance(button.text())
             text_height = button.fontMetrics().height()
             # The global stylesheet's padding can be too tight for these compact
             # toolbar cells at large font sizes. Keep an explicit text margin.
-            extra_width = 32 if button in self._primary_period_buttons.values() else 24
+            if button in period_buttons:
+                width = max(_PRIMARY_PERIOD_BUTTON_WIDTH, hint.width() + 12, text_width + 32)
+            else:
+                width = max(32, text_width + 20)
             button.setFixedSize(
-                max(_PRIMARY_PERIOD_BUTTON_WIDTH, hint.width() + 12, text_width + extra_width),
+                width,
                 max(_PRIMARY_PERIOD_BUTTON_HEIGHT, hint.height(), text_height + 12),
             )
 
     def _refresh_header_scroll_content_sizes(self) -> None:
         for content, scroll, minimum_height in (
-            (self._header_top_content, self._header_top_scroll, 56),
-            (self._header_workspace_content, self._header_workspace_scroll, 70),
+            (self._header_top_content, self._header_top_scroll, 42),
+            (self._header_workspace_content, self._header_workspace_scroll, 42),
         ):
             if content is None or scroll is None:
                 continue
@@ -8603,7 +8607,7 @@ class KlineAnalysisWindow(QMainWindow):
                 layout.invalidate()
                 layout.activate()
             content.adjustSize()
-            bar_height = scroll.horizontalScrollBar().sizeHint().height()
+            bar_height = scroll.horizontalScrollBar().sizeHint().height() if content.width() > scroll.viewport().width() else 0
             scroll.setFixedHeight(max(minimum_height, content.sizeHint().height() + bar_height))
             scroll.updateGeometry()
 
@@ -8838,42 +8842,36 @@ class KlineAnalysisWindow(QMainWindow):
         # horizontal minimum width to the top-level window.
         header.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         header_layout = QVBoxLayout(header)
-        header_layout.setContentsMargins(12, 8, 12, 8)
-        header_layout.setSpacing(6)
+        header_layout.setContentsMargins(12, 4, 12, 4)
+        header_layout.setSpacing(3)
 
-        preset_row = QHBoxLayout()
         self._view_preset_label = QLabel()
-        preset_row.addWidget(self._view_preset_label)
         self._view_preset_bar = QTabBar()
         self._view_preset_bar.setUsesScrollButtons(True)
         self._view_preset_bar.setExpanding(False)
+        self._view_preset_bar.setMinimumWidth(100)
+        self._view_preset_bar.setMaximumWidth(640)
         self._view_preset_bar.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self._view_preset_bar.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self._view_preset_bar.tabBarClicked.connect(self._on_view_preset_selected)
         self._view_preset_bar.customContextMenuRequested.connect(self._show_view_preset_menu)
-        preset_row.addWidget(self._view_preset_bar, 1)
         save_preset_btn = QPushButton("保存当前")
         save_preset_btn.clicked.connect(self._save_view_preset_as)
-        preset_row.addWidget(save_preset_btn)
         self._load_view_presets()
 
         top_row = QHBoxLayout()
+        top_row.setContentsMargins(0, 0, 0, 0)
         top_row.setSpacing(8)
 
-        title = QLabel("K线分析")
-        title.setObjectName("Subtle")
-        title.setMinimumWidth(100)
-        top_row.addWidget(title, 0)
-
-        top_row.addSpacing(12)
-        top_row.addWidget(QLabel("交易对"))
         self._symbol_combo = _WidePopupComboBox()
         self._symbol_combo.addItems(KLINE_SYMBOL_OPTIONS)
         self._symbol_combo.setMinimumWidth(_HEADER_SYMBOL_INPUT_MIN_WIDTH)
         self._symbol_combo.setMaximumWidth(_HEADER_SYMBOL_INPUT_MAX_WIDTH)
         self._symbol_combo.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         self._symbol_combo.currentTextChanged.connect(lambda _symbol: self._on_symbol_confirmed())
-        top_row.addWidget(self._symbol_combo, 0)
+        # Keep the primary symbol model for existing selection/preset logic;
+        # the visible symbol tabs below are the user's primary selector.
+        self._symbol_combo.hide()
 
         top_row.addSpacing(8)
         self._api_profile_label = QLabel("API")
@@ -8930,13 +8928,14 @@ class KlineAnalysisWindow(QMainWindow):
         chart_count_layout = QHBoxLayout(chart_count_group_widget)
         chart_count_layout.setContentsMargins(8, 3, 8, 3)
         chart_count_layout.setSpacing(6)
-        chart_count_layout.addWidget(QLabel("图区"))
+        chart_count_group_widget.setToolTip("选择显示 1、2、3 或 4 个图表")
         chart_count_group = QButtonGroup(header)
         chart_count_group.setExclusive(True)
-        for count_label, count in (("1图", 1), ("2图", 2), ("3图", 3), ("4图", 4)):
+        for count_label, count in (("1", 1), ("2", 2), ("3", 3), ("4", 4)):
             button = QPushButton(count_label)
             button.setCheckable(True)
             button.setFixedHeight(_PRIMARY_PERIOD_BUTTON_HEIGHT)
+            button.setFixedWidth(34)
             chart_count_group.addButton(button, count)
             button.clicked.connect(lambda _checked=False, value=count: self._set_chart_count(value))
             chart_count_layout.addWidget(button)
@@ -8945,6 +8944,10 @@ class KlineAnalysisWindow(QMainWindow):
             self._chart_count_buttons[count] = button
         self._chart_count_buttons[1].setChecked(True)
         top_row.addWidget(chart_count_group_widget, 0)
+        top_row.addSpacing(6)
+        top_row.addWidget(self._view_preset_label, 0)
+        top_row.addWidget(self._view_preset_bar, 1)
+        top_row.addWidget(save_preset_btn, 0)
         self._refresh_primary_header_button_sizes()
 
         self._toggle_left_panel_btn = QPushButton("显示左栏")
@@ -9419,6 +9422,7 @@ class KlineAnalysisWindow(QMainWindow):
         self._chart_range_mode_btn = QPushButton("全量视图")
         self._chart_range_mode_btn.clicked.connect(self._toggle_chart_view_range_mode)
         workspace_row = QHBoxLayout()
+        workspace_row.setContentsMargins(0, 0, 0, 0)
         workspace_row.addWidget(self._toggle_left_panel_btn, 0)
         workspace_row.setSpacing(8)
         self._header_menu_buttons = {}
@@ -9496,7 +9500,6 @@ class KlineAnalysisWindow(QMainWindow):
         top_scroll.setFixedHeight(56)
         top_scroll.setWidget(top_content)
         header_layout.addWidget(top_scroll)
-        header_layout.addLayout(preset_row)
         workspace_content = QWidget(header)
         self._header_workspace_content = workspace_content
         workspace_content.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)

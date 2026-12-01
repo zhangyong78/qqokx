@@ -15,7 +15,7 @@ from pathlib import Path
 from tkinter import messagebox, simpledialog, ttk
 
 from .replay_training import (CHINA, HOUR, ReplaySession, aggregate_bars, context,
-                              ema, load_bars, load_symbols, patterns, save_state)
+                              ema, fixed_rr_target, load_bars, load_symbols, patterns, save_state)
 from .replay_training_dialogs import DEFAULT_REASONS, DEFAULT_SETTINGS, edit_settings, manage_reasons
 
 
@@ -207,6 +207,11 @@ class ReplayTrainingWindow:
             self.win.after_cancel(self._render_job)
         self._render_job = self.win.after(60,self.draw)
 
+    def _schedule_draw_idle(self):
+        if self._render_job:
+            self.win.after_cancel(self._render_job)
+        self._render_job=self.win.after_idle(self.draw)
+
     def _warn(self,title,exc):
         messagebox.showwarning(title,str(exc),parent=self.win)
 
@@ -278,7 +283,7 @@ class ReplayTrainingWindow:
         popup.overrideredirect(True)
         popup.configure(relief='solid',borderwidth=1)
         popup.bind('<Escape>',lambda _event:self._close_reason_popup())
-        popup.bind('<FocusOut>',lambda _event:popup.after_idle(self._close_reason_popup) if popup.winfo_exists() else None)
+        popup.bind('<FocusOut>',lambda _event:popup.after_idle(lambda:self._close_reason_popup_if_unfocused(popup)))
         shell=ttk.Frame(popup,padding=6)
         shell.pack(fill='both',expand=True)
         header=ttk.Frame(shell)
@@ -316,6 +321,17 @@ class ReplayTrainingWindow:
         popup.geometry(f'{width}x{height}+{x}+{y}')
         popup.focus_force()
 
+    def _close_reason_popup_if_unfocused(self,popup):
+        if getattr(self,'_reason_popup',None) is not popup:
+            return
+        try:
+            focused=popup.focus_get()
+            if focused is not None and focused.winfo_toplevel() == popup:
+                return
+        except tk.TclError:
+            pass
+        self._close_reason_popup()
+
     def _close_reason_popup(self):
         popup=getattr(self,'_reason_popup',None)
         if popup is not None:
@@ -331,7 +347,10 @@ class ReplayTrainingWindow:
         elif not selected and ident in self.selected:
             self.selected.remove(ident)
         self._reason_label()
-        self.save_preferences()
+        try:
+            self.save_preferences()
+        except OSError as exc:
+            self._warn('理由保存失败',exc)
 
     def _manage_reasons_detail(self):
         self._close_reason_popup()
@@ -370,6 +389,17 @@ class ReplayTrainingWindow:
             start = max(1,i-13)
             return value*sum(max(b.high-b.low,abs(b.high-self.bars[start+j-1].close),abs(b.low-self.bars[start+j-1].close)) for j,b in enumerate(data))/len(data)
         return value
+
+    def _rr_target(self,entry,stop,side,rr):
+        risk=entry-stop if side=='long' else stop-entry
+        return fixed_rr_target(entry,risk,side,rr,self.settings.get('fee_rate',.0005),
+                               self.settings.get('fee_offset_multiplier',2.0))
+
+    def _rr_from_target(self,entry,stop,side,target):
+        risk=entry-stop if side=='long' else stop-entry
+        fee=float(self.settings.get('fee_rate',.0005))*float(self.settings.get('fee_offset_multiplier',2.0))/2
+        reward=(target-entry if side=='long' else entry-target)-fee*(entry+target)
+        return max(1e-9,reward/risk) if risk>0 else float(self.settings.get('rr',2))
 
     def open(self,side,stop=None,source=None):
         self.pause()
@@ -453,7 +483,8 @@ class ReplayTrainingWindow:
                 self.session.advance(n)
                 self.pan = 0
                 self.persist()
-                self.update_view()
+                self.update_view(render=False)
+                self._schedule_draw_idle()
             except Exception as exc:
                 self._warn('回放失败',exc)
 
@@ -664,7 +695,7 @@ class ReplayTrainingWindow:
             self.scan('ema',self._ema_period(slot))
             return 'break'
 
-    def update_view(self):
+    def update_view(self,*,render=True):
         if not self.session:
             return
         i = self.session.cursor
@@ -681,7 +712,8 @@ class ReplayTrainingWindow:
         gaps = sum(b.ts-a.ts != HOUR for a,b in zip(self.bars[:i],self.bars[1:i+1]))
         self.status.set(f'{self.loaded_symbol} · 北京时间{stamp(self.bars[i].ts)}开盘小时已收盘 · {i+1}/{len(self.bars)}根 · '
                         f'缺口{gaps}处 · EMA233{"已预热" if i >= 232 else "预热不足"} · 已平仓{self.session.stats()["count"]}笔 · 仅本地模拟')
-        self.draw()
+        if render:
+            self.draw()
 
     def toggle_chart(self,timeframe):
         self.maximized_chart = None if self.maximized_chart == timeframe else timeframe
@@ -749,7 +781,7 @@ class ReplayTrainingWindow:
             self._warn('RR方向无效','自动止损没有位于入场价的正确一侧。')
             return
         rr=float(self.settings.get('rr',2))
-        target=entry+(risk*rr if side=='long' else -risk*rr)
+        target=self._rr_target(entry,stop,side,rr)
         if target<=0:
             self._warn('RR目标价无效','当前空头止损距离与RR倍数会使目标价小于等于0，请调整RR参数或止损参考范围。')
             return
@@ -791,7 +823,7 @@ class ReplayTrainingWindow:
                 price=max(price,min_entry)
             rr['entry']=price
             risk=sign*(price-rr['stop'])
-            rr['target']=price+sign*risk*rr['rr']
+            rr['target']=self._rr_target(price,rr['stop'],rr['side'],rr['rr'])
         elif key=='stop':
             if sign*(rr['entry']-price)<=0:
                 price=rr['entry']-sign*max(abs(rr['entry'])*1e-8,1e-8)
@@ -800,7 +832,7 @@ class ReplayTrainingWindow:
                 price=min(price,max_stop)
             rr['stop']=price
             risk=sign*(rr['entry']-price)
-            rr['target']=rr['entry']+sign*risk*rr['rr']
+            rr['target']=self._rr_target(rr['entry'],price,rr['side'],rr['rr'])
         else:
             reward=sign*(price-rr['entry'])
             if reward<=0:
@@ -808,8 +840,7 @@ class ReplayTrainingWindow:
                 reward=sign*(price-rr['entry'])
             price=max(price,1e-8)
             rr['target']=price
-            risk=sign*(rr['entry']-rr['stop'])
-            rr['rr']=reward/risk if risk>0 else rr['rr']
+            rr['rr']=self._rr_from_target(rr['entry'],rr['stop'],rr['side'],price)
         self.draw()
 
     def end_drag_rr(self,event):
@@ -829,18 +860,18 @@ class ReplayTrainingWindow:
         canvas=event.widget
         detail=self._trade_detail_at(canvas,event.x,event.y)
         if detail:
-            self.status.set(detail)
-            self._show_trade_tooltip(canvas,event.x,event.y,detail)
+            if getattr(self,'_hovered_trade',None)!=(canvas,detail) or not canvas.find_withtag('trade_hover_tip'):
+                self._show_trade_tooltip(canvas,event.x,event.y,detail)
+                self._hovered_trade=(canvas,detail)
             return
         canvas.delete('trade_hover_tip')
+        self._hovered_trade=None
         point = self._point(event)
         if point:
             self.status.set(f'{stamp(point[0])} · 光标价 {point[1]:.8g} · {self.drawing} · 当前回放{stamp(self.bars[self.session.cursor].ts)}')
 
     def _trade_detail_at(self,canvas,x,y):
-        candidates=canvas.find_withtag('current')
-        if not candidates:
-            candidates=canvas.find_overlapping(x-4,y-4,x+4,y+4)
+        candidates=canvas.find_overlapping(x-4,y-4,x+4,y+4)
         for item in reversed(candidates):
             for tag in canvas.gettags(item):
                 detail=getattr(self,'_trade_marker_details',{}).get(tag)
@@ -874,6 +905,7 @@ class ReplayTrainingWindow:
         canvas=getattr(event,'widget',None)
         if canvas is not None:
             canvas.delete('trade_hover_tip')
+        self._hovered_trade=None
 
     def click_chart(self,event):
         event.widget.focus_set()
@@ -985,7 +1017,9 @@ class ReplayTrainingWindow:
                 pending_risk=abs(pending_entry-pending_trade.stop)
                 sign=1 if pending_trade.side=='long' else -1
                 rr_visible={'entry':pending_entry,'stop':pending_trade.stop,
-                            'target':None if pending_trade.params.get('dynamic_stop_enabled',False) else pending_entry+pending_risk*float(pending_trade.params['rr'])*sign,
+                            'target':None if pending_trade.params.get('dynamic_stop_enabled',False) else fixed_rr_target(
+                                pending_entry,pending_risk,pending_trade.side,pending_trade.params['rr'],
+                                pending_trade.params.get('fee_rate',0),pending_trade.params.get('fee_offset_multiplier',2.0)),
                             'side':pending_trade.side}
             if tf=='1H' and rr_visible:
                 values.extend(rr_visible[level] for level in ('entry','stop','target') if rr_visible[level] is not None)
@@ -1098,10 +1132,17 @@ class ReplayTrainingWindow:
                     outcome='盈利' if net_pnl>0 else '亏损' if net_pnl<0 else '保本'
                     r_multiple=t.r_multiple()
                     exit_ts=t.exit_ts or (source[t.exit_i].ts+HOUR if 0<=t.exit_i<len(source) else None)
+                    exit_condition=t.reason or '未记录'
+                    if 'TP' in exit_condition and not t.params.get('dynamic_stop_enabled',False):
+                        rr_value=float(t.params.get('rr',2))
+                        fee_multiplier=float(t.params.get('fee_offset_multiplier',2.0))
+                        exit_condition=f'固定盈亏比止盈：净目标 {rr_value:g}R（{fee_multiplier:g}倍手续费补偿）'
+                    elif t.params.get('dynamic_stop_enabled',False) and exit_condition in ('移动止损','保本止损'):
+                        exit_condition=f'移动止损：{exit_condition}触发'
                     exit_lines=[f'模拟交易 #{t.id} · 平仓 · {outcome}',f'方向：{direction}',
                         f'入场：{t.entry:.8g} → 平仓：{t.exit:.8g}',
                         f'净盈亏：{net_pnl:+.2f} U · {r_multiple:+.2f} R' if r_multiple is not None else f'净盈亏：{net_pnl:+.2f} U',
-                        f'手续费：{t.fees:.4f} U',f'退出条件：{t.reason or "未记录"}']
+                        f'手续费：{t.fees:.4f} U',f'退出条件：{exit_condition}']
                     if exit_ts is not None:
                         exit_lines.append(f'平仓时间：{stamp(exit_ts)}')
                     if t.note:

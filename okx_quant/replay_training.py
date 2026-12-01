@@ -95,6 +95,23 @@ def ema(values,period):
     return out
 
 
+def fixed_rr_target(entry,risk_distance,side,rr,fee_rate,fee_multiplier=2.0):
+    """Return a fixed target whose net reward reaches RR after fee compensation."""
+    entry=float(entry)
+    risk_distance=float(risk_distance)
+    rr=float(rr)
+    fee=float(fee_rate)*float(fee_multiplier)/2
+    if side not in ('long','short') or entry<=0 or risk_distance<=0 or rr<=0 or fee<0 or fee>=1:
+        raise ValueError('固定RR目标参数无效')
+    if side=='long':
+        target=(entry*(1+fee)+risk_distance*rr)/(1-fee)
+    else:
+        target=(entry*(1-fee)-risk_distance*rr)/(1+fee)
+    if target<=0:
+        raise ValueError('目标价无效，请调整 RR 或止损距离')
+    return target
+
+
 def patterns(bars,i,*,wick_body=2.,wick_range=.55,retrace=.6):
     if not 0 <= i < len(bars) or not bars[i].confirmed:
         return []
@@ -252,7 +269,9 @@ class ReplaySession:
             return
         if t.params.get('risk_cash') is not None:
             t.qty = t.params['risk_cash']/t.original_risk
-        t.target = None if t.params.get('dynamic_stop_enabled',False) else t.entry+t.original_risk*t.params['rr']*(1 if t.side == 'long' else -1)
+        fee_multiplier=float(t.params.get('fee_offset_multiplier',2.0))
+        t.target = None if t.params.get('dynamic_stop_enabled',False) else fixed_rr_target(
+            t.entry,t.original_risk,t.side,t.params['rr'],t.params['fee_rate'],fee_multiplier)
         if t.target is not None and t.target <= 0:
             t.status,t.reason = 'cancelled','目标价无效，取消入场'
             return

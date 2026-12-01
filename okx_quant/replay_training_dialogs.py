@@ -113,8 +113,7 @@ def edit_settings(parent, settings: dict) -> dict | None:
 
     quick = section(trading, "快捷开仓", 0, 0)
     fields(quick, (("entry_mode", "入场方式"), ("lookback", "止损参考 K 线数"),
-                   ("offset_mode", "止损偏移方式"), ("offset", "偏移值（固定 / % / ATR）"),
-                   ("fee_offset_multiplier", "手续费偏移倍数")))
+                   ("offset_mode", "止损偏移方式"), ("offset", "偏移值（固定 / % / ATR）")))
     rr = section(trading, "RR 多 / 空", 0, 1)
     fields(rr, (("rr_stop_lookback", "止损参考 K 线数（含当前）"),
                 ("rr_atr_multiplier", "止损 ATR 缓冲倍数")))
@@ -125,7 +124,7 @@ def edit_settings(parent, settings: dict) -> dict | None:
                      ("trailing_first_lock_r", "首档锁盈（R）"), ("trailing_step_r", "移动步长（R）")), start=2)
     costs = section(trading, "仓位、收益与成本", 1, 1)
     fields(costs, (("risk_cash", "每笔止损风险（U）"), ("qty", "固定数量（以损定量时停用）"),
-                   ("rr", "默认风险收益比"),
+                   ("rr", "默认净风险收益比"), ("fee_offset_multiplier", "手续费补偿倍数（2=双边）"),
                    ("fee_rate", "手续费率"), ("slippage", "滑点率")))
 
     ema_box = section(averages, "图表均线", 0, 0, span=2)

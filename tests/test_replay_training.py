@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from okx_quant.replay_training import Bar, ReplaySession, ema, load_bars, load_symbols, patterns
+from okx_quant.replay_training import Bar, ReplaySession, ema, fixed_rr_target, load_bars, load_symbols, patterns
 
 
 class ReplayTrainingTests(unittest.TestCase):
@@ -15,9 +15,18 @@ class ReplayTrainingTests(unittest.TestCase):
         bars = [Bar(i*3600000, 100, 102, 98, 100) for i in range(5)]
         s = ReplaySession(bars); s.cursor = 3
         t = s.open("long", 95, rr=2)
-        self.assertEqual(t.target, 110)
+        self.assertGreater(t.target, 110)
+        target_fee=.0005*(t.entry+t.target)*t.qty
+        self.assertAlmostEqual((t.target-t.entry)*t.qty-target_fee,10,places=6)
         s.close(100)
         self.assertEqual(s.stats()["count"], 1)
+
+    def test_fixed_rr_target_compensates_both_sides_of_fees(self):
+        for side,entry,stop in (("long",100,95),("short",100,105)):
+            target=fixed_rr_target(entry,5,side,2,.0005,2)
+            fees=.0005*(entry+target)
+            net=(target-entry if side=="long" else entry-target)-fees
+            self.assertAlmostEqual(net,10,places=9)
 
     def test_patterns_detect_long_lower_wick(self):
         self.assertIn("长下影", patterns([Bar(0, 100, 102, 90, 101)], 0))
