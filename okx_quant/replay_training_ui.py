@@ -1108,7 +1108,7 @@ class ReplayTrainingWindow:
                 canvas.create_text(left+150,top+3,anchor='nw',text=f'风险 {risk:.5g} · {f"RR {ratio:.3g}" if ratio is not None else "动态止盈"}',fill='#dce7f8')
             for t in self.session.trades:
                 entry_label='开多' if t.side=='long' else '开空'
-                entry_color='#36c49a' if t.side=='long' else '#f0717d'
+                entry_color='#64b5f6' if t.side=='long' else '#ba68c8'
                 direction='做多' if t.side=='long' else '做空'
                 entry_ts=t.entry_ts or (source[t.entry_i].ts if 0<=t.entry_i<len(source) else None)
                 entry_lines=[f'模拟交易 #{t.id} · {entry_label}',f'方向：{direction}']
@@ -1128,7 +1128,7 @@ class ReplayTrainingWindow:
                 if t.exit_i is not None and t.exit is not None:
                     gross=(t.exit-t.entry)*(1 if t.side=='long' else -1)*t.qty
                     net_pnl=gross-t.fees
-                    exit_color='#36c49a' if net_pnl>0 else '#f0717d' if net_pnl<0 else '#ffd269'
+                    exit_color='#4dd0e1' if net_pnl>0 else '#ffb74d' if net_pnl<0 else '#b0bec5'
                     outcome='盈利' if net_pnl>0 else '亏损' if net_pnl<0 else '保本'
                     r_multiple=t.r_multiple()
                     exit_ts=t.exit_ts or (source[t.exit_i].ts+HOUR if 0<=t.exit_i<len(source) else None)

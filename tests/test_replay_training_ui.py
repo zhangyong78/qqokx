@@ -215,13 +215,13 @@ class ReplayWindowTests(unittest.TestCase):
         self.w.draw()
         labels={self.w.canvas.itemcget(item,'text'):self.w.canvas.itemcget(item,'fill')
                 for item in self.w.canvas.find_withtag('trade_marker') if self.w.canvas.type(item)=='text'}
-        self.assertEqual(labels['开多'],'#36c49a')
-        self.assertEqual(labels['开空'],'#f0717d')
+        self.assertEqual(labels['开多'],'#64b5f6')
+        self.assertEqual(labels['开空'],'#ba68c8')
         close_items=[item for item in self.w.canvas.find_withtag('trade_marker')
                      if self.w.canvas.type(item)=='text' and self.w.canvas.itemcget(item,'text')=='平']
         self.assertEqual(len(close_items),2)
         self.assertEqual({self.w.canvas.itemcget(item,'fill') for item in close_items},
-                         {'#36c49a','#f0717d'})
+                         {'#4dd0e1','#ffb74d'})
         self.assertIn('净盈亏：+9.00 U',self.w._trade_marker_details['trade_detail_1_exit'])
         self.assertIn('退出条件：固定盈亏比止盈：净目标 2R（2倍手续费补偿）',
                       self.w._trade_marker_details['trade_detail_1_exit'])

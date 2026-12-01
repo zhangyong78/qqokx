@@ -10281,10 +10281,15 @@ class KlineAnalysisWindow(QMainWindow):
         price = QLabel("—")
         price.setAlignment(Qt.AlignmentFlag.AlignCenter)
         font = price.font()
-        font.setPointSizeF(max(7.0, font.pointSizeF() - 2.0))
+        font.setPointSizeF(max(8.0, font.pointSizeF() - 1.0))
         price.setFont(font)
+        price.setStyleSheet("color: #0f766e; font-weight: 600;")
+        price.setMinimumWidth(price.fontMetrics().horizontalAdvance("000000.000000"))
         layout.addWidget(title, 0, Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(price)
+        title_width = title.fontMetrics().horizontalAdvance(name)
+        container.setMinimumSize(max(title_width, price.minimumWidth()) + 8,
+                                  title.fontMetrics().height() + price.fontMetrics().height() + 6)
         self._symbol_price_labels[key] = price
         self._symbol_tab_bar.setTabButton(index, QTabBar.ButtonPosition.LeftSide, container)
 
