@@ -9,6 +9,7 @@
     *{box-sizing:border-box}body{margin:0}button,input,select{font:inherit}button{cursor:pointer}button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid #75d6c2;outline-offset:2px}
     .app{min-height:100dvh;display:flex;flex-direction:column;background:#10151c}.topbar{height:66px;padding:0 22px;display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid #29313a;gap:16px}.brand{display:flex;align-items:center;gap:12px;white-space:nowrap}.brand-mark{width:30px;height:30px;border-radius:9px;background:#79ddc6;color:#102923;font-weight:900;display:grid;place-items:center;letter-spacing:-2px}.brand-name{font-size:18px;font-weight:800;letter-spacing:.02em}.brand-sub{color:#73808f;font-size:11px;margin-left:4px}.top-right{display:flex;align-items:center;gap:10px}.environment,.sample,.refresh-time{font-size:11px;font-weight:700;letter-spacing:.03em}.environment{padding:8px 11px;border-radius:7px;color:#f2c481;background:#3b3026;border:1px solid #6b4d2d}.sample{color:#9aa7b5}.refresh-time{color:#72808f}.icon-button{width:34px;height:34px;border:1px solid #35404c;border-radius:8px;background:#1a222c;color:#b8c4ce}
     .workspace{display:grid;grid-template-columns:190px minmax(0,1fr) 308px;gap:0;min-height:calc(100dvh - 66px)}.sidebar{background:#141b23;border-right:1px solid #29313a;padding:19px 12px;display:flex;flex-direction:column;gap:20px}.side-heading{padding:0 9px 9px;color:#768594;font-size:11px;font-weight:700;letter-spacing:.08em}.pair{width:100%;border:1px solid transparent;background:transparent;color:#cbd5df;padding:11px 9px;text-align:left;border-radius:9px;display:flex;justify-content:space-between;align-items:center;gap:5px}.pair.active{background:#1e2d30;border-color:#345950}.pair-name{font-size:13px;font-weight:750;white-space:nowrap}.pair-price{display:block;color:#8796a4;font-size:11px;margin-top:4px}.change{font-size:11px;color:#75d6a5}.change.negative{color:#ef8179}.side-divider{height:1px;background:#2a343d}.position-mini{background:#1b2630;border:1px solid #31414b;border-radius:12px;padding:12px}.position-mini .mini-top{display:flex;justify-content:space-between;align-items:center;font-size:12px;font-weight:700}.long{color:#77d9ba}.negative{color:#ef8179}.mini-stats{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:15px}.mini-stats span{display:block;font-size:10px;color:#81919f;margin-bottom:4px}.mini-stats strong{font-size:12px}.sidebar-note{margin-top:auto;padding:10px;color:#7a8997;font-size:11px;line-height:1.55}
+    .pair-extra{display:none}.pairs-expanded .pair-extra{display:flex}.pair-expand{width:100%;border:0;background:transparent;color:#83cdbd;padding:9px;text-align:center;font-size:11px}.pair-heading{display:flex;align-items:center;gap:7px}.pair-heading .side-heading{padding:0}.pair-search-toggle,.pair-search button{width:26px;height:26px;border:1px solid #35404c;border-radius:7px;background:#1a222c;color:#b8c4ce;font-size:17px;line-height:1}.pair-search-toggle{display:grid;place-items:center}.pair-search-toggle svg{width:16px;height:16px;stroke:currentColor}.pair-search{display:flex;gap:5px;margin:9px 0}.pair-search[hidden]{display:none}.pair-search input{min-width:0;flex:1;height:34px;background:#111a23;border:1px solid #34424d;border-radius:7px;padding:0 8px;color:#f1f5f7;font-size:12px}.pair-search button{height:34px}.pair-volume{display:block;margin-top:3px;color:#637785;font-size:9px}.search-results{max-height:55vh;overflow-y:auto}
     .main{min-width:0;padding:18px 18px 20px;display:flex;flex-direction:column;gap:14px}.market-head{display:flex;justify-content:space-between;align-items:flex-start;gap:12px}.symbol-title{font-size:20px;font-weight:800;letter-spacing:-.02em}.symbol-title small{font-weight:500;font-size:11px;color:#8593a1;margin-left:6px}.market-price{display:flex;align-items:baseline;gap:10px;margin-top:5px}.market-price strong{font-size:27px;color:#7ce0b8;letter-spacing:-.035em}.market-price span{color:#7c8d9c;font-size:11px}.market-meta{text-align:right;color:#8292a0;font-size:11px;line-height:1.7}.market-meta b{color:#cdd7e1;font-weight:650}.card{background:#171f28;border:1px solid #2b3641;border-radius:13px}.chart-card{overflow:hidden;min-height:0}.chart-toolbar{display:flex;align-items:center;justify-content:space-between;padding:11px 14px;border-bottom:1px solid #2a3540;gap:10px}.timeframes{display:flex;gap:3px}.timeframes button{border:0;border-radius:5px;background:transparent;color:#8594a4;padding:7px 8px;font-size:11px;font-weight:700}.timeframes button.active{background:#284039;color:#85e7c8}.chart-hint{font-size:10px;color:#778796}.chart-wrap{height:340px;position:relative;background:linear-gradient(180deg,#18222b,#151d26)}#chart{display:block;width:100%;height:100%;touch-action:none}.chart-legend{position:absolute;left:14px;top:12px;font-size:10px;color:#91a1ae;pointer-events:none}.chart-legend b{color:#c9d5df;margin-right:8px}.chart-foot{display:flex;justify-content:space-between;padding:9px 14px;border-top:1px solid #29343e;font-size:10px;color:#7e8f9c}.chart-foot strong{color:#c4d1db;font-weight:600}.section-top{display:flex;align-items:center;justify-content:space-between;margin:2px 2px 0}.section-top h2{margin:0;font-size:13px}.section-top span{font-size:10px;color:#8091a0}.position-card{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:13px;padding:14px;align-items:center}.position-card .main-position{grid-column:1/-1;display:flex;align-items:center;gap:8px;font-weight:750;font-size:13px;white-space:nowrap}.pill{font-size:10px;padding:4px 6px;border-radius:5px;background:#25433a;color:#83e0bd}.metric span{display:block;color:#8394a2;font-size:10px;margin-bottom:5px}.metric strong{font-size:12px}.metric strong.up{color:#7ce0b8}.protection{grid-column:1/-1;color:#9bb0b0;border-top:1px solid #2a3640;padding-top:11px;font-size:11px}.protection b{color:#83dbba;font-weight:650}
     .ticket{background:#19222b;border-left:1px solid #34414a;padding:20px 17px 17px;display:flex;flex-direction:column;gap:16px}.ticket-title{display:flex;justify-content:space-between;align-items:center}.ticket-title h1{font-size:17px;margin:0}.ticket-title span{font-size:10px;color:#8ea0ae}.direction{display:grid;grid-template-columns:1fr 1fr;background:#101820;border:1px solid #32404a;border-radius:8px;padding:3px;gap:3px}.direction button{height:36px;border:0;background:transparent;color:#8799a7;border-radius:6px;font-size:12px;font-weight:750}.direction button.active.long-button{background:#214a3d;color:#95eac7}.direction button.active.short-button{background:#593331;color:#f7aaa4}.field{display:flex;flex-direction:column;gap:7px}.field label{display:flex;justify-content:space-between;color:#bac8d4;font-size:11px;font-weight:700}.field label small{font-size:10px;color:#7e90a0;font-weight:500}.input-wrap{display:flex;align-items:center;background:#111a23;border:1px solid #34424d;border-radius:8px;height:43px;padding:0 10px}.input-wrap:focus-within{border-color:#77d8c0}.input-wrap input{min-width:0;width:100%;background:transparent;border:0;outline:0;color:#f1f5f7;font-size:16px;font-weight:700;font-variant-numeric:tabular-nums}.input-wrap span{font-size:11px;color:#8294a1}.field small.note{color:#738694;font-size:10px}.divider{height:1px;background:#2d3944}.risk-result{background:#122820;border:1px solid #315546;border-radius:10px;padding:12px}.risk-top{display:flex;justify-content:space-between;align-items:center;font-size:11px;color:#a9c5ba}.risk-top strong{font-size:18px;color:#97ebc8}.risk-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px 8px;margin-top:13px}.risk-grid span{display:block;font-size:10px;color:#7eab98;margin-bottom:4px}.risk-grid b{font-size:12px;color:#e1f3e9}.risk-error{font-size:11px;color:#f1a8a2;min-height:16px;margin-top:8px}.ticket-bottom{margin-top:auto}.submit{width:100%;height:47px;border:0;border-radius:9px;background:#7de0c2;color:#102a23;font-weight:800;font-size:13px}.submit:disabled{background:#5a6f69;color:#c8d3cf;cursor:not-allowed}.submit-sub{font-size:10px;color:#8495a2;text-align:center;margin-top:9px;line-height:1.45}
     .modal-backdrop{position:fixed;inset:0;background:#060a0dcc;display:none;align-items:center;justify-content:center;padding:18px;z-index:10}.modal-backdrop.open{display:flex}.modal{width:min(420px,100%);background:#1d2932;border:1px solid #496057;border-radius:16px;padding:22px;box-shadow:0 20px 70px #0008}.modal h2{margin:0 0 7px;font-size:18px}.modal p{color:#9cadaf;font-size:12px;line-height:1.6}.modal-summary{display:grid;grid-template-columns:1fr 1fr;gap:12px;padding:15px;background:#142029;border-radius:10px;margin:18px 0}.modal-summary span{display:block;color:#8195a3;font-size:10px;margin-bottom:5px}.modal-summary b{font-size:13px}.modal-actions{display:flex;gap:9px}.modal-actions button{flex:1;height:42px;border-radius:8px;border:1px solid #465862;background:#263540;color:#e5ecee;font-weight:700}.modal-actions .demo-confirm{background:#78d9bd;border-color:#78d9bd;color:#123127}
@@ -27,13 +28,13 @@
   </header>
   <div class="workspace">
     <aside class="sidebar">
-      <div><div class="side-heading">USDT 永续</div><div id="pairs"></div></div>
+      <div><div class="pair-heading"><button id="pairSearchToggle" class="pair-search-toggle" type="button" aria-label="搜索币种" title="搜索币种"><svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="10.8" cy="10.8" r="6.8"/><path d="m16 16 5 5"/></svg></button><div class="side-heading">USDT 永续</div></div><div id="pairSearch" class="pair-search" hidden><input id="pairSearchInput" type="search" placeholder="代码 / 中文名 / 别名" autocomplete="off"><button id="pairSearchClose" type="button" aria-label="退出搜索">×</button></div><div id="pairs"></div></div>
       <div class="side-divider"></div>
       <div><div class="side-heading" id="sidebarPositionHeading">当前仓位 · OKX Demo</div><div class="position-mini" id="sidebarPositionCard">连接 Demo 服务后读取仓位</div></div>
       <div class="sidebar-note" id="dataNote">行情直连 OKX 公共接口；连接 Demo 服务后可查看仓位并报单。</div>
     </aside>
     <main class="main">
-      <div class="market-head"><div><div class="symbol-title" id="symbolTitle">BTC-USDT-SWAP <small>永续合约</small></div><div class="market-price"><strong id="livePrice">—</strong><span>USDT · 最新价</span></div></div><div class="market-meta">标记价格 <b id="markPrice">—</b><br>24h 涨跌 <b id="change24h">—</b></div></div>
+      <div class="market-head"><div><div class="symbol-title" id="symbolTitle">BTC-USDT-SWAP <small>永续合约</small></div><div class="market-price"><strong id="livePrice">—</strong><span id="quoteCurrency">USDT · 最新价</span></div></div><div class="market-meta">标记价格 <b id="markPrice">—</b> <span id="markCurrency">USDT</span><br>24h 涨跌 <b id="change24h">—</b></div></div>
       <section class="card chart-card" aria-label="K线和RR计划示意图"><div class="chart-toolbar"><div class="timeframes"><button data-tf="5m">5m</button><button data-tf="15m">15m</button><button data-tf="1H" class="active">1H</button><button data-tf="4H">4H</button><button data-tf="1D">1D</button></div><div class="toolbar-actions"><button class="tool-button" id="connectApi">连接 Demo</button><button class="tool-button" id="checkOrder">查委托</button><button class="tool-button" id="openSettings">交易参数</button><button class="tool-button accent" id="createLong">RR 多</button><button class="tool-button" id="createShort">RR 空</button><button class="tool-button order" id="chartSubmit" disabled>确认报单</button><button class="panel-toggle" id="toggleLeft">收起左侧</button><button class="panel-toggle" id="toggleRight">收起右侧</button><button class="panel-toggle" id="toggleBottom">收起持仓</button><button class="panel-toggle" id="expandChart">图表全屏</button></div></div><div class="chart-wrap"><svg id="chart" viewBox="0 0 620 340" preserveAspectRatio="none" role="img" aria-label="K线及入场、止损、止盈价格线"></svg><div class="chart-legend"><b id="chartLabel">BTC / USDT</b><span id="chartStatus">点击 RR 多，根据当前 K 线生成计划</span></div><div class="chart-empty" id="chartEmpty">参数设置 → RR 多 → 拖动 E / S / T → 确认报单</div></div><div class="chart-foot"><span>委托入场 <strong id="footEntry">—</strong></span><span>止损 <strong id="footStop">—</strong></span><span>止盈 <strong id="footTarget">—</strong></span></div></section>
       <div class="section-top"><h2>当前持仓</h2><span>OKX Demo 私有仓位</span></div>
       <section class="card position-card" id="positionCard" aria-label="持仓">连接 Demo 服务后读取仓位</section>
@@ -46,7 +47,7 @@
       <div class="divider"></div>
       <div class="field"><label for="risk">本笔风险金额 <small>Risk budget</small></label><div class="input-wrap"><input id="risk" type="number" min="0" step="1" value="100" inputmode="decimal"><span>USDT</span></div><small class="note">输入可承受亏损，预览自动计算委托数量</small></div>
       <div class="risk-result"><div class="risk-top"><span>预计盈亏比</span><strong id="rrValue">1 : 2.00</strong></div><div class="risk-grid"><div><span>粗算币数量</span><b id="baseSize">0.1000 BTC</b></div><div><span>价差风险</span><b id="effectiveRisk">100.00 USDT</b></div><div><span>委托张数</span><b id="contractSize">待服务端核算</b></div><div><span>预计保证金</span><b id="margin">待服务端核算</b></div></div><div class="risk-error" id="error"></div></div>
-      <div class="ticket-bottom"><button class="submit" id="submit">预览限价委托</button><div class="submit-sub">效果稿仅演示确认界面，不连接账户或提交订单</div></div>
+      <div class="ticket-bottom"><button class="submit" id="submit">预览限价委托</button><div class="submit-sub" id="submitSub">连接 OKX Demo 服务后预览限价委托</div></div>
     </aside>
   </div>
 </div>
@@ -54,17 +55,24 @@
 <div class="modal-backdrop" id="settingsModal" role="dialog" aria-modal="true" aria-label="交易参数"><div class="modal"><h2>交易参数</h2><p>设置后点击 RR 多，按当前已收盘 K 线生成委托入场、止损和止盈画线。</p><div class="settings-grid"><label>止损参考 K 线数<input id="settingLookback" type="number" min="1" max="30" step="1" value="3"></label><label>止损 ATR14 缓冲倍数<input id="settingAtr" type="number" min="0" max="10" step="0.1" value="0.5"></label><label>止损额外偏移价差<input id="settingOffset" type="number" min="0" step="0.1" value="0"></label><label>目标风险收益比<input id="settingRr" type="number" min="0.1" max="20" step="0.1" value="2"></label><label class="wide">本笔风险金额 · USDT<input id="settingRisk" type="number" min="1" step="1" value="100"></label></div><p class="settings-help">多头止损 = 最近 N 根最低价 − ATR14 × 缓冲倍数 − 额外偏移。空头对称。拖动入场或止损会按当前 RR 重算止盈。</p><div class="ema-row"><label><input type="checkbox" data-ema="21" checked> EMA21</label><label><input type="checkbox" data-ema="55" checked> EMA55</label><label><input type="checkbox" data-ema="114"> EMA114</label><label><input type="checkbox" data-ema="233"> EMA233</label></div><div class="settings-error" id="settingsError"></div><div class="modal-actions"><button id="closeSettings">取消</button><button class="demo-confirm" id="saveSettings">保存参数</button></div></div></div>
 <script>
   const market = {
-    BTC: { name: 'BTC-USDT-SWAP', price: null, mark: null, change: '—', positive: true },
-    ETH: { name: 'ETH-USDT-SWAP', price: null, mark: null, change: '—', positive: true },
-    SOL: { name: 'SOL-USDT-SWAP', price: null, mark: null, change: '—', positive: true },
-    DOGE: { name: 'DOGE-USDT-SWAP', price: null, mark: null, change: '—', positive: true }
+    BTC: { name: 'BTC-USDT-SWAP', price: null, mark: null, change: '—', positive: true, tickSz: null, digits: 1 },
+    ETH: { name: 'ETH-USDT-SWAP', price: null, mark: null, change: '—', positive: true, tickSz: null, digits: 2 },
+    SOL: { name: 'SOL-USDT-SWAP', price: null, mark: null, change: '—', positive: true, tickSz: null, digits: 2 },
+    XRP: { name: 'XRP-USDT-SWAP', price: null, mark: null, change: '—', positive: true, tickSz: null, digits: 4 },
+    BNB: { name: 'BNB-USDT-SWAP', price: null, mark: null, change: '—', positive: true, tickSz: null, digits: 2 },
+    DOGE: { name: 'DOGE-USDT-SWAP', price: null, mark: null, change: '—', positive: true, tickSz: null, digits: 5 },
+    ADA: { name: 'ADA-USDT-SWAP', price: null, mark: null, change: '—', positive: true, tickSz: null, digits: 4 },
+    TRX: { name: 'TRX-USDT-SWAP', price: null, mark: null, change: '—', positive: true, tickSz: null, digits: 5 },
+    LINK: { name: 'LINK-USDT-SWAP', price: null, mark: null, change: '—', positive: true, tickSz: null, digits: 3 },
+    LTC: { name: 'LTC-USDT-SWAP', price: null, mark: null, change: '—', positive: true, tickSz: null, digits: 2 }
   };
+  const topSymbols = ['BTC','ETH','SOL','XRP','BNB','DOGE','ADA','TRX','LINK','LTC'];
   const $ = id => document.getElementById(id);
   const format = (value, digits = 2) => Number(value).toLocaleString('en-US', {
     minimumFractionDigits: digits,
     maximumFractionDigits: digits
   });
-  const digits = () => symbol === 'DOGE' ? 4 : symbol === 'SOL' ? 2 : 1;
+  const digits = () => market[symbol].digits;
   let symbol = 'BTC';
   let side = 'long';
   let draft = false;
@@ -75,15 +83,102 @@
   let settings = { lookback: 3, atrMultiplier: .5, offset: 0, rr: 2, risk: 100 };
   let candles = [];
   let timeframe = '1H';
+  let searchActive = false;
+  let marketTickers = [];
+  let marketInstruments = [];
+  const coinAliases = {
+    BTC:['比特币','bitcoin'], ETH:['以太坊','ethereum'], SOL:['索拉纳','solana'],
+    XRP:['瑞波币','瑞波','ripple'], BNB:['币安币','binance coin'], DOGE:['狗狗币','dogecoin'],
+    ADA:['艾达币','cardano'], TRX:['波场','tron'], LINK:['chainlink','链克'], LTC:['莱特币','litecoin']
+  };
+  const equityAliases = {
+    AAPL:['苹果','苹果公司','apple'], AMZN:['亚马逊','amazon'], GOOGL:['谷歌','google','alphabet'],
+    GOOG:['谷歌','google','alphabet'], MSFT:['微软','microsoft'], NVDA:['英伟达','nvidia'],
+    TSLA:['特斯拉','tesla'], META:['脸书','meta','facebook'], COIN:['coinbase','coinbase'],
+    MSTR:['微策略','microstrategy','strategy'], PLTR:['帕兰提尔','palantir'], NFLX:['奈飞','netflix'],
+    ORCL:['甲骨文','oracle'], AMD:['超威','amd'], INTC:['英特尔','intel'], DIS:['迪士尼','disney'],
+    BA:['波音','boeing'], JPM:['摩根大通','jpmorgan'], BABA:['阿里巴巴','alibaba'],
+    PDD:['拼多多','pinduoduo'], TSM:['台积电','tsmc'], NIO:['蔚来','nio'],
+    XOM:['埃克森美孚','exxon'], WMT:['沃尔玛','walmart'], COST:['好市多','costco'],
+    CRM:['赛富时','salesforce'], QCOM:['高通','qualcomm'], AVGO:['博通','broadcom'],
+    ABBV:['艾伯维','abbvie'], LLY:['礼来','lilly']
+  };
+  function isEquityXperp(instrument) {
+    if (instrument?.instType !== 'FUTURES' || instrument.ruleType !== 'xperp' || !/^[A-Z0-9]+USD_UM_XPERP$/.test(instrument.instId || '')) return false;
+    const base = equityCode(instrument.instId);
+    const cryptoBases = new Set(marketInstruments.filter(row => row.instType === 'SWAP').map(row => row.instId.split('-')[0]));
+    return !cryptoBases.has(base);
+  }
+  function equityCode(instId) { return String(instId).replace(/USD_UM_XPERP$/, ''); }
+  function equityLabel(instrument) {
+    const code = equityCode(instrument.instId);
+    const englishName = (equityAliases[code] || []).find(alias => /^[a-z]/i.test(alias))?.replace(/\b\w/g, char => char.toUpperCase());
+    return instrument.displayName || instrument.name || englishName || code;
+  }
 
   function renderPairs() {
-    $('pairs').innerHTML = Object.entries(market).map(([key, item]) =>
-      `<button class="pair ${key === symbol ? 'active' : ''}" data-symbol="${key}">
-        <span><span class="pair-name">${key} / USDT</span><span class="pair-price">${item.price ? format(item.price, key === 'DOGE' ? 4 : 2) : '—'}</span></span>
+    if (searchActive) { renderSearchResults(); return; }
+    $('pairs').classList.remove('search-results');
+    const expanded = $('pairs').classList.contains('pairs-expanded');
+    $('pairs').innerHTML = topSymbols.map((key, index) => [key, market[key], index]).map(([key, item, index]) =>
+      `<button class="pair ${index >= 3 ? 'pair-extra' : ''} ${key === symbol ? 'active' : ''}" data-symbol="${key}">
+        <span><span class="pair-name">${key} / USDT</span><span class="pair-price">${item.price !== null ? format(item.price, item.digits) : '—'}</span></span>
         <span class="change ${item.positive ? '' : 'negative'}">${item.change}</span></button>`
-    ).join('');
+    ).join('') + `<button class="pair-expand" id="togglePairs" aria-expanded="${expanded}">${expanded ? '收起 ▲' : '展开更多 ▼'}</button>`;
+    $('togglePairs').onclick = () => { $('pairs').classList.toggle('pairs-expanded'); renderPairs(); };
     document.querySelectorAll('[data-symbol]').forEach(button => {
       button.onclick = () => selectSymbol(button.dataset.symbol);
+    });
+  }
+
+  function quoteTurnover(ticker, instrument) {
+    const direct = Number(ticker.volCcyQuote24h);
+    if (Number.isFinite(direct) && direct > 0) return direct;
+    return Number(ticker.volCcy24h || 0) * Number(ticker.last || 0);
+  }
+
+  function renderSearchResults() {
+    $('pairs').classList.add('search-results');
+    const query = $('pairSearchInput').value.trim().toLocaleLowerCase();
+    const tickerById = new Map(marketTickers.map(t => [t.instId, t]));
+    const results = marketInstruments
+      .filter(item => (item.instType === 'SWAP' && item.state === 'live' && item.settleCcy === 'USDT' && item.instId.endsWith('-USDT-SWAP')) || (isEquityXperp(item) && item.state === 'live'))
+      .map(item => ({ item, ticker: tickerById.get(item.instId) }))
+      .filter(({item,ticker}) => {
+        if (!ticker) return false;
+        if (!query) return true;
+        const stock = isEquityXperp(item);
+        const code = (stock ? equityCode(item.instId) : item.instId.split('-')[0]).toLocaleLowerCase();
+        const aliases = stock ? (equityAliases[code.toUpperCase()] || []) : (coinAliases[code.toUpperCase()] || []);
+        const metadata = [item.name,item.displayName,item.instFamily,item.baseCcy].filter(Boolean).join(' ').toLocaleLowerCase();
+        return code.startsWith(query) || aliases.some(alias => alias.toLocaleLowerCase().includes(query)) || metadata.includes(query);
+      })
+      .sort((a,b) => quoteTurnover(b.ticker,b.item) - quoteTurnover(a.ticker,a.item));
+    $('pairs').innerHTML = results.length ? results.map(({item,ticker}) => {
+      const stock = isEquityXperp(item);
+      const code = stock ? equityCode(item.instId) : item.instId.split('-')[0];
+      const price = Number(ticker.last);
+      const open = Number(ticker.open24h);
+      const change = open > 0 ? (price / open - 1) * 100 : 0;
+      const digits = tickDigits(item.tickSz || '0.01');
+      const quote = stock ? 'USD' : 'USDT';
+      const label = stock ? `${code} · ${equityLabel(item)}` : `${code} / USDT`;
+      return `<button class="pair ${symbol === (stock ? item.instId : code) ? 'active' : ''}" data-search-inst="${item.instId}">
+        <span><span class="pair-name">${label}</span><span class="pair-price">${format(price,digits)} ${quote}<small class="pair-volume">24h额 ${format(quoteTurnover(ticker,item),0)} ${quote}</small></span></span>
+        <span class="change ${change >= 0 ? '' : 'negative'}">${change >= 0 ? '+' : ''}${change.toFixed(2)}%</span></button>`;
+    }).join('') : '<div class="sidebar-note">没有匹配的合约</div>';
+    document.querySelectorAll('[data-search-inst]').forEach(button => {
+      button.onclick = () => {
+        const instId = button.dataset.searchInst;
+        const instrument = marketInstruments.find(row => row.instId === instId);
+        const ticker = marketTickers.find(row => row.instId === instId);
+        const stock = isEquityXperp(instrument);
+        const code = stock ? instId : instId.split('-')[0];
+        if (!market[code]) market[code] = { name:instId, displayName:stock ? equityLabel(instrument) : code, isEquity:stock, price:Number(ticker?.last), mark:null, change:'—', positive:true, tickSz:instrument?.tickSz || null, digits:tickDigits(instrument?.tickSz || '0.01') };
+        $('pairs').classList.remove('pairs-expanded');
+        searchActive = false; $('pairSearch').hidden = true; $('pairSearchInput').value = '';
+        renderPairs(); selectSymbol(code);
+      };
     });
   }
 
@@ -95,12 +190,16 @@
     $('entry').value = '';
     $('stop').value = '';
     $('target').value = '';
-    $('symbolTitle').innerHTML = market[key].name + ' <small>永续合约</small>';
+    $('symbolTitle').textContent = market[key].isEquity ? `${market[key].displayName} · ${equityCode(market[key].name)} X-Perp` : market[key].name;
+    $('symbolTitle').insertAdjacentHTML('beforeend', ` <small>${market[key].isEquity ? 'TradFi · 行情查看' : '永续合约'}</small>`);
+    $('quoteCurrency').textContent = `${market[key].isEquity ? 'USD' : 'USDT'} · 最新价`;
+    $('markCurrency').textContent = market[key].isEquity ? 'USD' : 'USDT';
     $('livePrice').textContent = '加载中';
     $('markPrice').textContent = '加载中';
-    $('chartLabel').textContent = key + ' / USDT';
+    $('chartLabel').textContent = market[key].isEquity ? `${equityCode(market[key].name)} / USD` : key + ' / USDT';
     $('chartStatus').textContent = '正在连接 OKX 公共行情…';
     renderPairs();
+    setInstrumentMode(key);
     update();
     syncMarket().catch(showMarketError);
   }
@@ -122,6 +221,7 @@
   }
 
   function createRr(nextSide) {
+    if (market[symbol].isEquity) { $('chartStatus').textContent = 'TradFi 股票 X-Perps 当前仅支持行情查看'; return; }
     if (!liveMarket) { $('chartStatus').textContent = 'OKX 实时行情尚未加载，不能生成 RR 计划'; return; }
     setSide(nextSide);
     const recent = candles.slice(-settings.lookback);
@@ -178,7 +278,7 @@
     const stop = +$('stop').value;
     const target = +$('target').value;
     const risk = +$('risk').value;
-    const valid = draft && liveMarket && entry > 0 && stop > 0 && target > 0 && risk > 0
+    const valid = !market[symbol].isEquity && draft && liveMarket && entry > 0 && stop > 0 && target > 0 && risk > 0
       && (side === 'long' ? stop < entry && target > entry : stop > entry && target < entry);
     $('error').textContent = draft && !valid ? '请检查方向、价格位置和风险金额' : '';
     $('submit').disabled = !valid;
@@ -321,6 +421,18 @@
     update();
   };
   document.querySelectorAll('[data-ema]').forEach(input => input.onchange = draw);
+  $('pairSearchToggle').onclick = () => {
+    searchActive = true; $('pairSearch').hidden = false; $('pairs').classList.remove('pairs-expanded');
+    renderSearchResults(); $('pairSearchInput').focus();
+  };
+  $('pairSearchClose').onclick = () => {
+    searchActive = false; $('pairSearch').hidden = true; $('pairSearchInput').value = '';
+    renderPairs();
+  };
+  $('pairSearchInput').addEventListener('input', renderSearchResults);
+  $('pairSearchInput').addEventListener('keydown', event => {
+    if (event.key === 'Escape') $('pairSearchClose').click();
+  });
   $('createLong').onclick = () => createRr('long');
   $('createShort').onclick = () => createRr('short');
   document.querySelectorAll('.direction button').forEach(button => {
@@ -351,7 +463,7 @@
   $('risk').addEventListener('input', update);
   $('refresh').onclick = async () => {
     $('refreshTime').textContent = '正在刷新 OKX 行情…';
-    try { await syncMarket(); }
+    try { await syncMarket(true); }
     catch (e) { showMarketError(e); return; }
     if (apiBase) try { await syncPositions(); }
     catch (e) { $('chartStatus').textContent += ' · Demo 仓位读取失败：' + e.message; }
@@ -372,11 +484,29 @@
     if (payload.code !== '0' || !Array.isArray(payload.data)) throw new Error(payload.msg || 'OKX 公共行情接口返回异常');
     return payload.data;
   }
+  function tickDigits(tickSz) {
+    const [coefficient, exponentText] = String(tickSz).toLowerCase().split('e');
+    const decimals = (coefficient.split('.')[1] || '').length - Number(exponentText || 0);
+    return Math.max(0, Math.min(10, decimals));
+  }
+  function setInstrumentMode(key) {
+    const equity = Boolean(market[key].isEquity);
+    for (const id of ['createLong','createShort','chartSubmit','submit']) $(id).disabled = equity || (id === 'chartSubmit' || id === 'submit');
+    document.querySelectorAll('.direction button').forEach(button => { button.disabled = equity; });
+    ['entry','stop','target','risk'].forEach(id => { $(id).disabled = equity; });
+    $('submit').disabled = true;
+    $('chartSubmit').disabled = true;
+    $('submitSub').textContent = equity ? 'TradFi 股票 X-Perps 当前只支持行情查看，不支持 RR 限价报单' : '连接 OKX Demo 服务后预览限价委托';
+    if (equity) $('chartStatus').textContent = 'TradFi 股票 X-Perps · 当前只支持行情查看';
+  }
   function showMarketError(error) {
     liveMarket = false;
     candles = [];
     draft = false;
-    market[symbol].price = null;
+    for (const item of Object.values(market)) {
+      item.price = null;
+      item.change = '—';
+    }
     market[symbol].mark = null;
     $('livePrice').textContent = '—';
     $('markPrice').textContent = '—';
@@ -392,30 +522,49 @@
     const response = await fetch(apiBase + path, { ...options, headers: { 'X-QQOKX-Token': apiToken, 'Content-Type': 'application/json', ...(options.headers || {}) } });
     const payload = await response.json(); if (!response.ok) throw new Error(payload.error || '服务请求失败'); return payload;
   }
-  async function syncMarket() {
+  async function syncMarket(refreshPublicCache = false) {
     liveMarket = false; draft = false; update();
     const requestId = ++marketRequestId;
     const requestedSymbol = symbol;
     const requestedTimeframe = timeframe;
     const instId = market[requestedSymbol].name;
-    let tickers, marks, rows;
+    let tickers, instruments, swapTickers, swapInstruments, futuresTickers, futuresInstruments, marks, rows;
+    const instrumentType = market[requestedSymbol].isEquity ? 'FUTURES' : 'SWAP';
     try {
-      [tickers, marks, rows] = await Promise.all([
-        okxPublic('/api/v5/market/ticker', { instId }),
-        okxPublic('/api/v5/public/mark-price', { instType: 'SWAP', instId }),
+      [swapTickers, swapInstruments, futuresTickers, futuresInstruments, marks, rows] = await Promise.all([
+        refreshPublicCache || !marketTickers.length ? okxPublic('/api/v5/market/tickers', { instType: 'SWAP' }) : Promise.resolve(marketTickers.filter(t => t.instType === 'SWAP')),
+        refreshPublicCache || !marketInstruments.length ? okxPublic('/api/v5/public/instruments', { instType: 'SWAP' }) : Promise.resolve(marketInstruments.filter(i => i.instType === 'SWAP')),
+        refreshPublicCache || !marketTickers.length ? okxPublic('/api/v5/market/tickers', { instType: 'FUTURES' }) : Promise.resolve(marketTickers.filter(t => t.instType === 'FUTURES')),
+        refreshPublicCache || !marketInstruments.length ? okxPublic('/api/v5/public/instruments', { instType: 'FUTURES' }) : Promise.resolve(marketInstruments.filter(i => i.instType === 'FUTURES')),
+        okxPublic('/api/v5/public/mark-price', { instType: instrumentType, instId }),
         okxPublic('/api/v5/market/candles', { instId, bar: requestedTimeframe, limit: '300' })
       ]);
     } catch (error) { if (requestId !== marketRequestId) return; throw error; }
     if (requestId !== marketRequestId || requestedSymbol !== symbol || requestedTimeframe !== timeframe) return;
-    if (!tickers.length || !marks.length) throw new Error('OKX 未返回当前合约报价');
-    const ticker = tickers[0];
+    tickers = [...swapTickers, ...futuresTickers];
+    instruments = [...swapInstruments, ...futuresInstruments];
+    marketTickers = tickers; marketInstruments = instruments;
+    const requiredIds = new Set(Object.values(market).map(item => item.name));
+    const instrumentMap = new Map(instruments.filter(item => requiredIds.has(item.instId)).map(item => [item.instId, item]));
+    for (const item of Object.values(market)) {
+      const tickerRow = tickers.find(row => row.instId === item.name);
+      const instrument = instrumentMap.get(item.name);
+      if (instrument?.tickSz) { item.tickSz = instrument.tickSz; item.digits = tickDigits(instrument.tickSz); }
+      if (!tickerRow) { item.price = null; item.change = '—'; continue; }
+      item.price = Number(tickerRow.last);
+      const open24h = Number(tickerRow.open24h);
+      const change = open24h > 0 ? (item.price / open24h - 1) * 100 : 0;
+      item.change = `${change >= 0 ? '+' : ''}${change.toFixed(2)}%`;
+      item.positive = change >= 0;
+    }
+    const ticker = tickers.find(row => row.instId === instId);
+    if (!ticker || !marks.length) throw new Error('OKX 未返回当前合约报价');
     market[requestedSymbol].price = Number(ticker.last);
     market[requestedSymbol].mark = Number(marks[0].markPx || ticker.last);
-    market[requestedSymbol].change = Number(ticker.last) >= Number(ticker.open24h) ? '+' + ((Number(ticker.last) / Number(ticker.open24h) - 1) * 100).toFixed(2) + '%' : ((Number(ticker.last) / Number(ticker.open24h) - 1) * 100).toFixed(2) + '%';
-    market[requestedSymbol].positive = Number(ticker.last) >= Number(ticker.open24h);
     candles = rows.filter(c => c[8] === '1').map(c => ({ ts:Number(c[0]), open:Number(c[1]), high:Number(c[2]), low:Number(c[3]), close:Number(c[4]), volume:Number(c[5]), confirmed:true })).reverse();
     $('livePrice').textContent = format(market[requestedSymbol].price, digits());
     $('markPrice').textContent = format(market[requestedSymbol].mark, digits());
+    $('entry').step = $('stop').step = $('target').step = market[requestedSymbol].tickSz || String(10 ** -digits());
     $('change24h').textContent = market[requestedSymbol].change;
     $('change24h').style.color = market[requestedSymbol].positive ? '#77d9ba' : '#ef8179';
     renderPairs();

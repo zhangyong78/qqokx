@@ -8850,7 +8850,6 @@ class KlineAnalysisWindow(QMainWindow):
         self._view_preset_bar.setUsesScrollButtons(True)
         self._view_preset_bar.setExpanding(False)
         self._view_preset_bar.setMinimumWidth(100)
-        self._view_preset_bar.setMaximumWidth(640)
         self._view_preset_bar.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self._view_preset_bar.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self._view_preset_bar.tabBarClicked.connect(self._on_view_preset_selected)
@@ -9175,9 +9174,10 @@ class KlineAnalysisWindow(QMainWindow):
 
         self._status = QLabel("就绪")
         self._status.setObjectName("Subtle")
-        # Status text changes during data refresh. Keep its footprint stable so
-        # the scrollable toolbar does not shift as the message length changes.
-        self._status.setFixedWidth(520)
+        # Keep status compact and let the preset tabs use the remaining width.
+        self._status.setFixedWidth(220)
+        self._status.setWordWrap(True)
+        self._status.setMaximumHeight(54)
         self._status.setToolTip(self._status.text())
         top_row.addWidget(self._status, 0, Qt.AlignmentFlag.AlignRight)
         self._layout_context_panel = QFrame()
@@ -9493,7 +9493,7 @@ class KlineAnalysisWindow(QMainWindow):
         top_content.setLayout(top_row)
         top_scroll = QScrollArea(header)
         self._header_top_scroll = top_scroll
-        top_scroll.setWidgetResizable(False)
+        top_scroll.setWidgetResizable(True)
         top_scroll.setFrameShape(QFrame.Shape.NoFrame)
         top_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         top_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
