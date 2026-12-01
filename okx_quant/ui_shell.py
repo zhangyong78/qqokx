@@ -179,6 +179,7 @@ from okx_quant.stop_execution import assess_stop_execution
 from okx_quant.strategy_profiles import StrategyProfile, build_strategy_profile_from_config
 from okx_quant.signal_monitor_ui import SignalMonitorWindow
 from okx_quant.signal_replay_mock_ui import SignalReplayMockWindow
+from okx_quant.replay_training_ui import ReplayTrainingWindow
 from okx_quant.trader_desk import (
     TraderDeskSnapshot,
     TraderDraftRecord,
@@ -3475,6 +3476,7 @@ class QuantApp(UiPositionsMixin, UiProtectionMixin, UiBacktestEntryMixin, UiStra
         self._btc_market_analysis_window: BtcMarketAnalysisWindow | None = None
         self._btc_research_workbench_window: BtcResearchWorkbenchWindow | None = None
         self._signal_replay_mock_window: SignalReplayMockWindow | None = None
+        self._replay_training_window: ReplayTrainingWindow | None = None
         self._journal_window: JournalWindow | None = None
         self._signal_monitor_window: SignalMonitorWindow | None = None
         self._trader_desk_window: TraderDeskWindow | None = None
@@ -4370,6 +4372,7 @@ class QuantApp(UiPositionsMixin, UiProtectionMixin, UiBacktestEntryMixin, UiStra
         tools_menu.add_command(label="打开邮件任务管理器", command=self.open_email_schedule_manager_window)
         tools_menu.add_command(label="打开BTC研究工作台", command=self.open_btc_research_workbench_window)
         tools_menu.add_command(label="打开信号复盘实验室", command=self.open_signal_replay_mock_window)
+        tools_menu.add_command(label="打开1H交易复盘训练（离线）", command=self.open_replay_training_window)
         tools_menu.add_command(label="打开行情日记", command=self.open_journal_window)
         tools_menu.add_command(label="打开信号观察台", command=self.open_signal_monitor_window)
         tools_menu.add_command(label="打开交易员管理台", command=self.open_trader_desk_window)
@@ -8268,6 +8271,12 @@ class QuantApp(UiPositionsMixin, UiProtectionMixin, UiBacktestEntryMixin, UiStra
         )
         self._email_schedule_manager_window.show()
 
+    def open_replay_training_window(self) -> None:
+        if self._replay_training_window is not None and self._replay_training_window.win.winfo_exists():
+            self._replay_training_window.win.lift()
+            return
+        self._replay_training_window = ReplayTrainingWindow(self.root, configured_data_root() or data_root())
+
     def open_signal_replay_mock_window(self) -> None:
         if self._signal_replay_mock_window is not None and self._signal_replay_mock_window.window.winfo_exists():
             self._signal_replay_mock_window.show()
@@ -10868,6 +10877,8 @@ class QuantApp(UiPositionsMixin, UiProtectionMixin, UiBacktestEntryMixin, UiStra
             self._btc_research_workbench_window.destroy()
         if self._signal_replay_mock_window is not None and self._signal_replay_mock_window.window.winfo_exists():
             self._signal_replay_mock_window.destroy()
+        if self._replay_training_window is not None and self._replay_training_window.win.winfo_exists():
+            self._replay_training_window.close_window()
         if self._journal_window is not None and self._journal_window.window.winfo_exists():
             self._journal_window.destroy()
         if (
