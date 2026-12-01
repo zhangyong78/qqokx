@@ -10212,12 +10212,17 @@ class KlineAnalysisWindow(QMainWindow):
         symbol_tab_row.setSpacing(8)
         symbol_tab_row.addWidget(QLabel("交易对"))
         self._symbol_tab_bar = QTabBar()
+        self._symbol_tab_bar.setObjectName("SymbolPriceTabs")
+        self._symbol_tab_bar.setStyleSheet(
+            "QTabBar#SymbolPriceTabs::tab { padding: 1px 5px; min-height: 0px; margin-right: 2px; }"
+        )
         self._symbol_tab_bar.setShape(QTabBar.Shape.RoundedSouth)
         self._symbol_tab_bar.setExpanding(False)
         self._symbol_tab_bar.setUsesScrollButtons(True)
         self._symbol_tab_bar.setDrawBase(False)
         self._symbol_tab_bar.setToolTip("点击切换交易对；BTC-DVOL/ETH-DVOL 标签切换到波动率副图")
         self._symbol_price_labels = {}
+        self._symbol_price_containers = {}
         for symbol in KLINE_SYMBOL_OPTIONS:
             tab_index = self._symbol_tab_bar.addTab("")
             self._symbol_tab_bar.setTabData(tab_index, symbol)
@@ -10278,19 +10283,22 @@ class KlineAnalysisWindow(QMainWindow):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
         title = QLabel(name)
+        title_font = title.font()
+        title_font.setPointSizeF(max(8.0, title_font.pointSizeF() - 1.0))
+        title.setFont(title_font)
         price = QLabel("—")
         price.setAlignment(Qt.AlignmentFlag.AlignCenter)
         font = price.font()
-        font.setPointSizeF(max(8.0, font.pointSizeF() - 1.0))
+        font.setPointSizeF(max(7.0, font.pointSizeF() - 2.0))
         price.setFont(font)
         price.setStyleSheet("color: #0f766e; font-weight: 600;")
-        price.setMinimumWidth(price.fontMetrics().horizontalAdvance("000000.000000"))
         layout.addWidget(title, 0, Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(price)
         title_width = title.fontMetrics().horizontalAdvance(name)
-        container.setMinimumSize(max(title_width, price.minimumWidth()) + 8,
-                                  title.fontMetrics().height() + price.fontMetrics().height() + 6)
+        container.setMinimumSize(max(title_width, price.fontMetrics().horizontalAdvance("—")) + 4,
+                                 title.fontMetrics().height() + price.fontMetrics().height() + 2)
         self._symbol_price_labels[key] = price
+        self._symbol_price_containers[key] = container
         self._symbol_tab_bar.setTabButton(index, QTabBar.ButtonPosition.LeftSide, container)
 
     def _refresh_symbol_prices(self) -> None:
@@ -10313,6 +10321,11 @@ class KlineAnalysisWindow(QMainWindow):
                     formatted = formatted.rstrip("0").rstrip(".")
                 label.setText(formatted)
                 label.setToolTip("更新于 " + datetime.now().strftime("%H:%M:%S"))
+                container = self._symbol_price_containers.get(symbol)
+                if container is not None:
+                    container.updateGeometry()
+        if self._symbol_tab_bar is not None:
+            self._symbol_tab_bar.updateGeometry()
 
     def _set_chart_count(self, count: int) -> None:
         count = max(1, min(4, int(count)))
