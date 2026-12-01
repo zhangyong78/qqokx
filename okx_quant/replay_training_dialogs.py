@@ -114,6 +114,8 @@ def edit_settings(parent, settings: dict) -> dict | None:
     quick = section(trading, "快捷开仓", 0, 0)
     fields(quick, (("entry_mode", "入场方式"), ("lookback", "止损参考 K 线数"),
                    ("offset_mode", "止损偏移方式"), ("offset", "偏移值（固定 / % / ATR）")))
+    entries["offset"].bind(
+        "<FocusIn>", lambda event: event.widget.after_idle(lambda: event.widget.selection_range(0, tk.END)))
     rr = section(trading, "RR 多 / 空", 0, 1)
     fields(rr, (("rr_stop_lookback", "止损参考 K 线数（含当前）"),
                 ("rr_atr_multiplier", "止损 ATR 缓冲倍数")))

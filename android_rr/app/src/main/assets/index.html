@@ -112,8 +112,10 @@
   function equityCode(instId) { return String(instId).replace(/USD_UM_XPERP$/, ''); }
   function equityLabel(instrument) {
     const code = equityCode(instrument.instId);
-    const englishName = (equityAliases[code] || []).find(alias => /^[a-z]/i.test(alias))?.replace(/\b\w/g, char => char.toUpperCase());
-    return instrument.displayName || instrument.name || englishName || code;
+    const aliases = equityAliases[code] || [];
+    const chineseName = aliases.find(alias => /[\u4e00-\u9fff]/.test(alias));
+    const englishName = aliases.find(alias => /^[a-z]/i.test(alias))?.replace(/\b\w/g, char => char.toUpperCase());
+    return instrument.displayName || instrument.name || chineseName || englishName || code;
   }
 
   function renderPairs() {
@@ -491,11 +493,13 @@
   }
   function setInstrumentMode(key) {
     const equity = Boolean(market[key].isEquity);
-    for (const id of ['createLong','createShort','chartSubmit','submit']) $(id).disabled = equity || (id === 'chartSubmit' || id === 'submit');
+    for (const id of ['createLong','createShort','openSettings']) $(id).disabled = equity;
     document.querySelectorAll('.direction button').forEach(button => { button.disabled = equity; });
     ['entry','stop','target','risk'].forEach(id => { $(id).disabled = equity; });
+    document.querySelectorAll('.input-wrap > span').forEach(unit => { unit.textContent = equity ? 'USD' : 'USDT'; });
     $('submit').disabled = true;
     $('chartSubmit').disabled = true;
+    $('chartEmpty').textContent = equity ? 'TradFi 股票 X-Perps · 行情查看' : '参数设置 → RR 多 → 拖动 E / S / T → 确认报单';
     $('submitSub').textContent = equity ? 'TradFi 股票 X-Perps 当前只支持行情查看，不支持 RR 限价报单' : '连接 OKX Demo 服务后预览限价委托';
     if (equity) $('chartStatus').textContent = 'TradFi 股票 X-Perps · 当前只支持行情查看';
   }

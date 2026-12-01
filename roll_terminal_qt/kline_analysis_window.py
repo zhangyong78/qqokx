@@ -7837,6 +7837,36 @@ class AreaShapeDemoActionThread(QThread):
             self.failed.emit(str(exc))
 
 
+class _SymbolPricesLoader(QThread):
+    loaded = Signal(object)
+
+    def run(self) -> None:
+        prices = {}
+        client = OkxRestClient()
+        for kind in ("SWAP", "SPOT"):
+            if self.isInterruptionRequested():
+                break
+            try:
+                for ticker in client.get_tickers(kind):
+                    if ticker.inst_id in KLINE_SYMBOL_OPTIONS and ticker.last is not None and ticker.last > 0:
+                        prices[ticker.inst_id] = str(ticker.last)
+            except Exception:
+                continue
+        self.loaded.emit(prices)
+        for currency in ("BTC", "ETH"):
+            if self.isInterruptionRequested():
+                break
+            try:
+                end = int(datetime.now().timestamp() * 1000)
+                candles = DeribitRestClient().get_volatility_index_candles(
+                    currency, "60", start_ts=end - 180000, end_ts=end, max_records=1
+                )
+                if candles:
+                    self.loaded.emit({f"__DVOL_{currency}__": str(candles[-1].close)})
+            except Exception:
+                continue
+
+
 class _WidePopupComboBox(QComboBox):
     def showPopup(self) -> None:
         metrics = self.fontMetrics()
@@ -7865,6 +7895,7 @@ class KlineAnalysisWindow(QMainWindow):
         self._loaded_primary_request_key: tuple[Any, ...] | None = None
         self._loader: KlineDataLoader | None = None
         self._retired_loaders: set[QThread] = set()
+        self._symbol_prices_loader: QThread | None = None
         self._area_shape_replay_thread: QThread | None = None
         self._area_shape_replay_context: tuple[AreaShapePlan, int, tuple[str, ...], str, dict[str, int]] | None = None
         self._area_shape_replay_overlay: dict[str, Any] | None = None
@@ -8018,7 +8049,7 @@ class KlineAnalysisWindow(QMainWindow):
         self._account_prefetch_timer = QTimer(self)
         self._account_prefetch_timer.setSingleShot(True)
         self._account_prefetch_timer.timeout.connect(self._prefetch_account_drawer_after_chart_ready)
-        self._left_panel_hidden = False
+        self._left_panel_hidden = True
         self._secondary_volatility_loader: SecondaryVolatilityDataLoader | None = None
         self._syncing_chart_range = False
         self._pending_reload_after_load = False
@@ -8099,6 +8130,9 @@ class KlineAnalysisWindow(QMainWindow):
     def showEvent(self, event) -> None:  # noqa: ANN001
         super().showEvent(event)
         self._page_active = True
+        if hasattr(self, "_symbol_prices_timer"):
+            self._symbol_prices_timer.start()
+            self._refresh_symbol_prices()
         _debug_log("[kline] showEvent")
         # Apply the persisted font mode again after the page becomes visible;
         # pre-show size hints can be stale when the app starts in large mode.
@@ -8209,6 +8243,12 @@ class KlineAnalysisWindow(QMainWindow):
 
     def set_page_active(self, active: bool) -> None:
         self._page_active = bool(active)
+        if hasattr(self, "_symbol_prices_timer"):
+            if active:
+                self._symbol_prices_timer.start()
+                self._refresh_symbol_prices()
+            else:
+                self._symbol_prices_timer.stop()
         account_store = getattr(getattr(self, "_account_drawer", None), "_realtime_store", None)
         set_reconcile_interval = getattr(account_store, "set_reconcile_interval_seconds", None)
         if callable(set_reconcile_interval):
@@ -8413,6 +8453,7 @@ class KlineAnalysisWindow(QMainWindow):
             "_layout_refresh_timer",
             "_account_prefetch_timer",
             "_area_shape_demo_refresh_timer",
+            "_symbol_prices_timer",
         ):
             timer = getattr(self, name, None)
             if timer is not None:
@@ -8432,6 +8473,7 @@ class KlineAnalysisWindow(QMainWindow):
             getattr(self, "_history_trade_loader", None),
             getattr(self, "_weekly_cache_backfill_loader", None),
             getattr(self, "_local_history_backfill_loader", None),
+            getattr(self, "_symbol_prices_loader", None),
             *tuple(getattr(self, "_area_shape_demo_workers", ())),
         )
         for loader in (*active_loaders, *tuple(self._retired_loaders)):
@@ -8490,6 +8532,7 @@ class KlineAnalysisWindow(QMainWindow):
             getattr(self, "_history_trade_loader", None),
             getattr(self, "_weekly_cache_backfill_loader", None),
             getattr(self, "_local_history_backfill_loader", None),
+            getattr(self, "_symbol_prices_loader", None),
             getattr(self, "_rr_execution_thread", None),
             *tuple(getattr(self, "_area_shape_demo_workers", ())),
             *tuple(self._retired_loaders),
@@ -9433,15 +9476,20 @@ class KlineAnalysisWindow(QMainWindow):
         ma_group_layout.addWidget(self._swing_higher_context_check)
         ma_group_layout.addWidget(self._wenhua_formula_check)
         ma_group_layout.addWidget(self._xzzb_ma_check)
-        for button_text, content_widget in (("均线", ma_group),):
-            menu = QMenu(header)
-            action = QWidgetAction(menu)
-            action.setDefaultWidget(content_widget)
-            menu.addAction(action)
-            menu_button = QPushButton(button_text)
-            menu_button.setMenu(menu)
-            self._header_menu_buttons[button_text] = menu_button
-            workspace_row.addWidget(menu_button, 0)
+        ma_panel = QScrollArea(header)
+        ma_panel.setFrameShape(QFrame.Shape.NoFrame)
+        ma_panel.setWidgetResizable(False)
+        ma_panel.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        ma_panel.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        ma_panel.setWidget(ma_group)
+        ma_panel.setFixedHeight(ma_group.sizeHint().height() + ma_panel.horizontalScrollBar().sizeHint().height())
+        ma_panel.hide()
+        ma_button = QPushButton("均线")
+        ma_button.setCheckable(True)
+        ma_button.setToolTip("展开均线和指标设置；再次点击收起。")
+        ma_button.toggled.connect(ma_panel.setVisible)
+        self._header_menu_buttons["均线"] = ma_button
+        workspace_row.addWidget(ma_button, 0)
         kline_display_button = QPushButton("显示 反转/日分隔")
         kline_display_button.setCheckable(True)
         kline_display_button.setToolTip("展开平均K线、K线反转和交易日分隔选项；再次点击收起。")
@@ -9531,6 +9579,7 @@ class KlineAnalysisWindow(QMainWindow):
         context_panel.setFixedWidth(245)
         second_row.addWidget(context_panel)
         header_layout.addLayout(second_row)
+        header_layout.addWidget(ma_panel)
         kline_display_panel_row = QWidget(header)
         self._kline_display_panel_row = kline_display_panel_row
         kline_display_panel_layout = QHBoxLayout(kline_display_panel_row)
@@ -10168,12 +10217,15 @@ class KlineAnalysisWindow(QMainWindow):
         self._symbol_tab_bar.setUsesScrollButtons(True)
         self._symbol_tab_bar.setDrawBase(False)
         self._symbol_tab_bar.setToolTip("点击切换交易对；BTC-DVOL/ETH-DVOL 标签切换到波动率副图")
+        self._symbol_price_labels = {}
         for symbol in KLINE_SYMBOL_OPTIONS:
-            tab_index = self._symbol_tab_bar.addTab(symbol)
+            tab_index = self._symbol_tab_bar.addTab("")
             self._symbol_tab_bar.setTabData(tab_index, symbol)
+            self._add_symbol_price_label(tab_index, symbol, symbol)
         for label, tab_value in VOLATILITY_TAB_OPTIONS:
-            tab_index = self._symbol_tab_bar.addTab(label)
+            tab_index = self._symbol_tab_bar.addTab("")
             self._symbol_tab_bar.setTabData(tab_index, tab_value)
+            self._add_symbol_price_label(tab_index, label, tab_value)
         self._symbol_tab_bar.currentChanged.connect(self._on_symbol_tab_changed)
         symbol_tab_row.addWidget(self._symbol_tab_bar, 1)
         self._symbol_link_all_check = QCheckBox("全部K线窗口联动")
@@ -10181,6 +10233,9 @@ class KlineAnalysisWindow(QMainWindow):
         self._symbol_link_all_check.toggled.connect(self._on_chart_link_toggled)
         symbol_tab_row.addWidget(self._symbol_link_all_check)
         chart_layout.addLayout(symbol_tab_row)
+        self._symbol_prices_timer = QTimer(self)
+        self._symbol_prices_timer.setInterval(30000)
+        self._symbol_prices_timer.timeout.connect(self._refresh_symbol_prices)
 
         splitter.addWidget(control_scroll)
         splitter.addWidget(chart_host)
@@ -10215,6 +10270,44 @@ class KlineAnalysisWindow(QMainWindow):
         content = getattr(self, "_header_workspace_content", None)
         if content is not None:
             content.adjustSize()
+
+    def _add_symbol_price_label(self, index: int, name: str, key: str) -> None:
+        container = QWidget()
+        container.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        layout = QVBoxLayout(container)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        title = QLabel(name)
+        price = QLabel("—")
+        price.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        font = price.font()
+        font.setPointSizeF(max(7.0, font.pointSizeF() - 2.0))
+        price.setFont(font)
+        layout.addWidget(title, 0, Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(price)
+        self._symbol_price_labels[key] = price
+        self._symbol_tab_bar.setTabButton(index, QTabBar.ButtonPosition.LeftSide, container)
+
+    def _refresh_symbol_prices(self) -> None:
+        if not self._page_active or getattr(self, "_shutdown_requested", False) or self._symbol_prices_loader is not None:
+            return
+        loader = _SymbolPricesLoader()
+        self._symbol_prices_loader = loader
+        loader.loaded.connect(self._apply_symbol_prices)
+        loader.finished.connect(lambda: self._release_finished_loader("_symbol_prices_loader"))
+        loader.start()
+
+    def _apply_symbol_prices(self, prices: object) -> None:
+        if not isinstance(prices, dict) or getattr(self, "_shutdown_requested", False):
+            return
+        for symbol, value in prices.items():
+            label = self._symbol_price_labels.get(symbol)
+            if label is not None:
+                formatted = str(value)
+                if "." in formatted:
+                    formatted = formatted.rstrip("0").rstrip(".")
+                label.setText(formatted)
+                label.setToolTip("更新于 " + datetime.now().strftime("%H:%M:%S"))
 
     def _set_chart_count(self, count: int) -> None:
         count = max(1, min(4, int(count)))
