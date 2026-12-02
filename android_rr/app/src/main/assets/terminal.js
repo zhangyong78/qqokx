@@ -291,30 +291,37 @@
   function addReview(rows) {const list=$('reviewRows');list.replaceChildren();for(const [key,val] of rows) list.append(make('dt',key),make('dd',String(val)));}
   async function review() {
     if(!validPlan()||busyPreview)return;
-    const request={instId:symbol,side:plan.side,ordType:'limit',tdMode:$('mode').value,px:plan.entry.toFixed(decimals()),slTriggerPx:plan.stop.toFixed(decimals()),tpTriggerPx:plan.target.toFixed(decimals()),riskUsdt:$('risk').value};
+    const revision = credentialsRevision;
+    const request={instId:symbol,side:plan.side,ordType:'limit',tdMode:$('mode').value,px:plan.entry.toFixed(decimals()),slTriggerPx:plan.stop.toFixed(decimals()),tpTriggerPx:plan.target.toFixed(decimals()),riskUsdt:$('risk').value,accountRevision:activeAccountRevision};
     busyPreview=true;preview=null;$('confirm').disabled=true;addReview([]);$('reviewStatus').textContent='读取账户模式和交易所合约规格…';$('review').showModal();renderPlan();
     try {
+      if (!activeAccountName) throw new Error('请先选择 OKX 实盘账号');
       const account=await native('getStatus');
+      if (revision !== credentialsRevision || !$('review').open) return;
       if(!['net_mode','long_short_mode'].includes(account.posMode))throw new Error('当前持仓模式不受支持');
       request.posSide=account.posMode==='net_mode'?'net':(request.side==='buy'?'long':'short');
-      const result=await native('previewLimitOrder',request); if(!$('review').open)return;
+      const result=await native('previewLimitOrder',request);
+      if (revision !== credentialsRevision || !$('review').open) return;
       preview={...request,...result, riskUsdt:request.riskUsdt, requestedRiskUsdt:request.riskUsdt};
-      addReview([['环境','OKX 实盘'],['合约',request.instId],['方向 / 模式',(request.side==='buy'?'买入开多':'卖出开空')+' / '+(request.tdMode==='cross'?'全仓':'逐仓')],['委托入场',request.px],['止损 / 止盈',request.slTriggerPx+' / '+request.tpTriggerPx],['委托数量',result.sz+' 张'],['价差风险',result.riskUsdt+' USDT']]);
+      addReview([['实盘账号',result.accountName || activeAccountName],['合约',request.instId],['方向 / 模式',(request.side==='buy'?'买入开多':'卖出开空')+' / '+(request.tdMode==='cross'?'全仓':'逐仓')],['委托入场',request.px],['止损 / 止盈',request.slTriggerPx+' / '+request.tpTriggerPx],['委托数量',result.sz+' 张'],['价差风险',result.riskUsdt+' USDT']]);
       $('reviewStatus').textContent='固定止盈止损以最新价触发。价差风险未计手续费和滑点。'; $('confirm').disabled=false;
-    }catch(e){$('reviewStatus').textContent=e.message;}
-    finally{busyPreview=false;renderPlan();}
+    }catch(e){if (revision === credentialsRevision) $('reviewStatus').textContent=e.message;}
+    finally{if (revision === credentialsRevision) {busyPreview=false;renderPlan();}}
   }
   $('chartSubmit').onclick=$('preview').onclick=review;
   $('review').addEventListener('close',()=>{preview=null;$('confirm').disabled=true;});
   $('confirm').onclick=async()=>{
-    if(!preview)return;const send=preview;preview=null;$('confirm').disabled=true;
+    if(!preview)return;
+    const revision = credentialsRevision, send = preview;
+    preview=null;$('confirm').disabled=true;
     $('reviewStatus').textContent='正在打开实盘确认…';
     try{
       if(!send.previewId)throw new Error('原生预览编号缺失，请重新生成预览');
-      const res=await native('submitLimitOrder',{previewId:send.previewId});
+      const res=await native('submitLimitOrder',{previewId:send.previewId,accountRevision:send.accountRevision});
+      if (revision !== credentialsRevision) return;
       if(res.clOrdId)last={instId:send.instId,clOrdId:res.clOrdId};
       $('review').close();plan=null;renderPlan();refreshLast(false);
-    }catch(e){$('reviewStatus').textContent=e.message+'。提交状态请在账户页核对。';}
+    }catch(e){if (revision === credentialsRevision) $('reviewStatus').textContent=e.message+'。提交状态请在账户页核对。';}
   };
   const states={live:'待成交',partially_filled:'部分成交',filled:'已成交',canceled:'已撤销',cancelled:'已取消',canceled_by_user:'已取消',submitted:'已提交',accepted:'实盘受理',rejected:'实盘拒单',not_sent:'未发送',failed_before_send:'未发送',pending:'待核实',sending:'提交中',unknown:'结果待查',confirming:'等待本机确认'};
   function listRows(id,rows,type) {
@@ -334,6 +341,26 @@
   let ordersRequest = null;
   let accountLoading = false;
   let credentialsRevision = 0;
+  let activeAccountName = '';
+  let activeAccountRevision = null;
+  function showActiveAccount(name, status, revision = null) {
+    activeAccountName = name;
+    activeAccountRevision = revision;
+    $('activeAccountBadge').textContent = name || '账号';
+    $('activeAccountName').textContent = name ? '当前账号 · ' + name : status;
+    $('switchAccount').setAttribute('aria-label', name ? '切换 OKX 实盘账号，当前 ' + name : '切换 OKX 实盘账号');
+  }
+
+  async function refreshActiveAccount() {
+    const revision = credentialsRevision;
+    try {
+      const result = await native('getActiveAccount');
+      if (revision !== credentialsRevision) return;
+      showActiveAccount(result.configured ? result.name : '', '尚未添加账号', result.revision);
+    } catch (error) {
+      if (revision === credentialsRevision) showActiveAccount('', error.message);
+    }
+  }
   const numeric=(value)=>{const n=Number(value);return value!==''&&value!=null&&Number.isFinite(n)?n:null;};
   const numberText=(value,digits=4)=>{const n=numeric(value);return n===null?'—':n.toLocaleString('en-US',{maximumFractionDigits:digits});};
   const openPositions = response => (response.data || []).filter(row => row.instId && Math.abs(numeric(row.pos)) > 0);
@@ -561,6 +588,15 @@
     accountLoading = false;
     lastAccountRefreshAt = 0;
     last = null;
+    preview = null;
+    plan = null;
+    busyPreview = false;
+    if ($('review').open) $('review').close();
+    $('confirm').disabled = true;
+    $('connection').disabled = false;
+    $('connectionStatus').textContent = '';
+    $('marketStatus').textContent = '';
+    showActiveAccount('', '读取当前账号…');
     resetQuickPosition();
     cancelQuoteRequest();
     optionPositions = [];
@@ -576,11 +612,31 @@
     $('orders').textContent = '按需读取';
     $('reloadOrders').disabled = false;
     syncQuoteButton();
+    renderPlan();
+    refreshActiveAccount();
+    if (!$('accountView').hidden) {
+      refreshAccount();
+      refreshLast(false);
+    }
   };
-  $('credentials').onclick=()=>{if(window.AndroidTrading?.showCredentialDialog)window.AndroidTrading.showCredentialDialog();else $('connectionStatus').textContent='请在 Android 客户端管理凭据';};
-  $('connection').onclick=async()=>{const b=$('connection');b.disabled=true;$('connectionStatus').textContent='正在验证签名和账户权限…';
-    try{const s=await native('getStatus');$('connectionStatus').textContent='私有 API 已连接 · '+(s.posMode==='net_mode'?'单向持仓':'双向持仓')+(s.perm?' · 权限 '+s.perm:'');}
-    catch(e){$('connectionStatus').textContent=e.message;}finally{b.disabled=false;}};
+  $('credentials').onclick = $('switchAccount').onclick = () => {
+    if (window.AndroidTrading?.showCredentialDialog) window.AndroidTrading.showCredentialDialog();
+    else $('connectionStatus').textContent = '请在 Android 客户端管理账号';
+  };
+  $('connection').onclick = async () => {
+    const revision = credentialsRevision;
+    $('connection').disabled = true;
+    $('connectionStatus').textContent = '正在验证签名和账户权限…';
+    try {
+      const status = await native('getStatus');
+      if (revision !== credentialsRevision) return;
+      $('connectionStatus').textContent = '私有 API 已连接 · ' + (status.posMode === 'net_mode' ? '单向持仓' : '双向持仓') + (status.perm ? ' · 权限 ' + status.perm : '');
+    } catch (error) {
+      if (revision === credentialsRevision) $('connectionStatus').textContent = error.message;
+    } finally {
+      if (revision === credentialsRevision) $('connection').disabled = false;
+    }
+  };
   document.querySelectorAll('[data-tab]').forEach(b=>b.onclick=()=>{
     const next=b.dataset.tab;document.querySelectorAll('[data-tab]').forEach(n=>{if(n===b)n.setAttribute('aria-current','page');else n.removeAttribute('aria-current');});
     for(const tab of ['market','account','settings'])$(tab+'View').hidden=tab!==next;
@@ -599,5 +655,6 @@
     else warmHistory();
   });
   summary();syncPanels();renderPairs();paintQuote();renderPlan();loadCatalog();
+  refreshActiveAccount();
   setInterval(()=>{if(!document.hidden&&!$('marketView').hidden&&!$('review').open&&!marketLoading&&!plan&&item())loadChart(true);},30000);
 })();

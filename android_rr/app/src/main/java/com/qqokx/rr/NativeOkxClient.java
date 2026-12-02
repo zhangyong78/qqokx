@@ -37,6 +37,9 @@ public final class NativeOkxClient {
     private long timeOffset, timeChecked;
     private JSONObject draft;
     private String draftAccount;
+    private String draftName;
+    private long draftRevision;
+    private volatile long accountRevision = 1;
     private long draftTime;
 
     NativeOkxClient(MainActivity activity) {
@@ -63,6 +66,12 @@ public final class NativeOkxClient {
     }
 
     private JSONObject dispatch(String method, JSONObject args) throws Exception {
+        if ("getActiveAccount".equals(method)) return ok().put("name",credentials.activeName())
+            .put("configured",credentials.read()!=null).put("revision",accountRevision);
+        if ("previewLimitOrder".equals(method) || "submitLimitOrder".equals(method)) {
+            if (!args.has("accountRevision") || args.optLong("accountRevision",-1)!=accountRevision)
+                throw new IllegalStateException("账户状态已变化，请刷新后重试");
+        }
         JSONObject key = credentials.read();
         if (key == null) throw new IllegalStateException("请先在设置中配置 OKX API 凭据");
         String account = scope(key);
@@ -124,22 +133,24 @@ public final class NativeOkxClient {
         JSONObject result=ok().put("previewId",UUID.randomUUID().toString()).put("instId",inst)
             .put("side",side).put("tdMode",mode).put("posSide",pos).put("px",plain(px)).put("slTriggerPx",plain(sl))
             .put("tpTriggerPx",plain(tp)).put("sz",plain(sz)).put("riskUsdt",plain(sz.multiply(distance).multiply(ct).multiply(mult)));
-        draft = result; draftAccount=account; draftTime=SystemClock.elapsedRealtime();
+        draft = result; draftAccount=account; draftName=credentials.activeName(); draftRevision=accountRevision; draftTime=SystemClock.elapsedRealtime();
+        result.put("accountName",draftName).put("accountRevision",draftRevision);
         return result;
     }
 
     private JSONObject confirm(JSONObject args, JSONObject key, String account) throws Exception {
         if(draft==null || !account.equals(draftAccount) || !draft.getString("previewId").equals(args.optString("previewId")) ||
-                SystemClock.elapsedRealtime()-draftTime>120000) throw new IllegalArgumentException("预览已过期，请重新核对委托");
+                draftRevision!=accountRevision || SystemClock.elapsedRealtime()-draftTime>120000) throw new IllegalArgumentException("预览已过期或账户已切换，请重新核对委托");
         JSONObject plan=draft; draft=null;
         JSONObject previous=readRecord(account);
         String prior=previous.optString("state");
         if("sending".equals(prior)||"unknown".equals(prior)) throw new IllegalStateException("上一笔提交结果待核实，请在账户页查单");
         String id="RR"+UUID.randomUUID().toString().replace("-","").substring(0,28);
+        final long confirmRevision=draftRevision;
         JSONObject record=new JSONObject().put("instId",plan.getString("instId")).put("clOrdId",id)
             .put("state","confirming").put("message","等待本机确认");
         save(account,record);
-        String message=plan.getString("instId")+"  ·  "+("buy".equals(plan.getString("side"))?"买入开多":"卖出开空")
+        String message="账户  "+draftName+"\n\n"+plan.getString("instId")+"  ·  "+("buy".equals(plan.getString("side"))?"买入开多":"卖出开空")
             +"  ·  "+("cross".equals(plan.getString("tdMode"))?"全仓":"逐仓")
             +"\n\n限价    "+plan.getString("px")+"\n数量    "+plan.getString("sz")+" 张"
             +"\n止损    "+plan.getString("slTriggerPx")+"\n止盈    "+plan.getString("tpTriggerPx")
@@ -148,17 +159,18 @@ public final class NativeOkxClient {
             if(activity.isFinishing()||activity.isDestroyed()){cancel(account,id);return;}
             AlertDialog dialog=new AlertDialog.Builder(activity).setTitle("提交 OKX 实盘限价单").setMessage(message)
                 .setNegativeButton("取消",(d,w)->cancel(account,id))
-                .setPositiveButton("提交实盘委托",(d,w)->worker.execute(()->send(plan,account,id)))
+                .setPositiveButton("提交实盘委托",(d,w)->worker.execute(()->send(plan,account,id,confirmRevision)))
                 .setOnCancelListener(d->cancel(account,id)).create();
             dialog.show();
         });
         return ok().put("awaitingNativeConfirmation",true).put("clOrdId",id);
     }
 
-    private void send(JSONObject plan,String account,String id) {
+    private void send(JSONObject plan,String account,String id,long confirmRevision) {
         boolean started=false;
         try {
             JSONObject current=credentials.read();
+            if(confirmRevision!=accountRevision) throw new IllegalStateException("账户已切换，请重新预览");
             if(current==null||!account.equals(scope(current))) throw new IllegalStateException("API 账户已切换，请重新预览");
             JSONObject row=readRecord(account);
             if(!id.equals(row.optString("clOrdId"))||!"confirming".equals(row.optString("state")))return;
@@ -248,24 +260,151 @@ public final class NativeOkxClient {
     }
 
     @JavascriptInterface public void showCredentialDialog() {
-        activity.runOnUiThread(()->{
-            LinearLayout box=new LinearLayout(activity);box.setOrientation(LinearLayout.VERTICAL);
-            int p=(int)(20*activity.getResources().getDisplayMetrics().density);box.setPadding(p,p,p,0);
-            EditText api=secretField(box,"API Key"), secret=secretField(box,"Secret Key"), pass=secretField(box,"Passphrase");
-            TextView hint=new TextView(activity);hint.setText("凭据使用 Android Keystore 加密保存在本机。");box.addView(hint);
-            AlertDialog dialog=new AlertDialog.Builder(activity).setTitle("OKX 实盘 API").setView(box)
-                .setNegativeButton("取消",null).setPositiveButton("保存",null)
-                .setNeutralButton("删除凭据",(d,w)->worker.execute(()->{draft=null;credentials.clear();credentialsChanged();notice("本机凭据已删除");})).create();
-            if(dialog.getWindow()!=null)dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        worker.execute(()->showProfiles());
+    }
+    private void showProfiles() {
+        try {
+            JSONArray profiles = credentials.profiles();
+            String active = credentials.activeId();
+            final String[] labels = new String[profiles.length() + 1];
+            int selectedIndex = -1;
+            for (int i = 0; i < profiles.length(); i++) {
+                JSONObject profile = profiles.getJSONObject(i);
+                String id = profile.getString("id");
+                labels[i] = profile.getString("name") + (id.equals(active) ? "  ✓" : "");
+                if (id.equals(active)) selectedIndex = i;
+            }
+            labels[profiles.length()] = "＋ 添加账户";
+            final int initialSelection = selectedIndex;
+            activity.runOnUiThread(() -> new AlertDialog.Builder(activity)
+                .setTitle("OKX 账户（切换即生效）")
+                .setSingleChoiceItems(labels, initialSelection, (dialog, index) -> {
+                    dialog.dismiss();
+                    if (index == profiles.length()) {
+                        credentialForm(null, null);
+                        return;
+                    }
+                    try {
+                        String id = profiles.getJSONObject(index).getString("id");
+                        if (id.equals(active)) return;
+                        worker.execute(() -> {
+                            try {
+                                credentials.select(id);
+                                accountRevision++;
+                                draft = null;
+                                credentialsChanged();
+                                notice("已切换至 " + credentials.name(id));
+                            } catch (Exception e) {
+                                notice("账户切换失败，请重试");
+                            }
+                        });
+                    } catch (Exception e) {
+                        notice("账户信息无效，请重新打开账户列表");
+                    }
+                })
+                .setNeutralButton("管理当前账户", (dialog, which) -> {
+                    if (active == null) {
+                        notice("请先添加账户");
+                        return;
+                    }
+                    worker.execute(() -> {
+                        try {
+                            credentialForm(active, credentials.name(active));
+                        } catch (Exception e) {
+                            notice("读取当前账户失败，请重试");
+                        }
+                    });
+                })
+                .setNegativeButton("关闭", null)
+                .show());
+        } catch (Exception e) {
+            notice("读取账户列表失败，请重试");
+        }
+    }
+
+    private void credentialForm(String id, String oldName) {
+        activity.runOnUiThread(() -> {
+            LinearLayout box = new LinearLayout(activity);
+            box.setOrientation(LinearLayout.VERTICAL);
+            int padding = (int) (20 * activity.getResources().getDisplayMetrics().density);
+            box.setPadding(padding, padding, padding, 0);
+
+            EditText name = plainField(box, "账户名称");
+            if (oldName != null) name.setText(oldName);
+            EditText api = secretField(box, id == null ? "API Key" : "API Key（全部留空可只改名）");
+            EditText secret = secretField(box, id == null ? "Secret Key" : "Secret Key（全部留空可只改名）");
+            EditText pass = secretField(box, id == null ? "Passphrase" : "Passphrase（全部留空可只改名）");
+            TextView hint = new TextView(activity);
+            hint.setText("凭据使用 Android Keystore 加密保存在本机。");
+            box.addView(hint);
+
+            AlertDialog dialog = new AlertDialog.Builder(activity)
+                .setTitle(id == null ? "添加 OKX 账户" : "编辑 OKX 账户")
+                .setView(box).setNegativeButton("取消", null).setPositiveButton("保存", null).create();
+            if (id != null) dialog.setButton(AlertDialog.BUTTON_NEUTRAL, "删除账户", (d, w) -> {});
+            if (dialog.getWindow() != null) dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
             dialog.show();
-            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
-                String k=api.getText().toString().trim(), s=secret.getText().toString().trim(), pw=pass.getText().toString();
-                if(k.isEmpty()||s.isEmpty()||pw.isEmpty()){hint.setText("请填写全部三项凭据");return;}
-                dialog.dismiss();worker.execute(()->{try{draft=null;credentials.save(k,s,pw);credentialsChanged();notice("凭据已保存，可测试连接");}
-                    catch(Exception e){notice("凭据保存失败，请检查系统密钥库");}});
+
+            if (id != null) {
+                dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(view ->
+                    new AlertDialog.Builder(activity).setTitle("删除账户？")
+                        .setMessage("将删除此账户的本机凭据。删除当前账户后，需要手动选择其他账户。")
+                        .setNegativeButton("取消", null)
+                        .setPositiveButton("删除", (d, w) -> {
+                            dialog.dismiss();
+                            worker.execute(() -> {
+                                try {
+                                    credentials.remove(id);
+                                    accountRevision++;
+                                    draft = null;
+                                    credentialsChanged();
+                                    notice("账户已删除");
+                                } catch (Exception e) {
+                                    notice("删除账户失败，请重试");
+                                }
+                            });
+                        }).show());
+            }
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
+                final String enteredName = name.getText().toString().trim();
+                final String enteredKey = api.getText().toString().trim();
+                final String enteredSecret = secret.getText().toString().trim();
+                final String enteredPass = pass.getText().toString();
+                if (enteredName.isEmpty() || enteredName.length() > 40) {
+                    hint.setText("账户名称须为 1 到 40 个字符");
+                    return;
+                }
+                boolean allEmpty = enteredKey.isEmpty() && enteredSecret.isEmpty() && enteredPass.isEmpty();
+                boolean allFilled = !enteredKey.isEmpty() && !enteredSecret.isEmpty() && !enteredPass.isEmpty();
+                if (id == null && !allFilled || id != null && !allEmpty && !allFilled) {
+                    hint.setText(id == null ? "请填写全部三项凭据" : "编辑时凭据须全部留空或全部填写");
+                    return;
+                }
+                dialog.dismiss();
+                worker.execute(() -> {
+                    try {
+                        String key = enteredKey;
+                        String secretValue = enteredSecret;
+                        String passValue = enteredPass;
+                        if (allEmpty) {
+                            JSONObject existing = credentials.read(id);
+                            key = existing.getString("key");
+                            secretValue = existing.getString("secret");
+                            passValue = existing.getString("passphrase");
+                        }
+                        credentials.save(enteredName, key, secretValue, passValue, id);
+                        accountRevision++;
+                        draft = null;
+                        credentialsChanged();
+                        notice("账户已保存：" + enteredName);
+                    } catch (Exception e) {
+                        notice("账户保存失败，请检查账户名称是否重复及凭据是否有效");
+                    }
+                });
             });
         });
     }
+    private EditText plainField(LinearLayout box,String hint){EditText f=new EditText(activity);f.setSingleLine(true);f.setHint(hint);box.addView(f);return f;}
     private EditText secretField(LinearLayout box,String hint) {
         EditText f=new EditText(activity); f.setSingleLine(true);f.setHint(hint);
         f.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_PASSWORD);

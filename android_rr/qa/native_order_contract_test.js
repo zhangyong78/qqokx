@@ -9,6 +9,7 @@ const base = path.join(__dirname, '../app/src/main');
 const client = fs.readFileSync(path.join(base, 'java/com/qqokx/rr/NativeOkxClient.java'), 'utf8');
 const order = fs.readFileSync(path.join(base, 'java/com/qqokx/rr/RrOrder.java'), 'utf8');
 const activity = fs.readFileSync(path.join(base, 'java/com/qqokx/rr/MainActivity.java'), 'utf8');
+const credentials = fs.readFileSync(path.join(base, 'java/com/qqokx/rr/SecureCredentialStore.java'), 'utf8');
 
 test('native trading transport pins official host and rejects redirects', () => {
   assert.match(client, /HOST\s*=\s*"https:\/\/www\.okx\.com"/);
@@ -96,6 +97,18 @@ test('account balance and recent orders remain signed read-only routes', () => {
 
 test('credential changes notify the UI separately from order state changes', () => {
   assert.match(client, /window\.onTradingCredentialsChanged && window\.onTradingCredentialsChanged\(\)/);
-  assert.match(client, /credentialsChanged\(\);notice\("本机凭据已删除"\)/);
-  assert.match(client, /credentials\.save\(k,s,pw\);credentialsChanged\(\)/);
+  assert.match(client, /"getActiveAccount"/);
+  assert.match(client, /args\.optLong\("accountRevision"/);
+  assert.match(client, /draftRevision\s*!=\s*accountRevision/);
+  assert.match(client, /confirmRevision\s*!=\s*accountRevision/);
+  assert.match(client, /"accountName"/);
+});
+
+test('multiple profiles retain the original Keystore and migrate existing encrypted credentials', () => {
+  assert.match(credentials, /"qqokx_native_api_credentials_v1"/);
+  assert.match(credentials, /getSharedPreferences\("native_okx_credentials"/);
+  assert.match(credentials, /Cipher\.getInstance\("AES\/GCM\/NoPadding"\)/);
+  assert.match(credentials, /\.remove\("iv"\)\.remove\("data"\)/);
+  assert.match(credentials, /void select\(String id\)/);
+  assert.match(credentials, /void remove\(String id\)/);
 });

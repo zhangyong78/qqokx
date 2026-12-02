@@ -19,7 +19,8 @@ button:focus-visible,input:focus-visible,select:focus-visible {outline:2px solid
 .navigation { align-self:stretch; display:flex;gap:8px; }
 .navigation button {border:0;background:transparent;border-bottom:2px solid transparent;border-radius:0;font-weight:650;padding:0 13px;}
 .navigation button[aria-current] {color:var(--mint);border-color:var(--mint);}
-.environment {margin-left:auto;padding:3px 8px;border-radius:5px;background:#322920;color:#f0c389;font-size:11px;font-weight:650;}
+.environment {display:flex;align-items:center;gap:5px;min-width:0;max-width:230px;min-height:34px;margin-left:auto;padding:3px 8px;border-radius:5px;background:#322920;color:#f0c389;font-size:11px;font-weight:650;}
+#activeAccountBadge {overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
 .workspace { display:grid;grid-template-columns:auto minmax(0,1fr) auto;min-height:calc(100dvh - 56px);align-items:start; }
 .sidebar { grid-column:1;width:clamp(144px,18vw,208px);align-self:stretch;background:#111821;border-right:1px solid var(--line);padding:15px 8px;min-width:0; }
 .pair-heading,.section-top,.page-head,.chart-top,.market-head,.market-price,.modal-actions,.settings-actions {display:flex;align-items:center;gap:10px;}
@@ -95,7 +96,7 @@ dl {display:grid;grid-template-columns:auto 1fr;gap:7px;margin:12px 0;}dt {color
 .app.full .workspace {display:block;min-height:100dvh;}.app.full .main {height:100dvh;padding:5px;display:flex;flex-direction:column;}
 .app.full .chart-card {flex:1;min-height:0;display:flex;flex-direction:column;}.app.full .chart-wrap {flex:1;min-height:0;height:auto;}
 @media (max-width:700px) {
-  .topbar {padding:0 8px;gap:5px;height:49px;}.brand {gap:5px;}.brand-sub {display:none;}.version {font-size:9px;}.navigation {margin-left:auto;gap:1px;}.navigation button {padding:0 9px;}.environment {margin-left:4px;}
+  .topbar {padding:0 8px;gap:5px;height:49px;}.brand {gap:5px;}.brand-sub {display:none;}.version {font-size:9px;}.navigation {margin-left:auto;gap:1px;}.navigation button {padding:0 6px;}.environment {margin-left:4px;padding-inline:5px;}.account-environment {display:none;}
   .workspace {display:flex;flex-direction:column;min-height:calc(100dvh - 49px);}.main,.sidebar,.ticket {width:100%;}.main {padding:10px;gap:9px;}
   .sidebar {border-right:0;border-bottom:1px solid var(--line);padding:7px 10px;}.pair-heading {padding:0 0 4px;}
   #pairs {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:3px;max-height:31dvh;}.pair {padding:5px;min-height:44px;grid-template-columns:1fr;gap:0;}.pair .change {display:none;}
