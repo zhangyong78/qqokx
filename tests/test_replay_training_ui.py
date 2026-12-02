@@ -105,6 +105,77 @@ class ReplayWindowTests(unittest.TestCase):
         self.assertNotIn('读价',labels)
         self.assertIn('画线',labels)
 
+    def test_line_preview_updates_canvas_object_and_maps_history_gaps(self):
+        for bar in self.w.bars[270:]:
+            bar.ts += 3*HOUR
+        self.w.draw()
+        self.w.set_drawing('line')
+        canvas = self.w.canvas
+        g = self.w.geometry['1H']
+        left,slot = g['left'],g['slot']
+        def pointer(position,y):
+            return SimpleNamespace(widget=canvas,x=left+position*slot,y=y)
+
+        a, b = pointer(28.75,100), pointer(29.25,150)
+        with patch.object(self.w,'draw') as redraw, patch.object(self.w,'persist', wraps=self.w.persist) as persist:
+            self.w.click_chart(a)
+            self.assertTrue(canvas.find_withtag('line_anchor'))
+            self.w.hover(pointer(29.1,125))
+            preview, = canvas.find_withtag('line_preview')
+            self.w.hover(b)
+            self.assertEqual(canvas.find_withtag('line_preview'),(preview,))
+            for actual,expected in zip(canvas.coords(preview),(a.x,a.y,b.x,b.y)):
+                self.assertAlmostEqual(actual,expected)
+            self.w.click_chart(b)
+            saved, = canvas.find_withtag('saved_line')
+            self.assertEqual(self.w.lines[0]['points'][0][0], self.w.bars[269].ts)
+            self.assertEqual(self.w.lines[0]['points'][1][0], self.w.bars[270].ts)
+            self.assertFalse(canvas.find_withtag('line_anchor'))
+            for actual,expected in zip(canvas.coords(saved),(a.x,a.y,b.x,b.y)):
+                self.assertAlmostEqual(actual,expected)
+            redraw.assert_not_called()
+            persist.assert_not_called()
+            self.root.update_idletasks()
+            persist.assert_called_once()
+
+    def test_legacy_line_clips_at_view_edge_and_stays_hidden_before_creation(self):
+        self.w.lines = [{'points':[[self.w.bars[230].ts,99],[self.w.bars[265].ts,101]],'created_i':280}]
+        self.w.draw()
+        g = self.w.geometry['1H']
+        coords = self.w.canvas.coords('saved_line')
+        self.assertAlmostEqual(coords[0],g['left'])
+        self.assertAlmostEqual(coords[2],g['left']+(265-g['offset']+.5)*g['slot'])
+        self.assertNotAlmostEqual(coords[1],self.w._line_xy(self.w.lines[0]['points'][0],g)[1])
+        self.w.move(-21)
+        self.w.draw()
+        self.assertFalse(self.w.canvas.find_withtag('saved_line'))
+
+    def test_switching_symbol_flushes_finished_line_and_discards_unfinished_draft(self):
+        import json
+
+        previous_path = self.w.path
+        self.w.set_drawing('line')
+        g = self.w.geometry['1H']
+        a = SimpleNamespace(widget=self.w.canvas,x=g['left']+g['slot']*.25,y=100)
+        b = SimpleNamespace(widget=self.w.canvas,x=g['left']+g['slot']*.75,y=150)
+        self.w.click_chart(a)
+        self.w.click_chart(b)
+        self.w.click_chart(a)
+        self.assertIsNotNone(self.w._line_save_job)
+        self.w.symbol.set('ETH-USDT-SWAP')
+        with patch('okx_quant.replay_training_ui.load_bars', return_value=self.w.bars):
+            self.w.load()
+        lines = json.loads(previous_path.read_text(encoding='utf-8'))['lines']
+        self.assertEqual(len(lines),1)
+        p1,p2 = lines[0]['points']
+        self.assertEqual(p1[0],p2[0])
+        self.assertAlmostEqual(p1[2],-.25)
+        self.assertAlmostEqual(p2[2],.25)
+        self.assertFalse(self.w.lines)
+        self.assertFalse(self.w.draft)
+        self.assertFalse(self.w.canvas.find_withtag('line_anchor'))
+        self.assertIsNone(self.w._line_save_job)
+
     def test_keyboard_progress_and_input_focus_guard(self):
         cursor = self.w.session.cursor
         self.w.on_key(SimpleNamespace(widget=self.w.canvas,keysym='1'))

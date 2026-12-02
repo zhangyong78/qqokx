@@ -58,6 +58,8 @@ class ReplayTrainingWindow:
         self._custom_ema_cache = {}
         self.maximized_chart = None
         self._render_job = None
+        self._line_save_job = None
+        self._line_cursor = None
         self.win = tk.Toplevel(parent)
         self.window = self.win
         self.win.title('1H 交易复盘训练 · 本地离线模拟')
@@ -262,6 +264,16 @@ class ReplayTrainingWindow:
     def persist(self):
         if self.session and self.path:
             save_state(self.path,{**self.session.state(),'symbol':self.loaded_symbol,'lines':self.lines})
+        if self._line_save_job is not None:
+            self.win.after_cancel(self._line_save_job)
+            self._line_save_job = None
+
+    def _save_drawn_lines(self):
+        self._line_save_job = None
+        try:
+            self.persist()
+        except Exception as exc:
+            self._warn('画线存档失败',exc)
 
     def save_preferences(self):
         save_state(self.preferences_path,{'settings':self.settings,'library':self.library,'selected':self.selected})
@@ -779,6 +791,12 @@ class ReplayTrainingWindow:
         return None
 
     def on_key(self,event):
+        if event.keysym=='Escape' and self.drawing=='line':
+            self.draft=[]
+            self.drawing='inspect'
+            self._clear_line_preview()
+            self.status.set('已取消画线。')
+            return 'break'
         if event.keysym=='space':
             return self._space_press(event)
         if isinstance(event.widget,(tk.Entry,ttk.Entry,ttk.Combobox,tk.Text,tk.Listbox)):
@@ -848,14 +866,17 @@ class ReplayTrainingWindow:
             self.draw()
 
     def set_drawing(self,mode):
+        had_rr = self.rr_draft is not None
         self.drawing,self.draft,self.rr_draft = mode,[],None
+        self._clear_line_preview()
         if mode in ('rr_long','rr_short'):
             self.create_default_rr('long' if mode=='rr_long' else 'short')
             return
         else:
             prompt='点选两处画线；Esc取消当前操作。' if mode=='line' else '读价模式'
         self.status.set(prompt)
-        self.draw()
+        if had_rr or mode != 'line':
+            self.draw()
 
     def create_default_rr(self,side):
         if not self.session or self.session.cursor<2:
@@ -960,6 +981,10 @@ class ReplayTrainingWindow:
 
     def hover(self,event):
         canvas=event.widget
+        if self.drawing=='line' and self.draft and canvas==self.canvas:
+            self._line_cursor=self._line_point(event)
+            self._update_line_preview()
+            return
         detail=self._trade_detail_at(canvas,event.x,event.y)
         if detail:
             if getattr(self,'_hovered_trade',None)!=(canvas,detail) or not canvas.find_withtag('trade_hover_tip'):
@@ -1007,6 +1032,9 @@ class ReplayTrainingWindow:
         canvas=getattr(event,'widget',None)
         if canvas is not None:
             canvas.delete('trade_hover_tip')
+            if canvas is self.canvas and self.drawing=='line':
+                self._line_cursor=None
+                canvas.delete('line_preview')
         self._hovered_trade=None
 
     def click_chart(self,event):
@@ -1031,27 +1059,11 @@ class ReplayTrainingWindow:
         if self.drawing == 'inspect':
             self.status.set(f'{timeframe} · {stamp(ts)} · 价格 {price:.8g}')
             return
-        if timeframe!='1H' and self.drawing in ('line','rr_long','rr_short'):
-            self._warn('操作范围','画线和鼠标RR当前仅支持1H图。')
-            return
-        self.draft.append((ts,price))
-        if self.drawing.startswith('rr_') and len(self.draft)==1:
-            self.status.set(f'入场价 {price:.8g} 已选；现在点击止损价（{"低于" if self.drawing=="rr_long" else "高于"}入场）。')
-        if len(self.draft) == 2:
-            if self.drawing == 'line':
-                self.lines.append({'points':self.draft,'created_i':self.session.cursor})
-                self.persist()
-            else:
-                entry,stop = self.draft[0][1],self.draft[1][1]
-                side = 'long' if self.drawing == 'rr_long' else 'short'
-                risk = (entry-stop)*(1 if side == 'long' else -1)
-                if risk <= 0:
-                    self._warn('RR方向无效','多头止损应低于入场；空头止损应高于入场')
-                else:
-                    self.rr_draft = {'entry':entry,'stop':stop,'target':entry+risk*float(self.settings.get('rr',2))*(1 if side == 'long' else -1),'side':side,'i':self.session.cursor}
-                    self.status.set(f'RR已预览：入场 {entry:.8g} · 止损 {stop:.8g} · 目标 {self.rr_draft["target"]:.8g} · RR {self.settings.get("rr",2)}。点击“③ 确认RR模拟开仓”。')
-            self.draft = []
-        self.draw()
+        if self.drawing == 'line':
+            if timeframe != '1H':
+                self.status.set('画线仅支持1H图。')
+                return
+            self._click_draw_line(event)
 
     def confirm_rr(self):
         if self.rr_draft:
@@ -1204,13 +1216,10 @@ class ReplayTrainingWindow:
             self.geometry[tf]={'left':left,'right':right,'candle_right':candle_right,'top':top,'bottom':bottom,'lo':lo,'hi':hi,'slot':slot,'data':data}
             if tf!='1H':
                 continue
-            def x_at(ts):
-                return left+(ts-data[0].ts)/HOUR*slot+slot/2
+            self.geometry[tf]['offset'] = offset
             for line in self.lines:
                 if line['created_i']<=self.session.cursor:
-                    a,b=line['points']
-                    if data[0].ts<=a[0]<=data[-1].ts and data[0].ts<=b[0]<=data[-1].ts:
-                        canvas.create_line(x_at(a[0]),y(a[1]),x_at(b[0]),y(b[1]),fill='#a1c5ff',width=2)
+                    self._draw_saved_line(line)
             active=active_trade
             rr=rr_visible
             if active:
@@ -1305,6 +1314,8 @@ class ReplayTrainingWindow:
             for x, point_y, note, detail_tag in note_boxes:
                 self._draw_trade_note(canvas, x, point_y, note, detail_tag, left, candle_right, top, bottom)
             canvas.tag_raise('trade_marker')
+            if self.drawing == 'line' and self.draft:
+                self._update_line_preview()
 
     def _draw_trade_note(self, canvas, x, point_y, note, detail_tag, left, right, top, bottom):
         preview = ' '.join(note.split())
@@ -1367,6 +1378,96 @@ class ReplayTrainingWindow:
         except Exception as exc:
             self._warn('清除历史失败',exc)
             return False
+
+    def _line_point(self,event):
+        g = self.geometry.get('1H')
+        if not g or not (g['left'] <= event.x <= g['candle_right'] and g['top'] <= event.y <= g['bottom']):
+            return None
+        position = (event.x-g['left'])/g['slot']
+        index = min(int(position),len(g['data'])-1)
+        price = g['hi']-(event.y-g['top'])*(g['hi']-g['lo'])/(g['bottom']-g['top'])
+        return g['data'][index].ts,price,position-index-.5
+
+    def _click_draw_line(self,event):
+        point = self._line_point(event)
+        if point is None:
+            return
+        if not self.draft:
+            self.pause()
+            self.draft = [point]
+            self._hide_trade_tooltip(event)
+            self._update_line_preview()
+            self.status.set('移动鼠标预览线段，点击第二点完成，Esc 取消。')
+            return
+        if point == self.draft[0]:
+            return
+        line = {'points':[self.draft[0],point],'created_i':self.session.cursor}
+        self.lines.append(line)
+        self.draft = []
+        self._clear_line_preview()
+        self._draw_saved_line(line)
+        self.canvas.tag_raise('trade_marker')
+        self.status.set('画线完成，可继续画线，Esc 退出。')
+        if self._line_save_job is None:
+            self._line_save_job = self.win.after_idle(self._save_drawn_lines)
+
+    def _clear_line_preview(self):
+        self._line_cursor = None
+        self.canvas.delete('line_preview','line_anchor')
+
+    def _update_line_preview(self):
+        g = self.geometry['1H']
+        start = self._line_xy(self.draft[0],g)
+        x,y = start
+        if g['left'] <= x <= g['candle_right'] and g['top'] <= y <= g['bottom']:
+            if self.canvas.find_withtag('line_anchor'):
+                self.canvas.coords('line_anchor',x-3,y-3,x+3,y+3)
+            else:
+                self.canvas.create_oval(x-3,y-3,x+3,y+3,fill='#f5d06f',outline='',tags=('line_anchor',))
+        else:
+            self.canvas.delete('line_anchor')
+        if self._line_cursor is not None:
+            coords = self._clip_line(start,self._line_xy(self._line_cursor,g),g)
+            if coords:
+                if self.canvas.find_withtag('line_preview'):
+                    self.canvas.coords('line_preview',*coords)
+                else:
+                    self.canvas.create_line(*coords,fill='#f5d06f',width=2,dash=(4,3),tags=('line_preview',))
+                return
+        self.canvas.delete('line_preview')
+
+    def _draw_saved_line(self,line):
+        g = self.geometry['1H']
+        a,b = line['points']
+        coords = self._clip_line(self._line_xy(a,g),self._line_xy(b,g),g)
+        if coords:
+            self.canvas.create_line(*coords,fill='#a1c5ff',width=2,tags=('saved_line',))
+
+    def _line_xy(self,point,g):
+        timestamp,price,*offsets = point
+        # Old saves have only timestamp and price, anchored at the candle center.
+        index = bisect_left(self.bars,timestamp,key=lambda bar:bar.ts)
+        position = index-g['offset']+.5+(offsets[0] if offsets else 0)
+        x = g['left']+position*g['slot']
+        y = g['bottom']-(price-g['lo'])*(g['bottom']-g['top'])/(g['hi']-g['lo'])
+        return x,y
+
+    @staticmethod
+    def _clip_line(a,b,g):
+        x,y = a
+        dx,dy = b[0]-x,b[1]-y
+        start,end = 0.0,1.0
+        # Find the visible portion along the original segment without moving its anchors.
+        for origin,delta,low,high in ((x,dx,g['left'],g['candle_right']),(y,dy,g['top'],g['bottom'])):
+            if delta == 0:
+                if not low <= origin <= high:
+                    return None
+                continue
+            enter,leave = sorted(((low-origin)/delta,(high-origin)/delta))
+            start,end = max(start,enter),min(end,leave)
+            if start > end:
+                return None
+        return x+start*dx,y+start*dy,x+end*dx,y+end*dy
 
     def close_window(self):
         self.pause()
