@@ -28,6 +28,14 @@
 
   const colors = { up: '#35c99a', down: '#f06e78', grid: '#26343d', text: '#7f919d' };
 
+  function refreshColors() {
+    const style = getComputedStyle(document.documentElement);
+    colors.up = style.getPropertyValue('--chart-up').trim() || '#35c99a';
+    colors.down = style.getPropertyValue('--chart-down').trim() || '#f06e78';
+    colors.grid = style.getPropertyValue('--chart-grid').trim() || '#26343d';
+    colors.text = style.getPropertyValue('--chart-text').trim() || '#7f919d';
+  }
+
   function node(tag, attrs = {}, content = '') {
     const element = document.createElementNS(svgNS, tag);
     for (const [key, value] of Object.entries(attrs)) element.setAttribute(key, String(value));
@@ -90,6 +98,7 @@
   }
 
   function render() {
+    refreshColors();
     while (chart.firstChild) chart.removeChild(chart.firstChild);
     const rect = chart.getBoundingClientRect();
     const width = Math.max(280, rect.width || 0);
@@ -137,7 +146,9 @@
       chart.appendChild(node('rect', { x: cx - candleWidth / 2, y: topBody, width: candleWidth, height: bodyHeight, rx: .7, fill: color, 'data-candle-ts': bar.ts }));
     }
 
-    const emaPalette = ['#e5b85c', '#68a9ee', '#b98be5', '#e990bc'];
+    const emaPalette = document.documentElement.dataset.theme === 'light'
+      ? ['#986304', '#1764a7', '#7641ac', '#ae376d']
+      : ['#e5b85c', '#68a9ee', '#b98be5', '#e990bc'];
     emaPeriods.forEach((period, seriesIndex) => {
       const valuesForEma = emaValues(Number(period));
       let path = '';
@@ -244,6 +255,7 @@
 
   const observer = new ResizeObserver(queueRender);
   observer.observe(chart);
+  window.addEventListener('qqokx-theme-change', queueRender);
 
   window.RRChart = {
     draw(nextCandles, nextPlan, nextEmaPeriods, nextTick, onDrag, onViewportChange) {

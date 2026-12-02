@@ -197,24 +197,85 @@
     }).sort((a, b) => b.turnover - a.turnover);
   }
 
-  async function optionQuotes(instIds, signal) {
-    const families = new Map();
-    for (const id of new Set(instIds)) {
-      const family = id.split('-').slice(0, 2).join('-');
-      if (!families.has(family)) families.set(family, new Set());
-      families.get(family).add(id);
+  async function positionDetails(rows, signal, loadFees) {
+    const holdings = [...new Map((rows || []).filter(row => row?.instId && ['OPTION','SWAP','FUTURES'].includes(row.instType)).map(row => [row.instId, row])).values()];
+    const instruments = new Map(), quotes = new Map(), indexes = new Map(), fx = new Map(), fees = new Map();
+    const byType = new Map(), optionFamilies = new Map();
+    for (const row of holdings) {
+      if (!byType.has(row.instType)) byType.set(row.instType, new Set());
+      byType.get(row.instType).add(row.instId);
+      if (row.instType === 'OPTION') {
+        const family = row.instId.split('-').slice(0, 2).join('-');
+        if (!optionFamilies.has(family)) optionFamilies.set(family, new Set());
+        optionFamilies.get(family).add(row.instId);
+      }
     }
-
-    const results = await Promise.allSettled([...families].map(async ([instFamily, ids]) => {
-      const rows = ids.size === 1
-        ? await request('/api/v5/market/ticker', { instId: ids.values().next().value }, signal)
-        : await request('/api/v5/market/tickers', { instType: 'OPTION', instFamily }, signal);
-      return rows.filter(row => ids.has(row.instId));
-    }));
-    return new Map(results.flatMap(result => result.status === 'fulfilled'
-      ? result.value.map(row => [row.instId, row])
-      : []));
+    const tasks = [];
+    for (const [type, ids] of byType) {
+      const params = { instType: type };
+      if (type === 'OPTION') continue;
+      tasks.push((async () => {
+        const rows = await request('/api/v5/public/instruments', params, signal);
+        rows.filter(item => ids.has(item.instId)).forEach(item => instruments.set(item.instId, item));
+      })());
+      tasks.push((async () => {
+        const data = await request('/api/v5/market/tickers', params, signal);
+        data.filter(item => ids.has(item.instId)).forEach(item => quotes.set(item.instId, item));
+      })());
+    }
+    for (const [family, ids] of optionFamilies) {
+      tasks.push((async () => {
+        const [specResult, quoteResult] = await Promise.allSettled([
+          request('/api/v5/public/instruments', { instType:'OPTION', instFamily:family }, signal),
+          request('/api/v5/market/tickers', { instType:'OPTION', instFamily:family }, signal)
+        ]);
+        if (specResult.status === 'fulfilled') specResult.value.filter(item => ids.has(item.instId)).forEach(item => instruments.set(item.instId, item));
+        if (quoteResult.status === 'fulfilled') quoteResult.value.filter(item => ids.has(item.instId)).forEach(item => quotes.set(item.instId, item));
+      })());
+    }
+    await Promise.allSettled(tasks);
+    const underlyings = new Set();
+    const currencies = new Set();
+    for (const row of holdings) {
+      const spec = instruments.get(row.instId);
+      const underlying = String(spec?.uly || spec?.instFamily || '');
+      const indexId = underlying.includes('-') ? underlying : (underlying ? `${underlying}-USD` : '');
+      if (indexId && Number(row.idxPx) > 0) indexes.set(indexId, Number(row.idxPx));
+      else if (indexId) underlyings.add(indexId);
+      const ccy = String(spec?.settleCcy || spec?.ctValCcy || row.instId.split('-')[0] || '');
+      if (ccy && ccy !== 'USDT' && !(Number(row.usdPx) > 0)) currencies.add(ccy);
+    }
+    await Promise.allSettled([
+      ...[...underlyings].map(async indexId => {
+        const rows = await request('/api/v5/market/index-tickers', { instId:indexId }, signal);
+        const px = finitePositive(rows[0]?.idxPx);
+        if (px) indexes.set(indexId, px);
+      }),
+      ...[...currencies].map(async ccy => {
+        const rows = await request('/api/v5/market/ticker', { instId:`${ccy}-USDT` }, signal);
+        const px = finitePositive(rows[0]?.last);
+        if (px) fx.set(ccy, px);
+      })
+    ]);
+    if (loadFees && holdings.length && !signal?.aborted) {
+      const types = [...byType.keys()];
+      try {
+        const result = await loadFees(types);
+        for (const row of holdings) {
+          const spec = instruments.get(row.instId);
+          const groupId = String(spec?.groupId || '');
+          const cost = result?.[row.instType]?.[groupId];
+          if (groupId && typeof cost === 'number' && Number.isFinite(cost) && cost >= 0) fees.set(row.instId, cost);
+        }
+      } catch { /* Keep quote and instrument details available when fee lookup fails. */ }
+    }
+    const missingMarket = holdings.some(row => {
+      const quote = quotes.get(row.instId);
+      return !instruments.has(row.instId) || !finitePositive(quote?.bidPx) || !finitePositive(quote?.askPx);
+    });
+    const missingFees = Boolean(loadFees && holdings.some(row => !fees.has(row.instId)));
+    return { instruments, quotes, indexes, fx, fees, partial: missingMarket || missingFees };
   }
 
-  window.RRMarket = { catalog, chart, olderCandles, search, optionQuotes };
+  window.RRMarket = { catalog, chart, olderCandles, search, positionDetails };
 })();

@@ -1,0 +1,16 @@
+.position-table-scroll{max-width:100%;overflow:auto;overscroll-behavior-x:contain;border:1px solid var(--line);border-radius:7px;background:var(--surface)}
+.position-table{width:max-content;min-width:100%;border-collapse:separate;border-spacing:0;font-size:10px;white-space:nowrap}
+.position-table th,.position-table td{padding:7px 9px;border-bottom:1px solid var(--line);text-align:right;color:var(--paper);font-variant-numeric:tabular-nums}
+.position-table thead th{position:sticky;top:0;z-index:3;background:var(--raised);color:var(--dim);font-weight:600}
+.position-table th:first-child,.position-table td:first-child{position:sticky;left:0;text-align:left;background:var(--surface);z-index:2}
+.position-table thead th:first-child{z-index:4;background:var(--raised)}
+.position-contract{min-width:150px;font-weight:600}.position-contract small{display:block;margin-top:3px;color:var(--dim);font-size:9px;font-weight:400}
+.position-subtotal-row td{background:var(--panel-soft);color:var(--raised-text);font-weight:600;border-bottom-color:var(--line)}
+.position-subtotal-row td:first-child{z-index:2;background:var(--panel-soft)}
+.position-fold-cell{min-width:175px}
+.position-fold-cell button{width:100%;text-align:left;border:0;border-radius:0;background:transparent;color:inherit;padding:2px 0;font-size:10px;font-weight:600}
+.position-subtotal-row:not(:first-child) .position-fold-cell button{color:var(--dim);font-weight:500}
+.position-table .negative{color:var(--red)}.position-table .positive{color:var(--mint)}
+.position-column-picker{position:absolute;z-index:8;display:grid;grid-template-columns:repeat(2,minmax(130px,1fr));gap:5px;padding:9px;max-height:55vh;overflow:auto;background:var(--surface);border:1px solid var(--line);border-radius:7px;box-shadow:0 10px 30px #0008}
+.position-column-picker label{display:flex;align-items:center;gap:6px;color:var(--paper);font-size:10px;white-space:nowrap}.position-column-picker input{min-height:auto;width:auto}
+.positions-book,#positionTable{min-width:0}.position-toolbar{position:relative;display:flex;flex-wrap:wrap;gap:6px;margin:8px 0}.position-toolbar input,.position-toolbar select,.position-toolbar button{min-height:32px;padding:5px 8px;font-size:10px}

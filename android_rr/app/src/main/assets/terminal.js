@@ -333,14 +333,12 @@
     }
     if(!rows.length)list.textContent=type==='pos'?'当前无持仓':'当前无未成交委托';
   }
-  let optionPositions=[];
-  let optionGroupsExpanded=true;
-  let optionQuotes = new Map();
-  let quoteRequest = null;
   let quickRequest = null;
   let ordersRequest = null;
   let accountLoading = false;
   let credentialsRevision = 0;
+  let positionSnapshot = [];
+  let positionDetailsRequest = null;
   let activeAccountName = '';
   let activeAccountRevision = null;
   function showActiveAccount(name, status, revision = null) {
@@ -397,99 +395,14 @@
     }
   }
 
-  function syncQuoteButton() {
-    $('refreshOptionQuotes').disabled = accountLoading || !!quoteRequest || !optionPositions.length;
+  function cancelPositionDetails() {
+    if (!positionDetailsRequest) return;
+    positionDetailsRequest.abort();
+    positionDetailsRequest = null;
+    $('refreshPositionDetails').disabled = accountLoading || !positionSnapshot.length;
+    $('positionTableStatus').textContent = '盘口与扩展估值按需刷新。';
   }
 
-  function cancelQuoteRequest() {
-    if (!quoteRequest) return;
-    quoteRequest.abort();
-    quoteRequest = null;
-    $('optionQuoteStatus').textContent = '';
-    syncQuoteButton();
-  }
-
-  async function refreshOptionQuotes() {
-    if ($('refreshOptionQuotes').disabled || $('accountView').hidden) return;
-    const instIds = [...new Set(optionPositions.map(row => row.instId))];
-    const controller = new AbortController();
-    quoteRequest = controller;
-    optionQuotes = new Map();
-    renderOptions();
-    syncQuoteButton();
-    $('optionQuoteStatus').textContent = '读取所持期权的买一、卖一…';
-    try {
-      const result = await RRMarket.optionQuotes(instIds, controller.signal);
-      if (quoteRequest !== controller) return;
-      optionQuotes = result;
-      renderOptions();
-      const time = new Date().toLocaleTimeString();
-      $('optionQuoteStatus').textContent = result.size
-        ? '盘口快照 · ' + time + ' 取回 · ' + result.size + ' / ' + instIds.length + ' 个合约'
-        : '未取回盘口，请稍后重试。';
-    } catch (error) {
-      if (quoteRequest === controller) $('optionQuoteStatus').textContent = '盘口读取失败 · ' + error.message;
-    } finally {
-      if (quoteRequest === controller) {
-        quoteRequest = null;
-        syncQuoteButton();
-      }
-    }
-  }
-
-  function quoteText(price) {
-    return numeric(price) > 0 ? numberText(price, 10) : '—';
-  }
-  function renderOptions(){
-    const q=$('optionSearch').value.trim().toLocaleLowerCase();
-    const direction=$('optionSide').value;
-    const filtered=optionPositions.filter(row=>{
-      const pos=numeric(row.pos)||0, sign=row.posSide==='short'?-1:row.posSide==='long'?1:Math.sign(pos);
-      if(direction==='long'&&sign<=0)return false;
-      if(direction==='short'&&sign>=0)return false;
-      return !q||[row.instId,row.instId.split('-')[0],row.instId.split('-')[2]].some(v=>String(v||'').toLocaleLowerCase().includes(q));
-    });
-    $('optionCount').textContent=filtered.length+' / '+optionPositions.length+' 条';
-    const summary=$('optionSummary');summary.replaceChildren();
-    const aggregates=new Map();
-    for(const row of filtered){const ccy=row.ccy||row.instId.split('-')[0], a=aggregates.get(ccy)||{delta:0,theta:0,upl:0};
-      for(const [key,field] of [['delta','deltaPA'],['theta','thetaPA'],['upl','upl']]){const v=numeric(row[field]);if(v!==null)a[key]+=v;}aggregates.set(ccy,a);}
-    for(const [ccy,a] of aggregates){const tile=make('div',undefined,'option-risk');tile.append(make('small',ccy+' 风险单元'),make('strong','Δ '+numberText(a.delta,5)+' · Θ '+numberText(a.theta,5)),make('span','浮盈亏 '+numberText(a.upl,5)+' '+ccy));summary.append(tile);}
-    const groups=new Map();
-    for(const row of filtered){const parts=row.instId.split('-'),underlying=parts[0]||'其他',expiry=parts[2]||'未分组',key=underlying+'|'+expiry;if(!groups.has(key))groups.set(key,{underlying,expiry,rows:[]});groups.get(key).rows.push(row);}
-    const root=$('optionGroups');root.replaceChildren();
-    if(!filtered.length){root.textContent=optionPositions.length?'没有匹配的期权持仓':'当前无期权持仓';root.classList.add('empty');return;}
-    root.classList.remove('empty');const fragment=document.createDocumentFragment();
-    for(const group of [...groups.values()].sort((a,b)=>a.underlying.localeCompare(b.underlying)||a.expiry.localeCompare(b.expiry))){
-      const section=make('section',undefined,'option-group');const header=make('button',undefined,'option-group-head');header.type='button';header.setAttribute('aria-expanded',String(optionGroupsExpanded));
-      const count=group.rows.reduce((sum,row)=>sum+Math.abs(numeric(row.pos)||0),0);
-      header.append(make('strong',group.underlying+' · '+group.expiry),make('span',group.rows.length+' 个合约 · '+numberText(count,4)+' 张 '+(optionGroupsExpanded?'⌃':'⌄')));
-      const body=make('div',undefined,'option-table-wrap');body.hidden=!optionGroupsExpanded;
-      const table=document.createElement('table');table.className='option-table';
-      const thead=document.createElement('thead'),head=document.createElement('tr');
-      const labels = ['合约 / 方向','持仓张数','开仓价','标记价','期权价值','保本价','浮盈亏','已实现','Delta(PA)','Gamma(PA)','Vega(PA)','Theta(PA)'];
-      if (optionQuotes.size) labels.splice(2, 0, '买一价', '卖一价');
-      for (const label of labels) head.append(make('th',label));
-      thead.append(head);const tbody=document.createElement('tbody');
-      for(const row of group.rows){const tr=document.createElement('tr'),pos=numeric(row.pos)||0,sign=row.posSide==='short'?-1:row.posSide==='long'?1:Math.sign(pos);
-        const fields=[row.instId+'\n'+(sign>0?'买入':'卖出'),numberText(Math.abs(pos),4),numberText(row.avgPx),numberText(row.markPx),numberText(row.optVal),numberText(row.bePx),numberText(row.upl),numberText(row.realizedPnl),numberText(row.deltaPA,6),numberText(row.gammaPA,7),numberText(row.vegaPA,6),numberText(row.thetaPA,7)];
-        fields.forEach((value,index)=>{const td=make('td',value);if(index===0)td.className='option-contract';if((index===6||index===7)&&numeric(index===6?row.upl:row.realizedPnl)<0)td.classList.add('down');tr.append(td);});
-        if (optionQuotes.size) {
-          const quote = optionQuotes.get(row.instId);
-          const openPrice = tr.children[2];
-          for (const price of [quote?.bidPx, quote?.askPx]) {
-            const cell = make('td', quoteText(price));
-            if (numeric(quote?.ts) > 0) cell.title = new Date(Number(quote.ts)).toLocaleTimeString();
-            tr.insertBefore(cell, openPrice);
-          }
-        }
-        tbody.append(tr);
-      }
-      table.append(thead,tbody);body.append(table);header.onclick=()=>{const expanded=body.hidden;body.hidden=!expanded;optionGroupsExpanded=expanded;header.setAttribute('aria-expanded',String(expanded));header.lastChild.textContent=group.rows.length+' 个合约 · '+numberText(count,4)+' 张 '+(expanded?'⌃':'⌄');};
-      section.append(header,body);fragment.append(section);
-    }
-    root.append(fragment);
-  }
   function renderBalance(payload){
     const account=payload?.data?.[0]||{};const summary=$('accountSummary');summary.replaceChildren();
     const fields=[['总权益',account.totalEq,'USD'],['可用权益',account.availEq,'USD'],['调整后权益',account.adjEq,'USD'],['未实现盈亏',account.upl,'USD'],['初始保证金',account.imr,'USD'],['维持保证金',account.mmr,'USD']];
@@ -521,24 +434,20 @@
     if (accountLoading || (!force && Date.now() - lastAccountRefreshAt < 15000)) return;
     const seq = ++accountSeq;
     accountLoading = true;
-    cancelQuoteRequest();
-    syncQuoteButton();
+    cancelPositionDetails();
+    $('refreshPositionDetails').disabled = true;
     $('reloadAccount').disabled = true;
     $('accountStatus').textContent = '读取 OKX 持仓与权益…';
     const [positions, balance] = await Promise.allSettled([native('getPositions'), native('getAccountBalance')]);
     if (seq !== accountSeq) return;
 
     const rows = positions.status === 'fulfilled' ? openPositions(positions.value) : [];
-    optionPositions = rows.filter(row => row.instType === 'OPTION');
-    optionQuotes = new Map();
-    $('optionQuoteStatus').textContent = '';
-    renderOptions();
-    if (positions.status === 'fulfilled') {
-      listRows('positions', rows.filter(row => ['SWAP', 'FUTURES'].includes(row.instType)), 'pos');
-    } else {
-      $('optionGroups').textContent = positions.reason.message;
-      $('positions').textContent = positions.reason.message;
-    }
+    positionSnapshot = rows.filter(row => ['OPTION', 'SWAP', 'FUTURES'].includes(row.instType));
+    RRPositionTable.setDetails({});
+    RRPositionTable.render(positionSnapshot);
+    $('positionTableStatus').textContent = positionSnapshot.length ? '盘口与扩展估值按需刷新。' : '';
+    $('refreshPositionDetails').disabled = !positionSnapshot.length;
+    if (positions.status === 'rejected') $('positionTable').textContent = positions.reason.message;
     if (balance.status === 'fulfilled') {
       renderBalance(balance.value);
     } else {
@@ -551,7 +460,25 @@
       : '部分账户数据读取失败，请点击刷新重试。';
     accountLoading = false;
     $('reloadAccount').disabled = false;
-    syncQuoteButton();
+  }
+
+  async function refreshPositionDetails() {
+    if (positionDetailsRequest || accountLoading || !positionSnapshot.length || $('accountView').hidden || document.hidden) return;
+    const controller = new AbortController(), revision = credentialsRevision, accountRevision = activeAccountRevision, snapshot = positionSnapshot;
+    positionDetailsRequest = controller;
+    $('refreshPositionDetails').disabled = true;
+    $('positionTableStatus').textContent = '按需读取盘口与合约估值…';
+    try {
+      const details = await RRMarket.positionDetails(snapshot, controller.signal, async types => (await native('getPositionFees',{types,accountRevision})).fees);
+      if (positionDetailsRequest !== controller || revision !== credentialsRevision || accountRevision !== activeAccountRevision || document.hidden || $('accountView').hidden || positionSnapshot !== snapshot) return;
+      RRPositionTable.setDetails(details);
+      const partial = details.partial;
+      $('positionTableStatus').textContent = partial ? '盘口或估值部分缺失，已显示可用数据。' : '盘口与估值已更新 · '+new Date().toLocaleTimeString();
+    } catch (error) {
+      if (positionDetailsRequest === controller && revision === credentialsRevision) $('positionTableStatus').textContent = '盘口与估值读取失败 · '+error.message;
+    } finally {
+      if (positionDetailsRequest === controller) {positionDetailsRequest=null;$('refreshPositionDetails').disabled=!positionSnapshot.length;}
+    }
   }
 
   async function refreshOrders() {
@@ -572,18 +499,19 @@
       }
     }
   }
-  $('optionSearch').oninput=renderOptions;$('optionSide').onchange=renderOptions;$('toggleOptionGroups').onclick=()=>{optionGroupsExpanded=!optionGroupsExpanded;renderOptions();};
   $('queryLast').onclick = () => refreshLast(true);
   $('reloadAccount').onclick = () => refreshAccount(true);
+  $('refreshPositionDetails').onclick = refreshPositionDetails;
   $('quickRefresh').onclick = refreshQuickPosition;
   $('reloadOrders').onclick = refreshOrders;
-  $('refreshOptionQuotes').onclick = refreshOptionQuotes;
   window.onTradingStateChanged = () => {
     lastAccountRefreshAt = 0;
     refreshLast(false);
   };
   window.onTradingCredentialsChanged = () => {
     credentialsRevision++;
+    cancelPositionDetails();
+    positionSnapshot = [];
     accountSeq++;
     accountLoading = false;
     lastAccountRefreshAt = 0;
@@ -598,20 +526,16 @@
     $('marketStatus').textContent = '';
     showActiveAccount('', '读取当前账号…');
     resetQuickPosition();
-    cancelQuoteRequest();
-    optionPositions = [];
-    optionQuotes = new Map();
-    renderOptions();
-    $('optionQuoteStatus').textContent = '';
-    $('optionCount').textContent = '—';
-    for (const id of ['optionGroups', 'positions', 'accountSummary', 'lastOrder']) $(id).textContent = '等待读取';
+    RRPositionTable.render([]);
+    RRPositionTable.setDetails({});
+    for (const id of ['positionTable', 'accountSummary', 'lastOrder']) $(id).textContent = '等待读取';
+    $('positionTableStatus').textContent=''; $('refreshPositionDetails').disabled=true;
     $('balanceTime').textContent = '';
     $('accountStatus').textContent = '';
     $('reloadAccount').disabled = false;
     ordersRequest = null;
     $('orders').textContent = '按需读取';
     $('reloadOrders').disabled = false;
-    syncQuoteButton();
     renderPlan();
     refreshActiveAccount();
     if (!$('accountView').hidden) {
@@ -646,13 +570,17 @@
       refreshAccount();
       refreshLast(false);
     } else {
-      cancelQuoteRequest();
+      cancelPositionDetails();
     }
     window.scrollTo(0,0);
   });
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden) stopHistory();
-    else warmHistory();
+    if (document.hidden) {
+      stopHistory();
+      cancelPositionDetails();
+    } else {
+      warmHistory();
+    }
   });
   summary();syncPanels();renderPairs();paintQuote();renderPlan();loadCatalog();
   refreshActiveAccount();

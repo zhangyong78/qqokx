@@ -68,7 +68,7 @@ public final class NativeOkxClient {
     private JSONObject dispatch(String method, JSONObject args) throws Exception {
         if ("getActiveAccount".equals(method)) return ok().put("name",credentials.activeName())
             .put("configured",credentials.read()!=null).put("revision",accountRevision);
-        if ("previewLimitOrder".equals(method) || "submitLimitOrder".equals(method)) {
+        if ("previewLimitOrder".equals(method) || "submitLimitOrder".equals(method) || "getPositionFees".equals(method)) {
             if (!args.has("accountRevision") || args.optLong("accountRevision",-1)!=accountRevision)
                 throw new IllegalStateException("账户状态已变化，请刷新后重试");
         }
@@ -87,6 +87,7 @@ public final class NativeOkxClient {
                 return get("/api/v5/account/positions?instType=SWAP&instId="+encode(inst),key);
             }
             case "getAccountBalance": return get("/api/v5/account/balance",key);
+            case "getPositionFees": return positionFees(args, key);
             case "getRecentOrders": return get("/api/v5/trade/orders-pending?instType=SWAP",key);
             case "getLastOrder": return ok().put("order",journal.contains(account) ? readRecord(account) : JSONObject.NULL);
             case "previewLimitOrder": return prepare(args,key,account);
@@ -94,6 +95,47 @@ public final class NativeOkxClient {
             case "queryOrder": return query(args,key,account);
             default: throw new IllegalArgumentException("未知操作");
         }
+    }
+
+    private JSONObject positionFees(JSONObject args, JSONObject key) throws Exception {
+        JSONArray requested = args.optJSONArray("types");
+        if (requested == null || requested.length() == 0 || requested.length() > 3)
+            throw new IllegalArgumentException("持仓类型参数无效");
+        java.util.LinkedHashSet<String> types = new java.util.LinkedHashSet<>();
+        for (int i = 0; i < requested.length(); i++) {
+            String type = requested.optString(i, "");
+            if (!type.equals("OPTION") && !type.equals("SWAP") && !type.equals("FUTURES"))
+                throw new IllegalArgumentException("持仓类型参数无效");
+            types.add(type);
+        }
+        JSONObject fees = new JSONObject();
+        for (String type : types) {
+            try {
+                JSONArray data = get("/api/v5/account/trade-fee?instType=" + type, key).optJSONArray("data");
+                JSONObject groups = new JSONObject();
+                java.util.HashSet<String> ambiguousGroups = new java.util.HashSet<>();
+                if (data != null) for (int i = 0; i < data.length(); i++) {
+                    JSONArray feeGroups = data.optJSONObject(i) == null ? null : data.optJSONObject(i).optJSONArray("feeGroup");
+                    if (feeGroups == null) continue;
+                    for (int j = 0; j < feeGroups.length(); j++) {
+                        JSONObject group = feeGroups.optJSONObject(j);
+                        if (group == null) continue;
+                        String groupId = group.optString("groupId", "");
+                        double rate = group.optDouble("taker", Double.NaN);
+                        if (groupId.isEmpty() || !Double.isFinite(rate) || ambiguousGroups.contains(groupId)) continue;
+                        double cost = Math.max(0, -rate);
+                        if (groups.has(groupId) && Math.abs(groups.optDouble(groupId) - cost) > 1e-12) {
+                            groups.remove(groupId);
+                            ambiguousGroups.add(groupId);
+                            continue;
+                        }
+                        groups.put(groupId, cost);
+                    }
+                }
+                fees.put(type, groups);
+            } catch (Exception ignored) { }
+        }
+        return ok().put("fees", fees);
     }
 
     private JSONObject accountConfig(JSONObject key) throws Exception {
