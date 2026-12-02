@@ -7657,8 +7657,12 @@ class AccountPositionsHomeWidget(QWidget):
         self._orders_summary_label.setObjectName("Subtle")
         self._orders_summary_label.setWordWrap(True)
         top.addWidget(self._orders_summary_label, 1)
+        self._current_orders_refresh_label = QLabel()
+        self._current_orders_refresh_label.setWordWrap(True)
+        self._current_orders_refresh_label.hide()
+        top.addWidget(self._current_orders_refresh_label)
         for text, handler in (
-            ("刷新", self.refresh_view),
+            ("刷新", self._refresh_current_orders),
             ("带入合约", self.apply_selected_option_to_current_order_search),
             ("带入到期前缀", self.apply_selected_option_expiry_prefix_to_current_order_search),
             ("从选中条件单接管动态止盈", self._show_not_ready_action),
@@ -8044,6 +8048,8 @@ class AccountPositionsHomeWidget(QWidget):
     def _start_private_threads(self, *, force_restart: bool = False, start_history: bool = True) -> None:
         if self._runtime is None:
             return
+        if hasattr(self, "_current_orders_refresh_label"):
+            self._current_orders_refresh_label.hide()
         protection_manager = getattr(self, "_protection_manager", None)
         credentials = getattr(self._runtime, "credentials", None)
         if protection_manager is not None and credentials is not None:
@@ -9486,6 +9492,24 @@ class AccountPositionsHomeWidget(QWidget):
             return
         self._mark_fill_export_source_finished("orders")
 
+    def _refresh_current_orders(self) -> None:
+        if not self._ensure_runtime_ready(force_unlock=True):
+            return
+        self._current_orders_refresh_label.setText("正在核对交易所委托…")
+        self._current_orders_refresh_label.show()
+        self._shared_order_store.request_refresh(
+            runtime=self._runtime, profile_name=self._last_profile_name, include_history=False,
+        )
+
+    @Slot(str, str, str)
+    def _show_current_orders_refresh_result(self, profile_name: str, environment: str, message: str) -> None:
+        if profile_name != str(self._last_profile_name or "").strip() or environment != self._note_environment():
+            return
+        label = self._current_orders_refresh_label
+        label.setText("有委托未能核对，已保留该范围的记录" if message else "")
+        label.setToolTip(message)
+        label.setVisible(bool(message))
+
     def _on_shared_order_refresh_failed_for_export(
         self,
         profile_name: str,
@@ -10171,6 +10195,7 @@ def _account_positions_home_shared_init(self: AccountPositionsHomeWidget, parent
     self._history_sync_manager.sync_finished.connect(self._on_history_sync_finished)
     _ACCOUNT_POSITIONS_HOME_ORIGINAL_INIT(self, parent)
     self._shared_order_store.snapshot_changed.connect(self._apply_shared_order_snapshot)
+    self._shared_order_store.current_refresh_result.connect(self._show_current_orders_refresh_result)
     self._shared_order_store.refresh_failed.connect(self._on_shared_order_refresh_failed_for_export)
     self._shared_order_store.refresh_finished.connect(self._on_shared_order_refresh_finished_for_export)
     runtime = getattr(self, "_runtime", None)

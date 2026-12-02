@@ -31,5 +31,5 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & $java -cp $testClassesDir com.qqokx.rr.RrOrderHarness
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-node --test (Join-Path $qaDir 'native_order_contract_test.js')
+node --test (Join-Path $qaDir 'native_order_contract_test.js') (Join-Path $qaDir 'ui_regression_test.js')
 exit $LASTEXITCODE

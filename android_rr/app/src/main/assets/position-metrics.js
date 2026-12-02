@@ -108,6 +108,7 @@
       upl, uplRatio: numeric(row.uplRatio), uplUsdt: times(upl, pnlFx),
       realizedPnl, realizedUsdt: times(realizedPnl, pnlFx), pnlCcy: settleCcy, closeFee,
       marketValue, marketValueCcy, marketValueUsdt: times(marketValue, toUsdt(marketValueCcy)),
+      closeFeeUnavailable: fee === null ? '未取得手续费率' : (closePx === null || amount === null ? '缺少平仓估值数据' : ''),
       delta, theta, thetaUsdt: times(theta, pnlFx),
       gamma: isOption ? numeric(row.gammaPA) : null,
       vega: isOption ? numeric(row.vegaPA) : null,

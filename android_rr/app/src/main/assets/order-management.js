@@ -7,6 +7,7 @@
     constructor() {
       this.root = document.getElementById('orders'); this.status = document.getElementById('ordersActionStatus');
       this.native = {}; this.context = () => ({}); this.changed = () => {}; this.rows = []; this.follow = new Map(); this.busy = false;
+      this.filter = document.getElementById('orderStateFilter'); this.filter?.addEventListener('change',()=>this.render(this.rows));
       this.followRequest = null; this.specs = new Map(); this.specRequest = null;
       this.root?.addEventListener('click', event => { const button=event.target.closest('[data-order-action]'); if(button) this.begin(button.dataset.orderAction,button.dataset.ordId); });
       this.ensureDialog();
@@ -58,9 +59,11 @@
       this.loadSpecs();
       if(revision!==this.accountRevision){this.accountRevision=revision;this.follow.clear();this.loadFollows();}
       this.root.replaceChildren();
-      if(!this.rows.length){this.root.classList.add('empty');this.root.textContent='今日暂无订单';return;} this.root.classList.remove('empty');
+      const canceled = row => ['canceled','mmp_canceled','canceled_by_user','cancelled'].includes(String(text(row,'state','status')||'').toLowerCase());
+      const visibleRows=this.rows.filter(row=>this.filter?.value==='all'||(this.filter?.value==='canceled'?canceled(row):!canceled(row)));
+      if(!visibleRows.length){this.root.classList.add('empty');this.root.textContent=this.rows.length?'没有符合筛选条件的委托':'今日暂无订单';return;} this.root.classList.remove('empty');
       const list=document.createElement('div');list.className='rr-order-list';
-      for(const row of this.rows){
+      for(const row of visibleRows){
         const id=String(text(row,'ordId','orderId','id')??''); const state=String(text(row,'state','status','stateLabel')??'未知');
         const side=String(text(row,'side','orderSide')??'');
         const label={live:'待成交',partially_filled:'部分成交',filled:'已成交',canceled:'已撤单',mmp_canceled:'已撤单'}[state]||state;

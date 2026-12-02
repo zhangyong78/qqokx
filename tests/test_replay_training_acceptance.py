@@ -182,6 +182,30 @@ class ExecutionAcceptance(unittest.TestCase):
                 s.advance()
                 self.assertEqual(s.open_trade.entry,expected)
 
+    def test_marketable_limit_fills_at_order_close_for_both_directions(self):
+        for side,limit,stop,expected in (
+            ('short',100,105,100),
+            ('short',99,105,100),
+            ('long',100,95,100),
+            ('long',101,95,100),
+        ):
+            with self.subTest(side=side,limit=limit):
+                s=session()
+                order=s.open(side,stop,entry_mode='limit',entry=limit,risk_cash=100)
+                self.assertEqual(order.status,'open')
+                self.assertEqual(order.entry,expected)
+                self.assertEqual(order.entry_i,s.cursor)
+                self.assertEqual(order.entry_ts,s.bars[s.cursor].ts+HOUR)
+
+    def test_limit_cannot_fill_from_the_candle_high_or_low_before_order_creation(self):
+        bars=[bar(i) for i in range(8)]
+        bars[2]=bar(2,o=100,h=105,l=99,c=100)
+        s=session(bars)
+        order=s.open('short',110,entry_mode='limit',entry=101,risk_cash=100)
+        self.assertEqual(order.status,'pending')
+        self.assertEqual(order.entry_i,-1)
+        self.assertIsNone(s.open_trade)
+
     def test_replay_break_even_and_step_trailing_for_both_directions_and_rewind(self):
         params={'dynamic_stop_enabled':True,'break_even_trigger_r':2,'trailing_start_r':3,
                 'trailing_first_lock_r':1,'trailing_step_r':1,'dynamic_fee_offset_enabled':False}

@@ -9368,6 +9368,30 @@ class KlineAnalysisWindow(QMainWindow):
         data_options_row.addStretch(1)
         view_options_layout.addLayout(data_options_row)
 
+        account_lines_row = QHBoxLayout()
+        account_lines_row.addWidget(QLabel("账户价格线"))
+        self._account_order_lines_check = QCheckBox("委托")
+        self._account_position_lines_check = QCheckBox("持仓")
+        self._account_take_profit_lines_check = QCheckBox("止盈")
+        self._account_stop_loss_lines_check = QCheckBox("止损")
+        for checkbox, setting_key in (
+            (self._account_order_lines_check, "order"),
+            (self._account_position_lines_check, "position"),
+            (self._account_take_profit_lines_check, "take_profit"),
+            (self._account_stop_loss_lines_check, "stop_loss"),
+        ):
+            checkbox.setChecked(
+                QSettings("qqokx", "roll-terminal-qt").value(
+                    f"kline/account_price_line_{setting_key}_visible", True, type=bool
+                )
+            )
+            checkbox.toggled.connect(
+                lambda checked, key=setting_key: self._on_account_price_line_kind_toggled(key, checked)
+            )
+            account_lines_row.addWidget(checkbox)
+        account_lines_row.addStretch(1)
+        view_options_layout.addLayout(account_lines_row)
+
         self._secondary_average_kline_check = QCheckBox("平均K线")
         self._secondary_average_kline_check.setToolTip("对选中图表使用平均K线；开启全部K线窗口联动时同步到各图。")
         self._secondary_average_kline_check.toggled.connect(self._on_secondary_average_kline_toggled)
@@ -9390,12 +9414,26 @@ class KlineAnalysisWindow(QMainWindow):
         self._trading_day_separators_check.setToolTip("显示或关闭1小时、4小时图的每日分隔线及日期标签")
         self._trading_day_separators_check.toggled.connect(self._on_trading_day_separators_toggled)
 
-        self._account_price_lines_check = QCheckBox("委托/持仓价线")
-        self._account_price_lines_check.setToolTip("在匹配交易对的K线上显示当前持仓均价、未成交委托价和止盈止损触发价")
+        self._account_price_lines_check = QCheckBox("账户价线")
+        self._account_price_lines_check.setToolTip("总开关：在匹配交易对的K线上显示账户委托、持仓和止盈止损价线")
         self._account_price_lines_check.setChecked(
             QSettings("qqokx", "roll-terminal-qt").value("kline/account_price_lines_visible", True, type=bool)
         )
         self._account_price_lines_check.toggled.connect(self._on_account_price_lines_toggled)
+
+        self._latest_price_line_check = QCheckBox("最新价线")
+        self._latest_price_line_check.setToolTip("显示或隐藏图表中的最新成交价线和右侧价格标记")
+        self._latest_price_line_check.setChecked(
+            QSettings("qqokx", "roll-terminal-qt").value("kline/latest_price_line_visible", True, type=bool)
+        )
+        self._latest_price_line_check.toggled.connect(self._on_latest_price_line_toggled)
+
+        self._workspace_lines_check = QCheckBox("画线规则")
+        self._workspace_lines_check.setToolTip("显示或隐藏自定义水平线、射线和趋势线；不删除规则，也不影响提醒监控")
+        self._workspace_lines_check.setChecked(
+            QSettings("qqokx", "roll-terminal-qt").value("kline/workspace_lines_visible", False, type=bool)
+        )
+        self._workspace_lines_check.toggled.connect(self._on_workspace_lines_toggled)
 
         # 这些选项使用频率较高，直接放到主工具栏；数量、本地优先等
         # 低频设置仍保留在“视图选项”菜单中，避免每次操作都要展开菜单。
@@ -9419,6 +9457,8 @@ class KlineAnalysisWindow(QMainWindow):
             self._reverse_kline_check,
             self._trading_day_separators_check,
             self._account_price_lines_check,
+            self._latest_price_line_check,
+            self._workspace_lines_check,
         ):
             kline_display_layout.addWidget(display_widget)
         self._primary_average_secondary_normal_check.hide()
@@ -12409,9 +12449,9 @@ class KlineAnalysisWindow(QMainWindow):
                     except Exception:
                         pass
                 add_line(inst_id, avg_price, label, color, "position", label_color=label_color)
-                for raw_keys, title, protection_color in (
-                    (("tpTriggerPx", "takeProfitTriggerPrice"), "止盈", "#16a34a"),
-                    (("slTriggerPx", "stopLossTriggerPrice"), "止损", "#ef4444"),
+                for raw_keys, title, protection_color, line_kind in (
+                    (("tpTriggerPx", "takeProfitTriggerPrice"), "止盈", "#16a34a", "take_profit"),
+                    (("slTriggerPx", "stopLossTriggerPrice"), "止损", "#ef4444", "stop_loss"),
                 ):
                     protection_price = next((raw.get(key) for key in raw_keys if raw.get(key) not in (None, "", "0", 0)), None)
                     if protection_price is not None:
@@ -12420,7 +12460,7 @@ class KlineAnalysisWindow(QMainWindow):
                             protection_price,
                             f"{title}触发（持仓）{quantity} @ {self._account_chart_number(protection_price)}",
                             protection_color,
-                            "order",
+                            line_kind,
                         )
 
             order_items = orders_override if orders_override is not None else getattr(snapshot, "orders", ())
@@ -12565,9 +12605,9 @@ class KlineAnalysisWindow(QMainWindow):
                 attached = raw.get("attachAlgoOrds")
                 if isinstance(attached, list):
                     protection_records.extend(item for item in attached if isinstance(item, dict))
-                for prefix, title, protection_color, attr_name in (
-                    ("tp", "止盈", "#4ade80", "take_profit_trigger_price"),
-                    ("sl", "止损", "#f87171", "stop_loss_trigger_price"),
+                for prefix, title, protection_color, attr_name, line_kind in (
+                    ("tp", "止盈", "#4ade80", "take_profit_trigger_price", "take_profit"),
+                    ("sl", "止损", "#f87171", "stop_loss_trigger_price", "stop_loss"),
                 ):
                     direct_price = getattr(order, attr_name, None)
                     if direct_price not in (None, "", "0", 0):
@@ -12577,12 +12617,15 @@ class KlineAnalysisWindow(QMainWindow):
                             direct_price,
                             label,
                             pnl_color,
-                            "order",
+                            line_kind,
                             editable_field=attr_name,
                             order_item=order,
                         )
                 for protection_record in protection_records:
-                    for prefix, title, protection_color in (("tp", "止盈", "#4ade80"), ("sl", "止损", "#f87171")):
+                    for prefix, title, protection_color, line_kind in (
+                        ("tp", "止盈", "#4ade80", "take_profit"),
+                        ("sl", "止损", "#f87171", "stop_loss"),
+                    ):
                         protection_price = (
                             protection_record.get(f"{prefix}TriggerPx")
                             or protection_record.get(f"{prefix}TriggerPrice")
@@ -12594,7 +12637,7 @@ class KlineAnalysisWindow(QMainWindow):
                                 protection_price,
                                 label,
                                 pnl_color,
-                                "order",
+                                line_kind,
                                 editable_field="take_profit_trigger_price" if prefix == "tp" else "stop_loss_trigger_price",
                                 order_item=order,
                             )
@@ -12609,9 +12652,49 @@ class KlineAnalysisWindow(QMainWindow):
         QSettings("qqokx", "roll-terminal-qt").setValue("kline/account_price_lines_visible", bool(visible))
         self._sync_account_chart_price_lines()
 
+    @Slot(bool)
+    def _on_latest_price_line_toggled(self, visible: bool) -> None:
+        QSettings("qqokx", "roll-terminal-qt").setValue("kline/latest_price_line_visible", bool(visible))
+        self._run_js(f"window.setLatestPriceLineVisible({json.dumps(bool(visible))});")
+
+    @Slot(bool)
+    def _on_workspace_lines_toggled(self, visible: bool) -> None:
+        QSettings("qqokx", "roll-terminal-qt").setValue("kline/workspace_lines_visible", bool(visible))
+        if self._pending_payload is not None and self._page_ready:
+            self._render_to_chart(self._pending_payload)
+        if self._secondary_chart_check.isChecked() and self._secondary_pending_payload is not None and self._page_ready:
+            self._render_secondary_chart(self._secondary_pending_payload)
+        if self._triple_chart_enabled() and self._tertiary_pending_payload is not None and self._page_ready:
+            self._render_tertiary_chart(self._tertiary_pending_payload)
+        if self._quad_chart_enabled() and self._quaternary_pending_payload is not None and self._page_ready:
+            self._render_quaternary_chart(self._quaternary_pending_payload)
+
+    def _on_account_price_line_kind_toggled(self, line_kind: str, visible: bool) -> None:
+        if line_kind not in {"order", "position", "take_profit", "stop_loss"}:
+            return
+        QSettings("qqokx", "roll-terminal-qt").setValue(
+            f"kline/account_price_line_{line_kind}_visible", bool(visible)
+        )
+        self._sync_account_chart_price_lines()
+
+    def _visible_account_price_lines(self) -> list[dict[str, object]]:
+        if not bool(getattr(self, "_account_price_lines_check", None) and self._account_price_lines_check.isChecked()):
+            return []
+        checks = {
+            "order": getattr(self, "_account_order_lines_check", None),
+            "position": getattr(self, "_account_position_lines_check", None),
+            "take_profit": getattr(self, "_account_take_profit_lines_check", None),
+            "stop_loss": getattr(self, "_account_stop_loss_lines_check", None),
+        }
+        return [
+            item
+            for item in self._account_chart_overlay_lines
+            if (checkbox := checks.get(str(item.get("kind", "order") or "order"))) is not None
+            and checkbox.isChecked()
+        ]
+
     def _sync_account_chart_price_lines(self) -> None:
-        visible = bool(getattr(self, "_account_price_lines_check", None) and self._account_price_lines_check.isChecked())
-        lines = self._account_chart_overlay_lines if visible else []
+        lines = self._visible_account_price_lines()
         if not self._use_native_chart and self._web is not None:
             symbol = self._selected_symbol().strip().upper()
             chart_lines = [
@@ -14234,6 +14317,7 @@ class KlineAnalysisWindow(QMainWindow):
     @Slot(bool)
     def _on_chart_ready(self, _ok: bool) -> None:
         self._page_ready = True
+        self._on_latest_price_line_toggled(self._latest_price_line_check.isChecked())
         if self._pending_payload is not None:
             self._render_to_chart(self._pending_payload)
 
@@ -14676,6 +14760,7 @@ class KlineAnalysisWindow(QMainWindow):
         self._apply_secondary_chart_visibility()
         self._refresh_chart_selection_visuals()
         self._page_ready = True
+        self._on_latest_price_line_toggled(self._latest_price_line_check.isChecked())
 
     def _create_native_chart_view(self, *, title: str, allow_draw_clicks: bool) -> tuple[QChart, QChartView]:
         chart = QChart()
@@ -14847,6 +14932,11 @@ class KlineAnalysisWindow(QMainWindow):
         chart_note_lines: list[str] | None = None,
     ) -> None:
         display_target = next((target for target, view in (("primary", self._native_chart_view), ("secondary", self._secondary_native_chart_view), ("tertiary", self._tertiary_native_chart_view), ("quaternary", self._quaternary_native_chart_view)) if chart_view is view), "primary")
+        show_workspace_lines = bool(
+            include_workspace_lines
+            and getattr(self, "_workspace_lines_check", None)
+            and self._workspace_lines_check.isChecked()
+        )
         restore_state = None
         if isinstance(chart_view, InteractiveKlineChartView):
             restore_state = chart_view.capture_view_state()
@@ -15126,6 +15216,8 @@ class KlineAnalysisWindow(QMainWindow):
             price_increment = self._current_rr_price_increment()
             last_candle_time = int(candles[-1]["time"])
             for index, item in enumerate(records):
+                if not show_workspace_lines:
+                    continue
                 if not isinstance(item, dict):
                     continue
                 series = QLineSeries()
@@ -15332,12 +15424,12 @@ class KlineAnalysisWindow(QMainWindow):
                 box_overlays=self._visible_box_overlays(payload),
                 channel_overlays=self._visible_channel_overlays(payload),
                 structure_overlay=structure_overlay,
-                workspace_lines=workspace_lines if include_workspace_lines else [],
+                workspace_lines=workspace_lines if show_workspace_lines else [],
                 workspace_rr_items=workspace_rr_items if include_workspace_lines else [],
-                selected_workspace_line_index=self._selected_line_index if include_workspace_lines else -1,
+                selected_workspace_line_index=self._selected_line_index if show_workspace_lines else -1,
                 selected_workspace_rr_index=self._selected_rr_index if include_workspace_lines else -1,
-                hovered_workspace_line_index=self._hovered_line_index if include_workspace_lines else -1,
-                hovered_workspace_drag_mode=self._hovered_line_drag_mode if include_workspace_lines else None,
+                hovered_workspace_line_index=self._hovered_line_index if show_workspace_lines else -1,
+                hovered_workspace_drag_mode=self._hovered_line_drag_mode if show_workspace_lines else None,
                 latest_price=float(candles[-1]["close"]) if candles else None,
                 restore_state=restore_state,
             )
@@ -20543,6 +20635,7 @@ class KlineAnalysisWindow(QMainWindow):
                 let volumeSeries = null;
                 let atrSeries = null;
                 let latestPriceLine = null;
+                let latestPriceLineVisible = true;
                 let accountOrderPriceLines = [];
                 let trendByTime = {};
                 let signalByTime = {};
@@ -20635,6 +20728,8 @@ class KlineAnalysisWindow(QMainWindow):
                     wickUpColor: '#22c55e',
                     wickDownColor: '#e04f84',
                     borderVisible: false,
+                    priceLineVisible: false,
+                    lastValueVisible: false,
                   });
                   volumeSeries = chart.addHistogramSeries({
                     priceScaleId: '',
@@ -20706,10 +20801,20 @@ class KlineAnalysisWindow(QMainWindow):
                     color,
                     lineWidth: 1,
                     lineStyle: 2,
-                    lineVisible: false,
+                    lineVisible: latestPriceLineVisible,
                     axisLabelVisible: true,
                     title: '最新',
                   });
+                }
+
+                function setLatestPriceLineVisible(visible) {
+                  latestPriceLineVisible = !!visible;
+                  if (currentCandles.length) {
+                    syncLatestPriceLine(
+                      currentCandles[currentCandles.length - 1]?.close,
+                      currentCandles.length > 1 ? currentCandles[currentCandles.length - 2]?.close : null,
+                    );
+                  }
                 }
 
                 function syncAccountOrderPriceLines(items) {

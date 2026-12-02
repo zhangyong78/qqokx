@@ -8,6 +8,7 @@
   let candles = [];
   let plan = null;
   let pendingOrders = [];
+  let positionOverlays = [];
   let emaPeriods = [];
   let emaSlots = [];
   let tickSize = 0;
@@ -93,6 +94,12 @@
     visibleCount = nextCount;
     viewStart = anchor - nextCount * anchorRatio;
     clampViewport(); queueRender();
+  }
+
+  function zoomLatest(factor) {
+    if (!(Number(factor) > 0)) return;
+    if (Number(factor) > 1) viewStart = Math.max(0, candles.length - visibleCount);
+    zoomAt(Number(factor), 1);
   }
 
   function addText(parent, x, y, value, anchor = 'start', extra = {}) {
@@ -233,6 +240,22 @@
       }
     }
 
+    if (atLatest && positionOverlays.length) {
+      for (const position of positionOverlays) {
+        const price = Number(position.avgPx), size = Number(position.pos);
+        if (!(price > 0) || !Number.isFinite(size) || size === 0) continue;
+        const direction = String(position.posSide || '').toLowerCase();
+        const side = direction === 'short' || (direction !== 'long' && size < 0) ? '空' : '多';
+        const rawY = y(price), clippedY = Math.max(plot.y + 5, Math.min(plot.y + plot.h - 5, rawY));
+        const color = side === '多' ? '#42c59b' : '#ec7880';
+        const group = node('g', { 'pointer-events': 'none', 'data-position-overlay': position.instId || '' });
+        if (rawY >= plot.y && rawY <= plot.y + plot.h) group.appendChild(node('line', { x1:plot.x, y1:clippedY, x2:plot.x+plot.w, y2:clippedY, stroke:color, 'stroke-width':1.6, 'stroke-dasharray':'3 5' }));
+        group.appendChild(node('rect', { x:width-right+3, y:clippedY-9, width:right-7, height:18, rx:4, fill:color }));
+        addText(group, width-right+6, clippedY+3, `持仓${side} ${formatPrice(price)}`, 'start', { fill:'#101820', 'font-size':8, 'font-weight':700 });
+        chart.appendChild(group);
+      }
+    }
+
     const last = visibleCandles[visibleCandles.length - 1];
     const time = new Date(Number(last.ts));
     const timeLabel = Number.isNaN(time.getTime()) ? '' : time.toLocaleString([], { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
@@ -270,7 +293,11 @@
       const centerX = (pts[0].x + pts[1].x) / 2;
       const rect = chart.getBoundingClientRect();
       const ratio = bounds ? Math.max(0, Math.min(1, (centerX - rect.left - bounds.plot.x) / bounds.plot.w)) : .5;
-      if (pointerGesture?.pinchDist && dist > 0) zoomAt(dist / pointerGesture.pinchDist, ratio);
+      if (pointerGesture?.pinchDist && dist > 0) {
+        const factor = dist / pointerGesture.pinchDist;
+        if (factor > 1) zoomLatest(factor);
+        else zoomAt(factor, ratio);
+      }
       pointerGesture = { ...(pointerGesture || {}), pinchDist: dist };
       return;
     }
@@ -314,7 +341,7 @@
   window.addEventListener('qqokx-theme-change', queueRender);
 
   window.RRChart = {
-    draw(nextCandles, nextPlan, nextEmaPeriods, nextTick, onDrag, onViewportChange, orderRows, nextEmaSlots) {
+    draw(nextCandles, nextPlan, nextEmaPeriods, nextTick, onDrag, onViewportChange, orderRows, nextEmaSlots, nextPositions) {
       const next = Array.isArray(nextCandles) ? nextCandles : [];
       if (pointerGesture && candles.length && candles !== next) pendingCandles = next;
       else applyCandles(next);
@@ -322,6 +349,7 @@
       pendingOrders = Array.isArray(orderRows) ? orderRows.filter(order =>
         order && ['live', 'partially_filled'].includes(String(order.state || '').toLowerCase())
       ) : [];
+      positionOverlays = Array.isArray(nextPositions) ? nextPositions.filter(position => position && Number(position.avgPx) > 0 && Number(position.pos) !== 0) : [];
       emaPeriods = Array.isArray(nextEmaPeriods) ? nextEmaPeriods.filter(value => Number(value) > 0) : [];
       emaSlots = Array.isArray(nextEmaSlots) ? nextEmaSlots : emaPeriods.map((_, index) => index);
       tickSize = Number(nextTick) || 0;
@@ -330,7 +358,7 @@
       queueRender();
     },
     resetViewport() { visibleCount = 120; viewStart = Math.max(0, candles.length - visibleCount); queueRender(); },
-    zoom(factor) { if (Number(factor) > 0) zoomAt(Number(factor)); }
+    zoom(factor) { zoomLatest(factor); }
   };
 
   function applyCandles(next) {

@@ -21,6 +21,7 @@ from okx_quant.okx_client import OkxOrderResult
 from roll_terminal_qt.order_service import OrderStatusView
 from PySide6.QtCore import QTimer
 from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QPushButton
 from tests.qt_test_case import QtWidgetTestCase
 
 
@@ -53,6 +54,26 @@ class AccountPositionsHomeQtCurrentOrderHelpersTest(TestCase):
 
 
 class AccountInstrumentLoadingResponsivenessTest(QtWidgetTestCase):
+    def test_current_order_refresh_button_requests_exchange_snapshot(self) -> None:
+        with patch("roll_terminal_qt.account_positions_home.load_runtime", return_value=None):
+            home = AccountPositionsHomeWidget()
+        try:
+            runtime = SimpleNamespace(environment="demo")
+            home._runtime = runtime
+            home._last_profile_name = "2211"
+            current_tab = home._tabs.widget(0)
+            refresh = next(button for button in current_tab.findChildren(QPushButton) if button.text() == "刷新")
+            with (
+                patch.object(home, "_ensure_runtime_ready", return_value=True),
+                patch.object(home._shared_order_store, "request_refresh") as request,
+            ):
+                refresh.click()
+                request.assert_called_once_with(runtime=runtime, profile_name="2211", include_history=False)
+            home._runtime = None
+        finally:
+            home.shutdown()
+            self.dispose_widget(home)
+
     def test_slow_metadata_query_runs_in_background_and_updates_the_cache(self):
         started, release = threading.Event(), threading.Event()
         client = MagicMock()

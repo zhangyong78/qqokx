@@ -8,12 +8,13 @@
     // Keep the explicit Web fallback when the native bridge is unavailable.
   }
   const top = ['BTC','ETH','SOL','XRP','BNB','DOGE','ADA','TRX','LINK','LTC'];
-  const defaults = {lookback:3, atr:0.5, offset:0, rr:2, risk:100, ema:[21,55], emaPeriods:[21,55,114,233]};
+  const defaults = {lookback:3, atr:0.5, offset:0, rr:2, risk:10, ema:[21,55], emaPeriods:[21,55,114,233]};
   let settings = {...defaults};
   try { settings = {...defaults, ...JSON.parse(localStorage.getItem('rrClientParams') || '{}')}; } catch {}
   if (!Array.isArray(settings.emaPeriods) || settings.emaPeriods.length !== 4) settings.emaPeriods = [...defaults.emaPeriods];
   settings.emaPeriods = settings.emaPeriods.map((period, i) => Number.isInteger(+period) && +period >= 1 && +period <= 2000 ? +period : defaults.emaPeriods[i]);
   let catalog = [], symbol = 'BTC-USDT-SWAP', tf = '1H', data = null, plan = null, preview = null;
+  let equityCatalogLoaded = false, equityCatalogLoading = false, equityCatalogError = '';
   let expanded = false, searchOpen = false, marketLoading = false, marketSeq = 0, catalogSeq = 0;
   let busyPreview = false, accountSeq = 0, last = null, requestCount = 0;
   const warmupCandles = () => Math.min(maxChartCandles, Math.max(1440, ...settings.ema.map(period => period * 6)));
@@ -25,6 +26,11 @@
   let marketQuoteUsable = false;
   let chartOrders = [];
   let chartOrderRequest = null;
+  const chartDisplay = {orders:true,position:false};
+  try {Object.assign(chartDisplay,JSON.parse(localStorage.getItem('rrChartDisplay')||'{}'));} catch {}
+  chartDisplay.orders=chartDisplay.orders!==false;
+  chartDisplay.position=chartDisplay.position===true;
+  let quickPositionRows=[]; const quickPositionCache=new Map();
   const prices = ['entry','stop','target'];
   const item = () => catalog.find(row => row.instId === symbol);
   const tick = () => Number(item()?.tickSz) || 0.01;
@@ -72,7 +78,7 @@
       button.append(make('small',sub)); button.onclick=()=>select(row.instId);
       pairs.append(button);
     }
-    if (!rows.length) pairs.append(make('p',catalog.length?'没有匹配的合约':'行情目录尚未加载','empty'));
+    if (!rows.length) pairs.append(make('p',searchOpen && equityCatalogLoading ? '正在加载 OKX 股票目录…' : searchOpen && equityCatalogError ? '股票目录读取失败 · '+equityCatalogError : catalog.length?'没有匹配的合约':'行情目录尚未加载','empty'));
     $('morePairs').hidden=searchOpen;
     $('morePairs').textContent=expanded?'收起 ▴':'展开其余 7 个 ▾'; $('morePairs').setAttribute('aria-expanded',String(expanded));
   }
@@ -83,8 +89,26 @@
     }
     symbol=id; searchOpen=false; $('search').hidden=true; $('search').value=''; $('searchToggle').setAttribute('aria-expanded','false'); renderPairs(); loadChart(false);
     refreshChartOrders();
+    if (chartDisplay.position && activeAccountRevision != null) refreshQuickPosition();
   }
-  $('searchToggle').onclick=()=>{searchOpen=!searchOpen; $('search').hidden=!searchOpen; $('searchToggle').setAttribute('aria-expanded',String(searchOpen)); if(searchOpen)$('search').focus(); renderPairs();};
+  async function loadEquityCatalog() {
+    if (equityCatalogLoaded || equityCatalogLoading) return;
+    equityCatalogLoading = true;
+    equityCatalogError = '';
+    renderPairs();
+    try {
+      const rows = await RRMarket.equities();
+      const known = new Set(catalog.map(row => row.instId));
+      catalog = catalog.concat(rows.filter(row => !known.has(row.instId)));
+      equityCatalogLoaded = true;
+    } catch (error) {
+      equityCatalogError = error.message || '网络请求失败';
+    } finally {
+      equityCatalogLoading = false;
+      renderPairs();
+    }
+  }
+  $('searchToggle').onclick=()=>{searchOpen=!searchOpen; $('search').hidden=!searchOpen; $('searchToggle').setAttribute('aria-expanded',String(searchOpen)); if(searchOpen){$('search').focus();loadEquityCatalog();} renderPairs();};
   $('search').oninput=renderPairs; $('morePairs').onclick=()=>{expanded=!expanded;renderPairs();};
   function paintQuote() {
     const row=item(), unit=row?.instType==='FUTURES'?'USD':'USDT';
@@ -106,8 +130,9 @@
     $('createLong').disabled=$('createShort').disabled=!marketQuoteUsable||!data?.candles.length||!item()?.tradable||marketLoading;
     $('ticketSide').textContent=plan?(plan.side==='buy'?'买入开多':'卖出开空'):'RR 计划';
     $('rrValue').textContent=plan?(valid?'预期收益 / 风险  '+(Math.abs(plan.target-plan.entry)/Math.abs(plan.entry-plan.stop)).toFixed(2)+' R':'请核对风险金额和三个价格的位置。'):'点击 RR 多或 RR 空生成计划。';
-    RRChart.draw(data?.candles || [], valid?plan:null,settings.ema,tick(),adjust,chartViewChanged,chartOrders,settings.ema.map(period=>settings.emaPeriods.indexOf(period)));
+    RRChart.draw(data?.candles || [], valid?plan:null,settings.ema,tick(),adjust,chartViewChanged,chartDisplay.orders?chartOrders:[],settings.ema.map(period=>settings.emaPeriods.indexOf(period)),chartDisplay.position?currentChartPositions():[]);
   }
+  function currentChartPositions(){const accountRows=positionSnapshot.filter(row=>row.instId===symbol&&Number(row.avgPx)>0&&Number(row.pos)!==0);const cached=quickPositionCache.get(String(activeAccountRevision)+'/'+symbol)?.rows||[];return accountRows.length?accountRows:cached.filter(row=>Number(row.avgPx)>0&&Number(row.pos)!==0);}
   function validPlan() {
     if (!plan || !data || !marketQuoteUsable || !item()?.tradable || !(+$('risk').value>0) || prices.some(k=>!Number.isFinite(plan[k])||plan[k]<=0)) return false;
     return plan.side==='buy' ? plan.stop<plan.entry && plan.entry<plan.target : plan.target<plan.entry && plan.entry<plan.stop;
@@ -251,7 +276,7 @@
   }
   async function loadCatalog() {
     const seq=++catalogSeq;
-    try {const rows=await RRMarket.catalog(); if(seq!==catalogSeq)return; catalog=rows;renderPairs();await loadChart(Boolean(data));}
+    try {const rows=await RRMarket.catalog(); if(seq!==catalogSeq)return; const equities=catalog.filter(row=>row.instType==='FUTURES'); catalog=rows.concat(equities);renderPairs();await loadChart(Boolean(data));}
     catch(e){if(seq!==catalogSeq)return; $('marketStatus').textContent='目录读取失败 · '+e.message; if(!data)marketQuoteUsable=false;paintQuote();renderPlan();}
   }
   $('refresh').onclick = () => {loadCatalog(); refreshChartOrders(true);};
@@ -259,6 +284,7 @@
     tf=button.dataset.tf; document.querySelectorAll('[data-tf]').forEach(b=>b.classList.toggle('active',b===button));loadChart(false);
   });
   function createPlan(side) {
+    if(plan?.side===side){plan=null;preview=null;if($('review').open)$('review').close();$('entry').value=$('stop').value=$('target').value='';renderPlan();return;}
     const bars=(data?.candles||[]).filter(bar=>bar.closed!==false), n=settings.lookback;
     if(bars.length<Math.max(15,n)) {$('marketStatus').textContent='计算本计划的已收盘 K 线数量不足';return;}
     const end=bars[bars.length-1], tail=bars.slice(-n), sign=side==='buy'?1:-1;
@@ -292,14 +318,21 @@
     });
     if (!$('params').open) $('params').showModal();
   }
-  $('tradingParams').onclick=$('editParams').onclick=editParams;
+  const editParamsButton=$('editParams');
+  if(editParamsButton) editParamsButton.onclick=editParams;
   $('paramForm').onsubmit=e=>{e.preventDefault();const f=e.currentTarget;for(const k of ['lookback','atr','offset','rr','risk'])settings[k]=+f.elements[k].value;
     settings.emaPeriods=[...f.querySelectorAll('[name=emaPeriod]')].map(input=>Math.max(1,Math.min(2000,Math.floor(+input.value)||1)));
     settings.ema=[...f.querySelectorAll('[name=ema]')].flatMap((c,i)=>c.checked?[settings.emaPeriods[i]]:[]); localStorage.setItem('rrClientParams',JSON.stringify(settings));summary();$('params').close();paintQuote();renderPlan();warmHistory();};
   const panelMap={toggleLeft:'watchlist',toggleRight:'ticket',toggleBottom:'quickPositions'};
-  function syncPanels(){ for(const [btn,id] of Object.entries(panelMap)) $(btn).setAttribute('aria-pressed',String(!$(id).hidden)); }
-  $('ticket').hidden=window.innerWidth<980; $('watchlist').hidden=window.innerWidth<600; $('quickPositions').hidden=true;
-  for(const [btn,id] of Object.entries(panelMap)) $(btn).onclick=()=>{$(id).hidden=!$(id).hidden;syncPanels();if(window.innerWidth<=700&&id!=='quickPositions'&&!$(id).hidden)$(id).scrollIntoView({block:'nearest'});};
+  function syncPanels(){ for(const [btn,id] of Object.entries(panelMap)) $(btn).setAttribute('aria-pressed',String(!$(id).hidden)); $('marketView').classList.toggle('panels-collapsed',$('watchlist').hidden&&$('ticket').hidden); $('marketView').classList.toggle('ticket-hidden',$('ticket').hidden); $('marketView').classList.toggle('watchlist-hidden',$('watchlist').hidden); }
+  const narrowWorkspace=window.matchMedia('(max-width: 680px)');
+  function applyPanelDefaults(){ $('ticket').hidden=narrowWorkspace.matches; $('watchlist').hidden=narrowWorkspace.matches; syncPanels(); }
+  applyPanelDefaults(); narrowWorkspace.addEventListener('change',applyPanelDefaults);
+  for(const [btn,id] of Object.entries(panelMap)) $(btn).onclick=()=>{$(id).hidden=!$(id).hidden;syncPanels();};
+  $('showOrdersOverlay').checked=chartDisplay.orders;
+  $('showPositionOverlay').checked=chartDisplay.position;
+  $('showOrdersOverlay').onchange=()=>{chartDisplay.orders=$('showOrdersOverlay').checked;localStorage.setItem('rrChartDisplay',JSON.stringify(chartDisplay));renderPlan();};
+  $('showPositionOverlay').onchange=()=>{chartDisplay.position=$('showPositionOverlay').checked;localStorage.setItem('rrChartDisplay',JSON.stringify(chartDisplay));if(chartDisplay.position&&!currentChartPositions().length)refreshQuickPosition();else renderPlan();};
   $('expandChart').onclick=()=>{const full=$('app').classList.toggle('full');$('expandChart').setAttribute('aria-pressed',String(full));$('expandChart').textContent=full?'退出全屏':'⛶ 全屏';};
   $('zoomOut').onclick = () => RRChart.zoom(0.8);
   $('zoomIn').onclick = () => RRChart.zoom(1.25);
@@ -377,6 +410,7 @@
       if (result.configured) {
         if (!$('accountView').hidden) refreshOrders();
         else refreshChartOrders();
+        if (chartDisplay.position) refreshQuickPosition();
       }
     } catch (error) {
       if (revision === credentialsRevision) showActiveAccount('', error.message);
@@ -385,35 +419,40 @@
   const numeric=(value)=>{const n=Number(value);return value!==''&&value!=null&&Number.isFinite(n)?n:null;};
   const numberText=(value,digits=4)=>{const n=numeric(value);return n===null?'—':n.toLocaleString('en-US',{maximumFractionDigits:digits});};
   const openPositions = response => (response.data || []).filter(row => row.instId && Math.abs(numeric(row.pos)) > 0);
+  window.rrReadPositionSnapshot=()=>positionSnapshot;
 
   function resetQuickPosition() {
-    quickRequest = null;
+    quickPositionRows = [];
     $('quickRefresh').disabled = false;
     $('quickRows').textContent = '点刷新查看当前合约。';
+    renderPlan();
   }
 
-  async function refreshQuickPosition() {
-    if (quickRequest) return;
+  async function refreshQuickPosition(force=false) {
     const instId = symbol;
     if (!instId.endsWith('-USDT-SWAP')) {
       $('quickRows').textContent = '请在持仓页查看该合约仓位。';
       return;
     }
-    const request = {};
+    const accountRevision=activeAccountRevision,cacheKey=String(accountRevision)+'/'+instId,cached=quickPositionCache.get(cacheKey);
+    if(!force&&cached&&Date.now()-cached.at<15000){quickPositionRows=cached.rows;listRows('quickRows',quickPositionRows,'pos');renderPlan();return;}
+    if (quickRequest) {if(quickRequest.instId!==instId)quickRequest.nextInstId=instId;return;}
+    const request = {instId,accountRevision,nextInstId:''};
     quickRequest = request;
     $('quickRefresh').disabled = true;
     $('quickRows').textContent = '读取 ' + instId + ' 持仓…';
     try {
-      const result = await native('getInstrumentPositions', { instId });
-      if (quickRequest === request) {
-        listRows('quickRows', openPositions(result).filter(row => row.instId === instId), 'pos');
-      }
+      const result = await native('getInstrumentPositions', { instId, accountRevision });
+      const rows=openPositions(result).filter(row => row.instId === instId);
+      if(accountRevision===activeAccountRevision)quickPositionCache.set(cacheKey,{rows,at:Date.now()});
+      if (quickRequest === request && symbol===instId && accountRevision===activeAccountRevision) {quickPositionRows=rows;listRows('quickRows',quickPositionRows,'pos');renderPlan();}
     } catch (error) {
-      if (quickRequest === request) $('quickRows').textContent = error.message;
+      if (quickRequest === request && symbol===instId && accountRevision===activeAccountRevision) $('quickRows').textContent = error.message;
     } finally {
       if (quickRequest === request) {
         quickRequest = null;
         $('quickRefresh').disabled = false;
+        const next=request.nextInstId||symbol;if(chartDisplay.position&&next===symbol&&activeAccountRevision!=null&&next!==instId)refreshQuickPosition();
       }
     }
   }
@@ -451,8 +490,8 @@
 
   function renderBalance(payload){
     const account=payload?.data?.[0]||{};const summary=$('accountSummary');summary.replaceChildren();
-    const fields=[['总权益',account.totalEq,'USD'],['可用权益',account.availEq,'USD'],['调整后权益',account.adjEq,'USD'],['未实现盈亏',account.upl,'USD'],['初始保证金',account.imr,'USD'],['维持保证金',account.mmr,'USD']];
-    for(const [label,value,unit] of fields){if(value==null||value==='')continue;const tile=make('div',undefined,'balance-metric');tile.append(make('small',label),make('strong',numberText(value,2)),make('span',unit));summary.append(tile);}
+    const fields=[['总权益',account.totalEq],['可用权益',account.availEq],['调整后权益',account.adjEq],['未实现盈亏',account.upl],['初始保证金',account.imr],['维持保证金',account.mmr]];
+    for(const [label,value] of fields){if(value==null||value==='')continue;const tile=make('div',undefined,'balance-metric');tile.append(make('small',label),make('strong',numberText(value,2)));summary.append(tile);}
     if(!summary.childElementCount){summary.textContent='OKX 未返回权益汇总';summary.classList.add('empty');}else summary.classList.remove('empty');
     $('balanceTime').textContent=account.uTime?new Date(Number(account.uTime)).toLocaleTimeString():'本次刷新';
   }
@@ -496,6 +535,7 @@
     $('refreshPositionDetails').disabled = !positionSnapshot.length;
     if (positions.status === 'fulfilled') loadPositionSpecs(positionSnapshot, seq, credentialsRevision, activeAccountRevision);
     if (positions.status === 'rejected') $('positionTable').textContent = positions.reason.message;
+    renderPlan();
     if (balance.status === 'fulfilled') {
       renderBalance(balance.value);
     } else {
@@ -517,11 +557,11 @@
     $('refreshPositionDetails').disabled = true;
     $('positionTableStatus').textContent = '按需读取盘口与合约估值…';
     try {
-      const details = await RRMarket.positionDetails(snapshot, controller.signal, async types => (await native('getPositionFees',{types,accountRevision})).fees);
+      const details = await RRMarket.positionDetails(snapshot, controller.signal, async families => (await native('getPositionFees',{families,accountRevision})).fees);
       if (positionDetailsRequest !== controller || revision !== credentialsRevision || accountRevision !== activeAccountRevision || document.hidden || $('accountView').hidden || positionSnapshot !== snapshot) return;
       RRPositionTable.setDetails(details);
       const partial = details.partial;
-      $('positionTableStatus').textContent = partial ? '盘口或估值部分缺失，已显示可用数据。' : '盘口与估值已更新 · '+new Date().toLocaleTimeString();
+      $('positionTableStatus').textContent = (details.feeStatus?.length ? details.feeStatus.slice(0,3).join('；')+'。' : '') + (partial ? '盘口或估值部分缺失，已显示可用数据。' : '盘口与估值已更新 · '+new Date().toLocaleTimeString());
     } catch (error) {
       if (positionDetailsRequest === controller && revision === credentialsRevision) $('positionTableStatus').textContent = '盘口与估值读取失败 · '+error.message;
     } finally {
@@ -669,7 +709,7 @@
   };
   document.querySelectorAll('[data-tab]').forEach(b=>b.onclick=()=>{
     const next=b.dataset.tab;document.querySelectorAll('[data-tab]').forEach(n=>{if(n===b)n.setAttribute('aria-current','page');else n.removeAttribute('aria-current');});
-    for(const tab of ['market','account','settings'])$(tab+'View').hidden=tab!==next;
+    for(const tab of ['market','account','settings','options','volatility'])$(tab+'View').hidden=tab!==next;
     if (next !== 'market') stopHistory();
     else warmHistory();
     if (next === 'account') {

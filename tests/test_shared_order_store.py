@@ -108,10 +108,7 @@ class SharedOrderStoreTest(TestCase):
 
     @patch("roll_terminal_qt.shared_order_store.OkxRestClient")
     @patch("roll_terminal_qt.shared_order_store.load_cached_order_history", return_value=[])
-    @patch("roll_terminal_qt.shared_order_store.load_current_order_views")
-    def test_current_orders_are_published_before_slow_history_finishes(self, load_current, _cache, _client) -> None:
-        order = _view()
-        load_current.return_value = ("ok", [order])
+    def test_current_orders_are_published_before_slow_history_finishes(self, _cache, _client) -> None:
         thread = SharedOrderRefreshThread(runtime=SimpleNamespace(environment="demo", credentials=object()), profile_name="moni")
         released = threading.Event()
         events = []
@@ -128,7 +125,7 @@ class SharedOrderStoreTest(TestCase):
         thread.completed.connect(lambda *_args: events.append("history"))
         with patch.object(thread, "_load_history_orders", side_effect=history):
             thread.run()
-        self.assertEqual(events, ["current", "history"])
+        self.assertEqual(events, ["current", "current", "history"])
 
     def test_confirmation_retries_reads_only_and_stops_after_three_attempts(self) -> None:
         store = SharedOrderStore()
@@ -176,8 +173,8 @@ class SharedOrderStoreTest(TestCase):
 
     @patch("roll_terminal_qt.shared_order_store.OkxRestClient")
     @patch("roll_terminal_qt.shared_order_store.load_cached_order_history", return_value=[])
-    @patch("roll_terminal_qt.shared_order_store.load_current_order_views", return_value=("ok", [_view()]))
-    def test_history_failure_does_not_discard_current_orders(self, _current, _cache, _client) -> None:
+    def test_history_failure_does_not_discard_current_orders(self, _cache, client_type) -> None:
+        client_type.return_value.get_pending_orders.return_value = [replace(_history_order(), state="live")]
         thread = SharedOrderRefreshThread(runtime=SimpleNamespace(environment="demo", credentials=object()), profile_name="moni")
         current = []
         failures = []
@@ -188,9 +185,8 @@ class SharedOrderStoreTest(TestCase):
         self.assertEqual(len(current), 1)
         self.assertEqual(failures, ["slow history failed"])
 
-    @patch("roll_terminal_qt.shared_order_store.load_current_order_views", return_value=("ok", [_view()]))
     @patch("roll_terminal_qt.shared_order_store.OkxRestClient")
-    def test_normal_orders_arrive_before_slow_algo_and_history(self, client_type, _current) -> None:
+    def test_normal_orders_arrive_before_slow_algo_and_history(self, client_type) -> None:
         client = client_type.return_value
         client.get_pending_orders.return_value = [replace(_history_order(), state="live")]
         normal_emitted = threading.Event()
@@ -205,8 +201,8 @@ class SharedOrderStoreTest(TestCase):
             runtime=SimpleNamespace(environment="demo", credentials=object()), profile_name="moni",
         )
         partial = []
-        thread.current_order_updates_ready.connect(lambda _p, _e, items: (partial.extend(items), normal_emitted.set()))
-        thread.current_orders_ready.connect(lambda *_args: completed_orders.set())
+        thread.current_orders_ready.connect(lambda _p, _e, items, _scopes: (partial.extend(items), normal_emitted.set()))
+        thread.current_refresh_result.connect(lambda *_args: completed_orders.set())
         with (
             patch("roll_terminal_qt.shared_order_store.load_cached_order_history", return_value=[]),
             patch.object(thread, "_load_history_orders", side_effect=lambda _client: (completed_orders.wait(2) and [], {})),
@@ -215,36 +211,44 @@ class SharedOrderStoreTest(TestCase):
         self.assertEqual([item.ord_id for item in partial], ["order-1"])
         self.assertTrue(completed_orders.is_set())
 
-    @patch("roll_terminal_qt.shared_order_store.load_current_order_views")
     @patch("roll_terminal_qt.shared_order_store.load_cached_order_history")
     @patch("roll_terminal_qt.shared_order_store.OkxRestClient")
-    def test_current_only_refresh_skips_history_and_does_not_publish_incomplete_snapshot(
-        self, client_type, cached_history, load_current,
-    ) -> None:
+    def test_empty_swap_refresh_removes_stale_order_even_if_oco_query_fails(self, client_type, cached_history) -> None:
         client = client_type.return_value
-        client.get_pending_orders.return_value = [replace(_history_order(), state="live")]
+        store = SharedOrderStore()
+        stale_swap = _view()
+        oco = replace(_view(), ord_id="oco-1", ord_type="oco", raw={"_source_kind": "algo", "_feed_source": "ws"})
+        stale_conditional = replace(oco, ord_id="conditional-1", ord_type="conditional")
+        store.publish_order_updates(profile_name="moni", environment="demo", orders=[stale_swap, oco, stale_conditional])
+
+        def empty_normal(*_args, **kwargs):
+            kwargs["complete_types"].add("SWAP")
+            return []
 
         def failed_algo(**kwargs):
             kwargs["errors"].append(("oco", "temporary error"))
+            kwargs["complete_types"].add("conditional")
             return []
 
+        client.get_pending_orders.side_effect = empty_normal
         client._fetch_algo_orders.side_effect = failed_algo
         thread = SharedOrderRefreshThread(
             runtime=SimpleNamespace(environment="demo", credentials=object()),
             profile_name="moni", include_history=False,
         )
-        partial, full, failures = [], [], []
-        thread.current_order_updates_ready.connect(lambda _p, _e, items: partial.extend(items))
-        thread.current_orders_ready.connect(lambda *_args: full.append(True))
-        thread.failed.connect(lambda _p, _e, message: failures.append(message))
+        failures = []
+        thread.current_orders_ready.connect(lambda profile, env, items, scopes: store.publish_current_orders(
+            profile_name=profile, environment=env, orders=items, started_revision=0, complete_scopes=scopes,
+        ))
+        thread.current_refresh_result.connect(lambda _p, _e, message: failures.append(message))
         with patch.object(thread, "_load_history_orders") as history:
             thread.run()
-        self.assertEqual([item.ord_id for item in partial], ["order-1"])
-        self.assertEqual(full, [])
+        self.assertEqual(store.snapshot_for(profile_name="moni", environment="demo").current_order_views, (oco,))
+        store.publish_order_updates(profile_name="moni", environment="demo", orders=[replace(stale_swap, update_time=20)])
+        self.assertEqual(store.snapshot_for(profile_name="moni", environment="demo").current_order_views, (oco,))
         self.assertTrue(any("oco" in item and "temporary error" in item for item in failures))
         history.assert_not_called()
         cached_history.assert_not_called()
-        load_current.assert_not_called()
 
     def test_algo_query_reports_failed_types_to_callers_requesting_completeness(self) -> None:
         from okx_quant.okx_client import OkxRestClient

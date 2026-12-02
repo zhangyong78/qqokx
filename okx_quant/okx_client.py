@@ -2938,22 +2938,35 @@ class OkxRestClient:
         inst_types: tuple[str, ...] = ("SWAP", "FUTURES", "OPTION", "SPOT"),
         limit: int = 100,
         include_algo: bool = True,
+        complete_types: set[str] | None = None,
+        errors: list[tuple[str, str]] | None = None,
     ) -> list[OkxTradeOrderItem]:
         items: list[OkxTradeOrderItem] = []
         normalized_types = tuple(dict.fromkeys(inst_type.upper() for inst_type in inst_types))
         per_type_target = max(1, math.ceil(limit / max(len(normalized_types), 1)))
         request_limit = min(100, max(1, per_type_target))
         for inst_type in normalized_types:
-            payload = self._request(
-                "GET",
-                "/api/v5/trade/orders-pending",
-                params={"instType": inst_type, "limit": str(request_limit)},
-                auth=True,
-                credentials=credentials,
-                simulated=environment == "demo",
-            )
-            for item in payload.get("data", []):
-                items.append(self._parse_trade_order_item(item, default_inst_type=inst_type, source_kind="normal"))
+            try:
+                payload = self._request(
+                    "GET",
+                    "/api/v5/trade/orders-pending",
+                    params={"instType": inst_type, "limit": str(request_limit)},
+                    auth=True,
+                    credentials=credentials,
+                    simulated=environment == "demo",
+                )
+                rows = payload.get("data")
+                if not isinstance(rows, list):
+                    raise ValueError("待成交委托响应缺少有效列表")
+                parsed = [self._parse_trade_order_item(row, default_inst_type=inst_type, source_kind="normal") for row in rows]
+            except Exception as exc:
+                if errors is None:
+                    raise
+                errors.append((inst_type, str(exc)))
+                continue
+            if complete_types is not None and len(rows) < request_limit:
+                complete_types.add(inst_type)
+            items.extend(parsed)
         if include_algo:
             items.extend(
                 self._fetch_algo_orders(
@@ -2964,6 +2977,8 @@ class OkxRestClient:
                 )
             )
         items.sort(key=lambda item: item.update_time or item.created_time or 0, reverse=True)
+        if complete_types is not None and len(items) > limit:
+            complete_types.clear()
         return items[:limit]
 
     def get_order_history(
@@ -3023,6 +3038,7 @@ class OkxRestClient:
         limit: int,
         history: bool,
         errors: list[tuple[str, str]] | None = None,
+        complete_types: set[str] | None = None,
     ) -> list[OkxTradeOrderItem]:
         endpoint = "/api/v5/trade/orders-algo-history" if history else "/api/v5/trade/orders-algo-pending"
         ord_types = ("conditional", "oco", "trigger", "move_order_stop")
@@ -3044,12 +3060,17 @@ class OkxRestClient:
                         credentials=credentials,
                         simulated=environment == "demo",
                     )
+                    rows = payload.get("data")
+                    if not isinstance(rows, list):
+                        raise ValueError("算法委托响应缺少有效列表")
+                    parsed_rows = [self._parse_trade_order_item(row, default_inst_type="", source_kind="algo") for row in rows]
                 except Exception as exc:
                     if errors is not None:
                         errors.append((ord_type, str(exc)))
                     continue
-                for item in payload.get("data", []):
-                    parsed = self._parse_trade_order_item(item, default_inst_type="", source_kind="algo")
+                if complete_types is not None and not history and len(rows) < request_limit:
+                    complete_types.add(ord_type)
+                for parsed in parsed_rows:
                     key = (
                         parsed.algo_id or "",
                         parsed.order_id or "",

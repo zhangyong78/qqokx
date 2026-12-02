@@ -129,42 +129,42 @@ public final class NativeOkxClient {
     }
 
     private JSONObject positionFees(JSONObject args, JSONObject key) throws Exception {
-        JSONArray requested = args.optJSONArray("types");
+        JSONObject requested = args.optJSONObject("families");
         if (requested == null || requested.length() == 0 || requested.length() > 3)
             throw new IllegalArgumentException("持仓类型参数无效");
-        java.util.LinkedHashSet<String> types = new java.util.LinkedHashSet<>();
-        for (int i = 0; i < requested.length(); i++) {
-            String type = requested.optString(i, "");
+        JSONObject fees = new JSONObject();
+        for (String type : new String[]{"OPTION", "SWAP", "FUTURES"}) {
+            JSONArray families = requested.optJSONArray(type);
+            if (families == null) continue;
             if (!type.equals("OPTION") && !type.equals("SWAP") && !type.equals("FUTURES"))
                 throw new IllegalArgumentException("持仓类型参数无效");
-            types.add(type);
-        }
-        JSONObject fees = new JSONObject();
-        for (String type : types) {
-            try {
-                JSONArray data = get("/api/v5/account/trade-fee?instType=" + type, key).optJSONArray("data");
-                JSONObject groups = new JSONObject();
-                java.util.HashSet<String> ambiguousGroups = new java.util.HashSet<>();
-                if (data != null) for (int i = 0; i < data.length(); i++) {
-                    JSONArray feeGroups = data.optJSONObject(i) == null ? null : data.optJSONObject(i).optJSONArray("feeGroup");
-                    if (feeGroups == null) continue;
-                    for (int j = 0; j < feeGroups.length(); j++) {
-                        JSONObject group = feeGroups.optJSONObject(j);
-                        if (group == null) continue;
-                        String groupId = group.optString("groupId", "");
-                        double rate = group.optDouble("taker", Double.NaN);
-                        if (groupId.isEmpty() || !Double.isFinite(rate) || ambiguousGroups.contains(groupId)) continue;
-                        double cost = Math.max(0, -rate);
-                        if (groups.has(groupId) && Math.abs(groups.optDouble(groupId) - cost) > 1e-12) {
-                            groups.remove(groupId);
-                            ambiguousGroups.add(groupId);
-                            continue;
+            JSONObject typeFees = new JSONObject();
+            for (int i = 0; i < families.length(); i++) {
+                String family = families.optString(i, "");
+                if (family.isEmpty() || family.length() > 32 || !family.matches("[A-Z0-9]+-[A-Z0-9]+")) continue;
+                try {
+                    JSONArray data = get("/api/v5/account/trade-fee?instType=" + type + "&instFamily=" + family, key).optJSONArray("data");
+                    JSONObject groups = new JSONObject();
+                    java.util.HashSet<String> ambiguous = new java.util.HashSet<>();
+                    boolean hasAmbiguousGroup = false;
+                    if (data != null) for (int j = 0; j < data.length(); j++) {
+                        JSONArray feeGroups = data.optJSONObject(j) == null ? null : data.optJSONObject(j).optJSONArray("feeGroup");
+                        if (feeGroups == null) continue;
+                        for (int k = 0; k < feeGroups.length(); k++) {
+                            JSONObject group = feeGroups.optJSONObject(k); if (group == null) continue;
+                            String groupId = group.optString("groupId", ""); double rate = group.optDouble("taker", Double.NaN);
+                            if (groupId.isEmpty() || !Double.isFinite(rate) || ambiguous.contains(groupId)) continue;
+                            double cost = Math.max(0, -rate);
+                            if (groups.has(groupId) && Math.abs(groups.optDouble(groupId) - cost) > 1e-12) { groups.remove(groupId); ambiguous.add(groupId); hasAmbiguousGroup = true; }
+                            else groups.put(groupId, cost);
                         }
-                        groups.put(groupId, cost);
                     }
-                }
-                fees.put(type, groups);
-            } catch (Exception ignored) { }
+                    JSONObject familyFee = new JSONObject().put("groups", groups);
+                    if (!hasAmbiguousGroup && groups.length() == 1) familyFee.put("unique", true).put("uniqueCost", groups.optDouble(groups.keys().next()));
+                    typeFees.put(family, familyFee);
+                } catch (Exception ignored) { }
+            }
+            fees.put(type, typeFees);
         }
         return ok().put("fees", fees);
     }

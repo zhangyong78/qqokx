@@ -78,6 +78,7 @@ class ReplayTrainingWindow:
                 prefs = json.loads(self.preferences_path.read_text(encoding='utf-8'))
                 self.settings.update(prefs.get('settings',{}))
                 saved_settings=prefs.get('settings',{})
+                self.show_time_var.set(bool(self.settings.get('show_chart_time',True)))
                 if self.settings.get('risk_cash') is None:
                     self.settings['risk_cash']=100.0
                 for period,old_color,new_color in ((21,'#f6c85f','#f0717d'),(55,'#6fbbd3','#36c49a')):
@@ -89,6 +90,7 @@ class ReplayTrainingWindow:
                 self.selected = prefs.get('selected',[])
                 self._reason_label()
                 self._sync_speed_menu()
+                self._sync_step_menu()
             self._refresh_scan_menu()
             self.combo['values'] = _available_replay_symbols(load_symbols(self.db))
             if self.combo['values'] and self.symbol.get() not in self.combo['values']:
@@ -132,6 +134,7 @@ class ReplayTrainingWindow:
         controls = ttk.Frame(self.action_panel)
         self.controls=controls
         controls.pack(fill='x')
+        self.show_time_var=tk.BooleanVar(self.win,value=bool(self.settings.get('show_chart_time',True)))
         def toolbar_button(parent,text=None,command=None,**kwargs):
             if text is not None:
                 kwargs['text']=text
@@ -144,19 +147,19 @@ class ReplayTrainingWindow:
                 menu.add_command(label=label,command=command)
             button.configure(menu=menu)
             return button
-        self.combo = ttk.Combobox(controls,textvariable=self.symbol,state='readonly',width=14)
+        self.combo = ttk.Combobox(controls,textvariable=self.symbol,state='readonly',width=12)
         self.combo.pack(side='left')
         self.combo.bind('<<ComboboxSelected>>',self._on_symbol_selected)
-        self.start_index = ttk.Entry(controls,width=11)
+        self.start_index = ttk.Entry(controls,width=10)
         self.start_index.insert(0,'2026-01-01')
         self.start_index.pack(side='left')
         self.start_index.bind('<Return>',self._seek_from_entry)
-        toolbar_button(controls,'定位',self.seek,width=4).pack(side='left')
+        toolbar_button(controls,'定位',self.seek,width=3).pack(side='left')
         toolbar_button(controls,'选日期',self.choose_start_date,width=5).pack(side='left')
         toolbar_button(controls,'随机',self.random_start_date,width=4).pack(side='left')
         toolbar_button(controls,'参数',self.configure).pack(side='left')
-        back_button=toolbar_button(controls,'← 回退',lambda:self.move(-1))
-        forward_button=toolbar_button(controls,'前进 →',lambda:self.move(1))
+        back_button=toolbar_button(controls,'← 回退',lambda:self.move_by_step(-1))
+        forward_button=toolbar_button(controls,'前进 →',lambda:self.move_by_step(1))
         back_button.bind('<Double-Button-1>',lambda event:self._double_step(-1))
         forward_button.bind('<Double-Button-1>',lambda event:self._double_step(1))
         toolbar_menu(controls,'交易',[
@@ -190,6 +193,17 @@ class ReplayTrainingWindow:
         speed_button.configure(menu=self.speed_menu)
         speed_button.pack(side='left')
         self.speed_button=speed_button
+        step_label=tk.StringVar(self.win,value=f'步长{self._step_size()}')
+        self.step_size_var=tk.IntVar(self.win,value=self._step_size())
+        self.step_button=ttk.Menubutton(controls,textvariable=step_label,
+                                        style='ReplayToolbar.TMenubutton',width=4)
+        self.step_text=step_label
+        self.step_menu=tk.Menu(self.step_button,tearoff=False)
+        for size in (1,4,24):
+            self.step_menu.add_radiobutton(label=f'{size} 根K线',variable=self.step_size_var,
+                value=size,command=lambda value=size:self.set_step_size(value))
+        self.step_button.configure(menu=self.step_menu)
+        self.step_button.pack(side='left')
         back_button.pack(side='left')
         forward_button.pack(side='left')
         ttk.Separator(self.action_panel).pack(fill='x',pady=(2,1))
@@ -210,6 +224,9 @@ class ReplayTrainingWindow:
             header=ttk.Frame(panel)
             header.grid(row=0,column=0,sticky='ew')
             ttk.Label(header,text=timeframe,font=('TkDefaultFont',10,'bold')).pack(side='left',padx=5)
+            if timeframe=='1W':
+                ttk.Checkbutton(header,text='显示时间刻度',variable=self.show_time_var,
+                                command=self.toggle_chart_time).pack(side='right',padx=5)
             ttk.Button(header,text='最大化',command=lambda tf=timeframe:self.toggle_chart(tf)).pack(side='right',padx=3)
             chart=tk.Canvas(panel,bg='#111820',highlightthickness=0,takefocus=True)
             chart.grid(row=1,column=0,sticky='nsew')
@@ -292,6 +309,35 @@ class ReplayTrainingWindow:
         except OSError as exc:
             self._warn('播放速度保存失败',exc)
 
+    def _step_size(self):
+        try:
+            value=int(self.settings.get('step_bars',1))
+        except (TypeError,ValueError):
+            value=1
+        return value if value in (1,4,24) else 1
+
+    def _sync_step_menu(self):
+        value=self._step_size()
+        self.settings['step_bars']=value
+        self.step_size_var.set(value)
+        self.step_text.set(f'步长{value}')
+
+    def set_step_size(self,bars):
+        self.settings['step_bars']=bars
+        self._sync_step_menu()
+        try:
+            self.save_preferences()
+        except OSError as exc:
+            self._warn('步长保存失败',exc)
+
+    def toggle_chart_time(self):
+        self.settings['show_chart_time']=self.show_time_var.get()
+        try:
+            self.save_preferences()
+        except OSError as exc:
+            self._warn('图表时间显示设置保存失败',exc)
+        self.draw()
+
     def configure(self):
         self.pause()
         result = edit_settings(self.win,self.settings)
@@ -299,6 +345,7 @@ class ReplayTrainingWindow:
             self.settings = result
             self._refresh_scan_menu()
             self._sync_speed_menu()
+            self._sync_step_menu()
             try:
                 self.save_preferences()
             except OSError as exc:
@@ -607,6 +654,9 @@ class ReplayTrainingWindow:
         self.move(direction*9)
         return 'break'
 
+    def move_by_step(self,direction):
+        self.move(direction*self._step_size())
+
     def seek(self):
         if not self.session:
             return
@@ -807,7 +857,7 @@ class ReplayTrainingWindow:
         if event.keysym == 'Delete' and self.selected_line is not None:
             return self._delete_selected_line()
         key = event.keysym
-        actions = {'1':lambda:self.move(1),'Right':lambda:self.move(1),'Left':lambda:self.move(-1),
+        actions = {'1':lambda:self.move(1),'Right':lambda:self.move_by_step(1),'Left':lambda:self.move_by_step(-1),
                    'space':self.play,'8':lambda:self.open('long'),'9':lambda:self.open('short'),
                    '6':lambda:self.scan('pattern'),'Escape':lambda:self.set_drawing('inspect')}
         if key in actions:
@@ -1208,7 +1258,7 @@ class ReplayTrainingWindow:
                 color='#36c49a' if bar.close>=bar.open else '#f0717d'
                 canvas.create_line(x,y(bar.high),x,y(bar.low),fill=color)
                 canvas.create_rectangle(x-max(1,slot*.30),y(max(bar.open,bar.close)),x+max(1,slot*.30),max(y(min(bar.open,bar.close)),y(max(bar.open,bar.close))+1),fill=color,outline=color)
-                if j%label_step==0:
+                if self.settings.get('show_chart_time',True) and j%label_step==0:
                     label=stamp(bar.ts)[0:16] if tf in ('1H','4H') else stamp(bar.ts)[:10]
                     canvas.create_text(x,bottom+13,text=label,fill='#9baabd',font=('TkDefaultFont',8))
             for slot_id,period in zip(ema_slots,periods):

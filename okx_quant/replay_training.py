@@ -281,9 +281,10 @@ class ReplaySession:
         if t.target is not None and t.target <= 0:
             t.status,t.reason = 'cancelled','目标价无效，取消入场'
             return
-        t.entry_i,t.entry_ts,t.status = i,self.bars[i].ts+(HOUR if t.params['entry_mode'] == 'close' else 0),'open'
+        filled_at_close=t.params.get('limit_fill_at_close',False)
+        t.entry_i,t.entry_ts,t.status = i,self.bars[i].ts+(HOUR if t.params['entry_mode'] == 'close' or filled_at_close else 0),'open'
         t.fees = abs(t.entry*t.qty)*t.params['fee_rate']
-        context_i=i-1 if t.params['entry_mode'] in ('next_open','limit') else i
+        context_i=i-1 if t.params['entry_mode']=='next_open' or (t.params['entry_mode']=='limit' and not filled_at_close) else i
         t.context = context(self.bars,context_i,series=self.series,
                             flat_pct=t.params.get('flat_pct',.01),gentle_pct=t.params.get('gentle_pct',.05),
                             steep_pct=t.params.get('steep_pct',.15),lookback=t.params.get('slope_lookback',5))
@@ -409,6 +410,8 @@ class ReplaySession:
             self.trades.append(t)
             if p['params']['entry_mode'] == 'close':
                 self._fill(t,i,p.get('entry') or self.bars[i].close)
+            elif p['params'].get('limit_fill_at_close'):
+                self._fill(t,i,self.bars[i].close)
         elif e['kind'] == 'close' and self.open_trade:
             self._exit(self.open_trade,i,p['price'],p['reason'])
         elif e['kind'] == 'modify' and self.open_trade:
@@ -488,6 +491,10 @@ class ReplaySession:
         snap.update(rr=rr,entry_mode=entry_mode,fee_rate=self.fee_rate,slippage=self.slippage,risk_cash=risk_cash)
         if entry_mode=='limit':
             snap['limit_entry']=float(entry)
+            snap['limit_fill_at_close'] = (
+                side == 'long' and float(entry) >= current
+                or side == 'short' and float(entry) <= current
+            )
         self._event('open',{'side':side,'stop':stop,'qty':qty,'entry':entry,'tags':tags or [],'note':note,
                             'params':snap,'source':source or ('8' if side == 'long' else '9'),
                             'id':max((e['payload'].get('id',0) for e in self.events),default=0)+1})

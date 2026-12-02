@@ -3,13 +3,14 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
+from time import time_ns
 
-from PySide6.QtCore import QObject, QThread, QTimer, Signal
+from PySide6.QtCore import QObject, QThread, QTimer, Signal, Slot
 
 from okx_quant.arbitrage.models import ArbitrageTradeRuntime
-from okx_quant.okx_client import OkxRestClient, OkxTradeOrderItem
+from okx_quant.okx_client import OkxRestClient, OkxTradeOrderItem, infer_inst_type
 
-from roll_terminal_qt.order_service import OrderFeedThread, OrderStatusView, load_current_order_views, order_view_to_trade_order_item
+from roll_terminal_qt.order_service import OrderFeedThread, OrderStatusView, order_view_to_trade_order_item
 from roll_terminal_qt.history_service import load_cached_order_history, merge_order_history_cache
 from okx_quant.arbitrage.arbitrage_executor import _build_strategy_config
 
@@ -23,8 +24,8 @@ class SharedOrderSnapshot:
 
 
 class SharedOrderRefreshThread(QThread):
-    current_order_updates_ready = Signal(str, str, object)
-    current_orders_ready = Signal(str, str, object)
+    current_orders_ready = Signal(str, str, object, object)
+    current_refresh_result = Signal(str, str, str)
     completed = Signal(str, str, object)
     cached_history_ready = Signal(str, str, object)
     failed = Signal(str, str, str)
@@ -35,6 +36,7 @@ class SharedOrderRefreshThread(QThread):
         self._profile_name = str(profile_name or "").strip()
         self._limit = max(20, int(limit))
         self._include_history = bool(include_history)
+        self.started_at_ms = time_ns() // 1_000_000
 
     def run(self) -> None:
         environment = str(getattr(self._runtime, "environment", "") or "").strip()
@@ -43,14 +45,20 @@ class SharedOrderRefreshThread(QThread):
             self.cached_history_ready.emit(self._profile_name, environment, cached_history)
         client = OkxRestClient()
         feed = OrderFeedThread(None)
+        current_result_sent = False
         try:
             with ThreadPoolExecutor(max_workers=3) as executor:
+                normal_types: set[str] = set()
+                algo_types: set[str] = set()
+                normal_errors: list[tuple[str, str]] = []
                 normal_future = executor.submit(
                     client.get_pending_orders,
                     self._runtime.credentials,
                     environment=environment,
                     limit=min(self._limit, 100),
                     include_algo=False,
+                    complete_types=normal_types,
+                    errors=normal_errors,
                 )
                 algo_errors: list[tuple[str, str]] = []
                 algo_future = executor.submit(
@@ -60,41 +68,39 @@ class SharedOrderRefreshThread(QThread):
                     limit=min(self._limit, 100),
                     history=False,
                     errors=algo_errors,
+                    complete_types=algo_types,
                 )
                 history_future = executor.submit(self._load_history_orders, client) if self._include_history else None
-                batches: list[OkxTradeOrderItem] = []
+                sources = {normal_future: ("normal", normal_types), algo_future: ("algo", algo_types)}
                 current_errors: list[str] = []
-                for future in as_completed((normal_future, algo_future)):
+                for future in as_completed(sources):
+                    source, complete_types = sources[future]
                     try:
                         batch = list(future.result())
                     except Exception as exc:  # noqa: BLE001
-                        current_errors.append(str(exc))
+                        label = "普通委托" if source == "normal" else "算法委托"
+                        current_errors.append(f"{label}：{exc}")
                         continue
-                    batches.extend(batch)
-                    if batch:
-                        self.current_order_updates_ready.emit(
-                            self._profile_name, environment,
-                            [feed._trade_order_to_view(item) for item in batch],
-                        )
-                current_errors.extend(f"算法委托 {kind}: {message}" for kind, message in algo_errors)
-                current_views: list[OrderStatusView] = []
-                if current_errors:
-                    self.failed.emit(self._profile_name, environment, "；".join(current_errors))
-                else:
-                    batches.sort(key=lambda item: item.update_time or item.created_time or 0, reverse=True)
-                    _status_text, current_views = load_current_order_views(
-                        self._runtime, client=client, limit=min(self._limit, 100),
-                        pending_orders=batches[: min(self._limit, 100)],
+                    self.current_orders_ready.emit(
+                        self._profile_name, environment,
+                        [feed._trade_order_to_view(item) for item in batch],
+                        frozenset((source, kind.lower()) for kind in complete_types),
                     )
-                    self.current_orders_ready.emit(self._profile_name, environment, current_views)
+                current_errors.extend(f"普通委托 {kind}: {message}" for kind, message in normal_errors)
+                current_errors.extend(f"算法委托 {kind}: {message}" for kind, message in algo_errors)
+                current_message = "；".join(current_errors)
+                self.current_refresh_result.emit(self._profile_name, environment, current_message)
+                current_result_sent = True
+                if current_message:
+                    self.failed.emit(self._profile_name, environment, current_message)
                 history_orders, history_prices = history_future.result() if history_future is not None else ([], {})
             snapshot = SharedOrderSnapshot(
-                current_order_views=tuple(current_views),
-                current_order_items=tuple(order_view_to_trade_order_item(item) for item in current_views),
                 history_orders=tuple(history_orders),
                 history_order_usdt_prices=dict(history_prices),
             )
         except Exception as exc:  # noqa: BLE001
+            if not current_result_sent:
+                self.current_refresh_result.emit(self._profile_name, environment, str(exc))
             self.failed.emit(self._profile_name, environment, str(exc))
             return
         finally:
@@ -177,6 +183,12 @@ def _order_key(order: OrderStatusView) -> tuple[str, str, str]:
     return (order.inst_id, str(order.raw.get("_source_kind", "normal")), order.ord_id or order.client_order_id)
 
 
+def _order_scope(order: OrderStatusView) -> tuple[str, str]:
+    source = str(order.raw.get("_source_kind", "normal"))
+    kind = order.ord_type if source == "algo" else (order.inst_type or infer_inst_type(order.inst_id))
+    return source, kind.lower()
+
+
 def _prefer_order(candidate: OrderStatusView, previous: OrderStatusView) -> bool:
     if candidate.raw.get("_feed_source") == "submit_ack":
         return previous.raw.get("_feed_source") == "submit_ack"
@@ -193,6 +205,7 @@ def _prefer_order(candidate: OrderStatusView, previous: OrderStatusView) -> bool
 
 class SharedOrderStore(QObject):
     snapshot_changed = Signal(str, str, object)
+    current_refresh_result = Signal(str, str, str)
     refresh_failed = Signal(str, str, str)
     refresh_finished = Signal(str, str)
 
@@ -204,6 +217,7 @@ class SharedOrderStore(QObject):
         self._order_revisions: dict[tuple[str, str], int] = {}
         self._order_updates: dict[tuple[str, str], dict[tuple[str, str, str], tuple[int, OrderStatusView]]] = {}
         self._observed_orders: dict[tuple[str, str], dict[tuple[str, str, str], OrderStatusView]] = {}
+        self._missing_pending: dict[tuple[str, str], set[tuple[str, str, str]]] = {}
         self._confirmation_threads: dict[tuple[str, str, tuple[str, str, str]], SubmittedOrderConfirmThread] = {}
 
     def snapshot_for(self, *, profile_name: str, environment: str) -> SharedOrderSnapshot:
@@ -212,27 +226,39 @@ class SharedOrderStore(QObject):
     def publish_current_orders(
         self, *, profile_name: str, environment: str, orders: list[OrderStatusView],
         started_revision: int | None = None,
+        complete_scopes: frozenset[tuple[str, str]] | None = None,
+        started_at_ms: int | None = None,
     ) -> None:
         key = _snapshot_key(profile_name, environment)
         previous = self._snapshots.get(key, SharedOrderSnapshot())
         rows = {_order_key(order): order for order in orders}
         overrides = self._order_updates.get(key, {})
+        if started_revision is not None:
+            missing = self._missing_pending.setdefault(key, set())
+            missing.difference_update(rows)
+            known = {_order_key(order): order for order in previous.current_order_views}
+            known.update({identity: update for identity, (_, update) in overrides.items()})
+            for identity, order in known.items():
+                if identity in rows:
+                    continue
+                covered = complete_scopes is None or _order_scope(order) in complete_scopes
+                created_during_refresh = (
+                    started_at_ms is not None and order.created_time is not None
+                    and order.created_time >= started_at_ms
+                )
+                if (
+                    covered and not created_during_refresh
+                    and order.raw.get("_feed_source") != "submit_ack"
+                    and order.state not in _TERMINAL_ORDER_STATES
+                ):
+                    missing.add(identity)
+                    overrides.pop(identity, None)
+                else:
+                    rows[identity] = order
         for identity, (revision, update) in list(overrides.items()):
             candidate = rows.get(identity)
             if candidate is not None and _prefer_order(candidate, update):
                 overrides[identity] = (revision, candidate)
-            elif (
-                candidate is None
-                and started_revision is not None
-                and update.raw.get("_feed_source") != "submit_ack"
-                and update.state not in _TERMINAL_ORDER_STATES
-            ):
-                # A complete REST snapshot is authoritative for whether an
-                # order is still pending. Do not let a concurrent WS/account
-                # observation resurrect a row that the exchange omitted.
-                # Submit acknowledgements are the sole exception: they may
-                # arrive before the exchange exposes the newly accepted order.
-                del overrides[identity]
             else:
                 rows[identity] = update
         orders = sorted(
@@ -254,9 +280,13 @@ class SharedOrderStore(QObject):
         key = _snapshot_key(profile_name, environment)
         overrides = self._order_updates.setdefault(key, {})
         observed = self._observed_orders.setdefault(key, {})
+        missing = self._missing_pending.get(key, set())
         existing = {_order_key(order): order for order in self.snapshot_for(profile_name=key[0], environment=key[1]).current_order_views}
         for order in orders:
             identity = _order_key(order)
+            # Replayed WS/cache rows cannot bring back a confirmed missing order.
+            if identity in missing and order.state not in _TERMINAL_ORDER_STATES:
+                continue
             previous = overrides.get(identity, (0, observed.get(identity, existing.get(identity))))[1]
             if previous is not None and (
                 replace(order, raw={}) == replace(previous, raw={}) or not _prefer_order(order, previous)
@@ -324,24 +354,39 @@ class SharedOrderStore(QObject):
         if not key[0]:
             return
         thread = self._refresh_threads.get(key)
-        if thread is not None and thread.isRunning():
+        if thread is not None:
             pending = self._pending_refreshes.get(key)
             self._pending_refreshes[key] = (runtime, bool(include_history or (pending is not None and pending[1])))
             return
         thread = SharedOrderRefreshThread(runtime=runtime, profile_name=key[0], include_history=include_history)
-        started_revision = self._order_revisions.get(key, 0)
-        thread.current_order_updates_ready.connect(lambda profile, environment, orders: self.publish_order_updates(
-            profile_name=profile, environment=environment, orders=orders,
-        ))
-        thread.current_orders_ready.connect(lambda profile, environment, orders: self.publish_current_orders(
-            profile_name=profile, environment=environment, orders=orders, started_revision=started_revision,
-        ))
+        thread.current_orders_ready.connect(self._apply_current_order_batch)
+        thread.current_refresh_result.connect(self.current_refresh_result)
         thread.completed.connect(self._apply_refreshed_snapshot)
         thread.cached_history_ready.connect(self._apply_cached_history)
         thread.failed.connect(self._apply_refresh_error)
-        thread.finished.connect(lambda key=key, thread=thread: self._clear_refresh_thread(key, thread))
+        thread.finished.connect(self._on_refresh_thread_finished)
         self._refresh_threads[key] = thread
         thread.start()
+
+    @Slot(str, str, object, object)
+    def _apply_current_order_batch(self, profile_name: str, environment: str, orders: list[OrderStatusView],
+                                   scopes: frozenset[tuple[str, str]]) -> None:
+        key = _snapshot_key(profile_name, environment)
+        thread = self._refresh_threads.get(key)
+        if thread is not None:
+            self.publish_current_orders(
+                profile_name=profile_name, environment=environment, orders=orders,
+                started_revision=self._order_revisions.get(key, 0),
+                complete_scopes=scopes, started_at_ms=thread.started_at_ms,
+            )
+
+    @Slot()
+    def _on_refresh_thread_finished(self) -> None:
+        thread = self.sender()
+        for key, active in self._refresh_threads.items():
+            if active is thread:
+                self._clear_refresh_thread(key, active)
+                return
 
     def is_refreshing(self, *, profile_name: str, environment: str) -> bool:
         thread = self._refresh_threads.get(_snapshot_key(profile_name, environment))

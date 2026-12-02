@@ -94,20 +94,14 @@
     return stockCodes.has(code) || category === '3' || category.includes('equity') || category.includes('stock') || category.includes('tradfi');
   }
 
-  async function catalog() {
-    const [swapResult, futureResult] = await Promise.allSettled([
-      Promise.all([
-        request('/api/v5/public/instruments', { instType: 'SWAP' }),
-        request('/api/v5/market/tickers', { instType: 'SWAP' })
-      ]),
-      Promise.all([
-        request('/api/v5/public/instruments', { instType: 'FUTURES' }),
-        request('/api/v5/market/tickers', { instType: 'FUTURES' })
-      ])
-    ]);
+  let equityCatalogPromise = null;
+  let equityCatalogRows = null;
 
-    if (swapResult.status === 'rejected') throw swapResult.reason;
-    const [swaps, swapTickers] = swapResult.value;
+  async function catalog() {
+    const [swaps, swapTickers] = await Promise.all([
+      request('/api/v5/public/instruments', { instType: 'SWAP' }),
+      request('/api/v5/market/tickers', { instType: 'SWAP' })
+    ]);
     const swapTickerMap = new Map(swapTickers.map(ticker => [ticker.instId, ticker]));
     const rows = swaps
       .filter(item => item.state === 'live' && item.settleCcy === 'USDT' && item.ctType === 'linear' && item.instId.endsWith('-USDT-SWAP'))
@@ -116,19 +110,28 @@
         return catalogRow(item, ticker, false);
       });
 
-    if (futureResult.status === 'fulfilled') {
-      const [futures, futureTickers] = futureResult.value;
-      const tickerMap = new Map(futureTickers.map(ticker => [ticker.instId, ticker]));
-      for (const item of futures) {
-        if (item.state !== 'live' || item.ruleType !== 'xperp' || !isEquityXperp(item.instId)) continue;
-        if (!isEquityInstrument(item)) continue;
-        const code = equityCode(item.instId);
-        const ticker = tickerMap.get(item.instId);
-        rows.push(catalogRow(item, ticker, true));
-      }
-    }
-
     return rows.sort((a, b) => b.turnover - a.turnover);
+  }
+
+  async function equities() {
+    if (equityCatalogRows) return equityCatalogRows;
+    if (!equityCatalogPromise) {
+      equityCatalogPromise = Promise.all([
+        request('/api/v5/public/instruments', { instType: 'FUTURES' }),
+        request('/api/v5/market/tickers', { instType: 'FUTURES' })
+      ]).then(([futures, futureTickers]) => {
+        const tickerMap = new Map(futureTickers.map(ticker => [ticker.instId, ticker]));
+        equityCatalogRows = futures
+          .filter(item => item.state === 'live' && item.ruleType === 'xperp' && isEquityXperp(item.instId) && isEquityInstrument(item))
+          .map(item => catalogRow(item, tickerMap.get(item.instId), true))
+          .sort((a, b) => b.turnover - a.turnover);
+        return equityCatalogRows;
+      }).catch(error => {
+        equityCatalogPromise = null;
+        throw error;
+      });
+    }
+    return equityCatalogPromise;
   }
 
   function normalizeCandles(rows, beforeTs, includeForming = false) {
@@ -258,23 +261,34 @@
       })
     ]);
     if (loadFees && holdings.length && !signal?.aborted) {
-      const types = [...byType.keys()];
+      const families = {};
+      for (const row of holdings) {
+        const family = String(instruments.get(row.instId)?.instFamily || row.instId.split('-').slice(0, 2).join('-'));
+        (families[row.instType] ||= new Set()).add(family);
+      }
       try {
-        const result = await loadFees(types);
+        const result = await loadFees(Object.fromEntries(Object.entries(families).map(([type, values]) => [type, [...values]])));
         for (const row of holdings) {
           const spec = instruments.get(row.instId);
+          const family = String(spec?.instFamily || row.instId.split('-').slice(0, 2).join('-'));
           const groupId = String(spec?.groupId || '');
-          const cost = result?.[row.instType]?.[groupId];
+          const familyFees = result?.[row.instType]?.[family];
+          const cost = groupId ? familyFees?.groups?.[groupId] : familyFees?.uniqueCost;
           if (groupId && typeof cost === 'number' && Number.isFinite(cost) && cost >= 0) fees.set(row.instId, cost);
+          else if (!groupId && familyFees?.unique === true && typeof cost === 'number' && Number.isFinite(cost) && cost >= 0) fees.set(row.instId, cost);
         }
-      } catch { /* Keep quote and instrument details available when fee lookup fails. */ }
+      } catch { /* Keep fee lookup failure visible while retaining quote details. */ }
     }
     const missingMarket = holdings.some(row => {
       const quote = quotes.get(row.instId);
       return !instruments.has(row.instId) || !finitePositive(quote?.bidPx) || !finitePositive(quote?.askPx);
     });
     const missingFees = Boolean(loadFees && holdings.some(row => !fees.has(row.instId)));
-    return { instruments, quotes, indexes, fx, fees, partial: missingMarket || missingFees };
+    const feeStatus = holdings.filter(row => !fees.has(row.instId)).map(row => {
+      const spec=instruments.get(row.instId), family=String(spec?.instFamily||row.instId.split('-').slice(0,2).join('-'));
+      return `未取得${row.instId}手续费率（${row.instType}/${family}：无精确分组或唯一适用费率）`;
+    });
+    return { instruments, quotes, indexes, fx, fees, feeStatus, partial: missingMarket || missingFees };
   }
 
   const instrumentCache = new Map();
@@ -297,5 +311,5 @@
     return ids.map(id => instrumentCache.get(`${type}:${id}`)?.item).filter(Boolean);
   }
 
-  window.RRMarket = { catalog, chart, olderCandles, search, positionDetails, productSpecs };
+  window.RRMarket = { catalog, equities, chart, olderCandles, search, positionDetails, productSpecs };
 })();

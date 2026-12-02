@@ -272,7 +272,7 @@ class ReplayWindowTests(unittest.TestCase):
         self.root.update()
         self.assertIsNone(self.w.rr_draft)
         self.assertEqual(len(self.w.session.trades),1)
-        self.assertIsNotNone(self.w.session.pending_trade)
+        self.assertIsNotNone(self.w.session.open_trade)
         rr_button.event_generate('<KeyRelease-Return>')
         self.root.update()
 
@@ -292,7 +292,7 @@ class ReplayWindowTests(unittest.TestCase):
             self.w.confirm_rr()
             self.assertEqual(draw.call_count,1)
         self.assertEqual(len(self.w.session.trades),1)
-        self.assertIsNotNone(self.w.session.pending_trade)
+        self.assertIsNotNone(self.w.session.open_trade)
         press=SimpleNamespace(widget=self.w.note,keysym='space')
         self.w.on_key(press)
         self.assertTrue(self.w.playing)
@@ -302,7 +302,7 @@ class ReplayWindowTests(unittest.TestCase):
         self.assertIsNone(self.w._job)
         self.w._space_release(press)
         self.assertEqual(len(self.w.session.trades),1)
-        self.assertIsNotNone(self.w.session.pending_trade)
+        self.assertIsNotNone(self.w.session.open_trade)
         self.w.move(1)
         self.root.update()
         self.assertIsNotNone(self.w.session.open_trade)
@@ -414,11 +414,12 @@ class ReplayWindowTests(unittest.TestCase):
         self.assertNotEqual(self.w.rr_draft['stop'],original_stop)
         selected_entry=self.w.rr_draft['entry']
         self.w.confirm_rr()
-        pending=self.w.session.pending_trade
-        self.assertEqual(pending.source,'mouse')
-        self.assertEqual(pending.params['entry_mode'],'limit')
-        self.assertAlmostEqual(pending.params['limit_entry'],selected_entry)
-        self.assertIn('挂单价',self.w.position_text.get())
+        trade=self.w.session.open_trade or self.w.session.pending_trade
+        self.assertEqual(trade.source,'mouse')
+        self.assertEqual(trade.params['entry_mode'],'limit')
+        self.assertAlmostEqual(trade.params['limit_entry'],selected_entry)
+        self.assertEqual(trade.status,'open')
+        self.assertIn('入场',self.w.position_text.get())
         self.assertGreater(self.w.geometry['1H']['lo'],0)
 
     def test_manual_ema_periods_update_legend_and_chart_lines(self):
@@ -510,12 +511,47 @@ class ReplayWindowTests(unittest.TestCase):
         self.assertTrue(all(child.winfo_ismapped() for child in controls))
         self.assertGreaterEqual(self.w.controls.winfo_width(), self.w.controls.winfo_reqwidth())
         self.assertIs(controls[0], self.w.combo)
-        confirm, play, speed, back, forward = controls[-5:]
+        confirm, play, speed, step, back, forward = controls[-6:]
         self.assertEqual(confirm.cget('text'), '确认RR开仓')
         self.assertIn('播放/暂停', play.cget('text'))
         self.assertIs(speed, self.w.speed_button)
+        self.assertIs(step, self.w.step_button)
+        self.assertEqual(self.w.step_text.get(), '步长1')
         self.assertIn('回退', back.cget('text'))
         self.assertIn('前进', forward.cget('text'))
+
+    def test_navigation_step_menu_changes_arrow_distance_and_persists(self):
+        self.w.set_step_size(4)
+        self.assertEqual(self.w.step_text.get(), '步长4')
+        with patch.object(self.w, 'move') as move:
+            self.w.move_by_step(-1)
+            move.assert_called_once_with(-4)
+        self.w.set_step_size(24)
+        with patch.object(self.w, 'move') as move:
+            self.w.move_by_step(1)
+            move.assert_called_once_with(24)
+        reopened = ReplayTrainingWindow(self.root, Path(self.temp.name))
+        try:
+            self.assertEqual(reopened.settings['step_bars'], 24)
+            self.assertEqual(reopened.step_size_var.get(), 24)
+        finally:
+            reopened.close_window()
+
+    def test_chart_time_toggle_hides_only_axis_timestamps(self):
+        canvas = self.w.canvas
+        date_labels = lambda: [canvas.itemcget(item, 'text') for item in canvas.find_all()
+                               if canvas.type(item) == 'text'
+                               and canvas.itemcget(item, 'text')[:4].isdigit()
+                               and '-' in canvas.itemcget(item, 'text')]
+        self.assertTrue(date_labels())
+        self.w.show_time_var.set(False)
+        self.w.toggle_chart_time()
+        self.assertEqual(date_labels(), [])
+        self.assertFalse(self.w.settings['show_chart_time'])
+        self.w.show_time_var.set(True)
+        self.w.toggle_chart_time()
+        self.assertTrue(date_labels())
+        self.assertTrue(self.w.settings['show_chart_time'])
 
     def test_playback_speed_menu_saves_and_restores_selection(self):
         menu = self.w.speed_menu
@@ -541,7 +577,7 @@ class ReplayWindowTests(unittest.TestCase):
             load.assert_called_once_with()
         children=self.w.controls.pack_slaves()
         self.assertNotIn('扫描', [child.cget('text') for child in children if 'text' in child.keys()])
-        self.assertIs(children[-3], self.w.speed_button)
+        self.assertIs(children[-4], self.w.speed_button)
         self.assertIs(self.w.scan_menu,self.w.speed_menu)
         self.assertEqual(self.w.scan_menu.entrycget('0','label'),'触及 EMA21（快捷键2）')
         self.assertEqual(self.w.speed_menu.entrycget('4','label'),'形态（快捷键6）')

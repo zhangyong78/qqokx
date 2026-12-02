@@ -110,10 +110,7 @@ class KlineAccountDrawerWidgetTests(QtWidgetTestCase):
             client = Mock()
             client.get_pending_orders.return_value = [order_view_to_trade_order_item(order)]
             client._fetch_algo_orders.side_effect = lambda **_kwargs: (release_algo.wait(3) and []) or []
-            with (
-                patch("roll_terminal_qt.shared_order_store.OkxRestClient", return_value=client),
-                patch("roll_terminal_qt.shared_order_store.load_current_order_views", return_value=("ok", [order])),
-            ):
+            with patch("roll_terminal_qt.shared_order_store.OkxRestClient", return_value=client):
                 store.request_refresh(runtime=runtime, profile_name="moni", include_history=False)
                 deadline = time.monotonic() + 2
                 while drawer._orders_table.rowCount() == 0 and time.monotonic() < deadline:
