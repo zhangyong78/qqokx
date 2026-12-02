@@ -59,10 +59,25 @@ test('options and Deribit volatility pages use bounded public data routes and no
   assert.match(pages,/return '<tr>'\+cells\(c\)/); assert.match(pages,/\+cells\(q\)\+'<\/tr>'/);
   assert.match(pages,/rows\.slice\(-volVisibleCount\)/); assert.match(pages,/volVisibleCount.*0\.7/);
   assert.match(pages,/public\/instruments\?instType=OPTION/); assert.match(pages,/public\/opt-summary\?instFamily=/);assert.doesNotMatch(pages,/public\/opt-summary\?uly=/);
+  assert.match(pages,/public\/mark-price\?instType=OPTION&instFamily=/);
   assert.match(pages,/get_volatility_index_data/); assert.match(pages,/volPeriod='3600'/);
+  assert.doesNotMatch(pages,/setInterval\(/);
   assert.match(main,/www\.deribit\.com\/api\/v2\/public\/get_volatility_index_data/);
   assert.match(main,/"BTC"\.equals\(currency\)\|\|"ETH"\.equals\(currency\)/);
   assert.doesNotMatch(pages,/submitLimitOrder|previewLimitOrder|trade\/order/);
+});
+
+test('option bid, mark and ask quotes show approximate USDT using the current underlying price', () => {
+  const pages=read('market-pages.js'), css=read('mobile-client.css');
+  assert.match(pages,/optionPriceCell\(t\.bidPx,'',spot\)\}\$\{optionPriceCell\(markPrices\.get\(x\.instId\),'quote-extra',spot\)\}\$\{optionPriceCell\(t\.askPx,'',spot\)\}/);
+  assert.match(css,/\.option-price span,\.option-price small\{display:block\}/);
+  const declaration=pages.match(/function optionPriceCell\(value,group='',underlyingPrice=spot\)\{[^\n]+\}/)?.[0];
+  assert.ok(declaration,'option quote conversion helper exists');
+  const helper=new Function('fmt','safe','spot',`${declaration}; return optionPriceCell;`)((v,n)=>Number(v).toFixed(n),String,60000);
+  assert.match(helper('0.001'),/60\.00 USDT/);
+  const ethHelper=new Function('fmt','safe','spot',`${declaration}; return optionPriceCell;`)((v,n)=>Number(v).toFixed(n),String,3000);
+  assert.match(ethHelper('0.02'),/60\.00 USDT/);
+  assert.match(helper(''),/≈ — USDT/);
 });
 
 test('chart display settings toggle pending orders immediately and load current position only on demand', () => {
@@ -71,6 +86,13 @@ test('chart display settings toggle pending orders immediately and load current 
   assert.match(html, /id="showPositionOverlay" type="checkbox"/);
   assert.match(terminal, /const chartDisplay = \{orders:true,position:false\}/);
   assert.match(terminal, /chartDisplay\.orders\?chartOrders:\[\]/);
+  assert.match(terminal, /showOrdersOverlay'\)\.onchange=\(\)=>\{chartDisplay\.orders=\$\('showOrdersOverlay'\)\.checked;localStorage\.setItem\('rrChartDisplay',JSON\.stringify\(chartDisplay\)\);if\(chartDisplay\.orders\)refreshChartOrders\(true\);else\{chartOrderRequest=null;chartOrders=\[\]/);
+  assert.match(terminal,/if \(chartDisplay\.orders && chartOrders\.length\) refreshChartOrders\(\)/);
+  assert.match(terminal, /textContent='请先配置 OKX 实盘账号'/);
+  assert.match(terminal, /textContent='当前品种不支持委托叠加'/);
+  assert.match(terminal, /textContent='读取当前委托…'/);
+  assert.match(terminal, /textContent = chartOrders\.length \? '委托 ' \+ chartOrders\.length \+ ' 笔' : '当前品种暂无未成交委托'/);
+  assert.match(terminal, /send\.instId===symbol\)refreshChartOrders\(true\)/);
   assert.match(terminal, /chartDisplay\.position\?currentChartPositions\(\):\[\]/);
   assert.match(terminal, /if\(chartDisplay\.position&&!currentChartPositions\(\)\.length\)refreshQuickPosition\(\)/);
   assert.match(terminal, /if \(chartDisplay\.position && activeAccountRevision != null\) refreshQuickPosition\(\)/);
@@ -105,7 +127,8 @@ test('option chain shows mark, bid/ask sizes, Greeks, expiry, strike and cached 
   for(const label of ['标记价','买一量','卖一量','行权价','到期日','列设置'])assert.ok(html.includes(label));
   assert.match(pages,/window\.rrReadPositionSnapshot\?\.\(\)/);
   assert.match(pages,/markPx/);assert.match(pages,/bidSz/);assert.match(pages,/askSz/);
-  assert.match(pages,/optionCache\.set\(optBase/);
+  assert.match(pages,/optionCache\.set\(requestedBase/);
+  assert.match(pages,/if\(revision!==optionLoadRevision\|\|optBase!==requestedBase\)return/);
 });
 
 test('fee lookup scopes trade-fee queries to held families and only falls back for a unique family rate', () => {

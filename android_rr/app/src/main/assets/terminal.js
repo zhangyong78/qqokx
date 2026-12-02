@@ -331,7 +331,7 @@
   for(const [btn,id] of Object.entries(panelMap)) $(btn).onclick=()=>{$(id).hidden=!$(id).hidden;syncPanels();};
   $('showOrdersOverlay').checked=chartDisplay.orders;
   $('showPositionOverlay').checked=chartDisplay.position;
-  $('showOrdersOverlay').onchange=()=>{chartDisplay.orders=$('showOrdersOverlay').checked;localStorage.setItem('rrChartDisplay',JSON.stringify(chartDisplay));renderPlan();};
+  $('showOrdersOverlay').onchange=()=>{chartDisplay.orders=$('showOrdersOverlay').checked;localStorage.setItem('rrChartDisplay',JSON.stringify(chartDisplay));if(chartDisplay.orders)refreshChartOrders(true);else{chartOrderRequest=null;chartOrders=[];$('chartOrdersStatus').textContent='';renderPlan();}};
   $('showPositionOverlay').onchange=()=>{chartDisplay.position=$('showPositionOverlay').checked;localStorage.setItem('rrChartDisplay',JSON.stringify(chartDisplay));if(chartDisplay.position&&!currentChartPositions().length)refreshQuickPosition();else renderPlan();};
   $('expandChart').onclick=()=>{const full=$('app').classList.toggle('full');$('expandChart').setAttribute('aria-pressed',String(full));$('expandChart').textContent=full?'退出全屏':'⛶ 全屏';};
   $('zoomOut').onclick = () => RRChart.zoom(0.8);
@@ -371,7 +371,7 @@
       const res=await native('submitLimitOrder',{previewId:send.previewId,accountRevision:send.accountRevision});
       if (revision !== credentialsRevision) return;
       if(res.clOrdId)last={instId:send.instId,clOrdId:res.clOrdId};
-      $('review').close();plan=null;renderPlan();refreshLast(false);
+      $('review').close();plan=null;renderPlan();refreshLast(false);if(send.instId===symbol)refreshChartOrders(true);
     }catch(e){if (revision === credentialsRevision) $('reviewStatus').textContent=e.message+'。提交状态请在账户页核对。';}
   };
   const states={live:'待成交',partially_filled:'部分成交',filled:'已成交',canceled:'已撤销',cancelled:'已取消',canceled_by_user:'已取消',submitted:'已提交',accepted:'实盘受理',rejected:'实盘拒单',not_sent:'未发送',failed_before_send:'未发送',pending:'待核实',sending:'提交中',unknown:'结果待查',confirming:'等待本机确认'};
@@ -576,7 +576,10 @@
   }
 
   async function refreshChartOrders(force = false) {
-    if (document.hidden || $('marketView').hidden || activeAccountRevision == null || !activeAccountName || !symbol.endsWith('-USDT-SWAP')) return;
+    if (document.hidden || $('marketView').hidden) return;
+    if (!chartDisplay.orders) {$('chartOrdersStatus').textContent='';return;}
+    if (activeAccountRevision == null || !activeAccountName) {$('chartOrdersStatus').textContent='请先配置 OKX 实盘账号';return;}
+    if (!symbol.endsWith('-USDT-SWAP')) {$('chartOrdersStatus').textContent='当前品种不支持委托叠加';return;}
     if (chartOrderRequest) {
       if (force) chartOrderRequest.refreshAgain = true;
       return;
@@ -584,11 +587,12 @@
     const instId = symbol;
     const request = {refreshAgain:false};
     chartOrderRequest = request;
+    $('chartOrdersStatus').textContent='读取当前委托…';
     try {
       const result = await native('getInstrumentOrders', {instId, accountRevision:activeAccountRevision});
       if (chartOrderRequest !== request) return;
       chartOrders = (result.data || []).filter(row => row.instId === instId && ['live','partially_filled'].includes(row.state) && Number(row.px) > 0);
-      $('chartOrdersStatus').textContent = chartOrders.length ? '委托 ' + chartOrders.length + ' 笔' : '';
+      $('chartOrdersStatus').textContent = chartOrders.length ? '委托 ' + chartOrders.length + ' 笔' : '当前品种暂无未成交委托';
       renderPlan();
     } catch (error) {
       if (chartOrderRequest !== request) return;
@@ -739,7 +743,7 @@
   setInterval(() => {
     if (!document.hidden && !$('marketView').hidden) {
       if (!$('review').open && !marketLoading && !plan && item()) loadChart(true);
-      if (chartOrders.length || $('chartOrdersStatus').textContent) refreshChartOrders();
+      if (chartDisplay.orders && chartOrders.length) refreshChartOrders();
     }
   }, 30000);
 })();
