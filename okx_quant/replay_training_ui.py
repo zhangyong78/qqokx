@@ -47,6 +47,7 @@ class ReplayTrainingWindow:
         self.library = copy.deepcopy(DEFAULT_REASONS)
         self.selected = []
         self.lines = []
+        self.selected_line = None
         self.view_count,self.pan = 60,0
         self.playing,self._job = False,None
         self._space_held=False
@@ -169,7 +170,9 @@ class ReplayTrainingWindow:
         ttk.Label(controls,text='备注').pack(side='left',padx=(2,1))
         self.note = ttk.Entry(controls,width=5)
         self.note.pack(side='left',padx=(0,3))
-        for text,mode in [('画线','line'),('RR多','rr_long'),('RR空','rr_short')]:
+        toolbar_button(controls,'画线',lambda:self.set_drawing('line')).pack(side='left')
+        toolbar_menu(controls,'▾',[('清除全部划线',self.clear_all_lines)]).pack(side='left')
+        for text,mode in [('RR多','rr_long'),('RR空','rr_short')]:
             toolbar_button(controls,text,lambda m=mode:self.set_drawing(m)).pack(side='left')
         toolbar_button(controls,text='确认RR开仓',command=self.confirm_rr).pack(side='left')
         toolbar_button(controls,'空格 播放/暂停',self.play).pack(side='left')
@@ -801,6 +804,8 @@ class ReplayTrainingWindow:
             return self._space_press(event)
         if isinstance(event.widget,(tk.Entry,ttk.Entry,ttk.Combobox,tk.Text,tk.Listbox)):
             return
+        if event.keysym == 'Delete' and self.selected_line is not None:
+            return self._delete_selected_line()
         key = event.keysym
         actions = {'1':lambda:self.move(1),'Right':lambda:self.move(1),'Left':lambda:self.move(-1),
                    'space':self.play,'8':lambda:self.open('long'),'9':lambda:self.open('short'),
@@ -1057,6 +1062,15 @@ class ReplayTrainingWindow:
             return
         ts,price,timeframe=point
         if self.drawing == 'inspect':
+            selected = self._line_hit_test(event.x,event.y) if timeframe == '1H' else None
+            if selected is not None:
+                self.selected_line = selected
+                self.draw()
+                self.status.set(f'已选中第 {selected+1} 条线，按 Delete 删除。')
+                return 'break'
+            if self.selected_line is not None:
+                self.selected_line = None
+                self.draw()
             self.status.set(f'{timeframe} · {stamp(ts)} · 价格 {price:.8g}')
             return
         if self.drawing == 'line':
@@ -1217,9 +1231,9 @@ class ReplayTrainingWindow:
             if tf!='1H':
                 continue
             self.geometry[tf]['offset'] = offset
-            for line in self.lines:
+            for index,line in enumerate(self.lines):
                 if line['created_i']<=self.session.cursor:
-                    self._draw_saved_line(line)
+                    self._draw_saved_line(line,index)
             active=active_trade
             rr=rr_visible
             if active:
@@ -1405,7 +1419,7 @@ class ReplayTrainingWindow:
         self.lines.append(line)
         self.draft = []
         self._clear_line_preview()
-        self._draw_saved_line(line)
+        self._draw_saved_line(line,len(self.lines)-1)
         self.canvas.tag_raise('trade_marker')
         self.status.set('画线完成，可继续画线，Esc 退出。')
         if self._line_save_job is None:
@@ -1436,12 +1450,74 @@ class ReplayTrainingWindow:
                 return
         self.canvas.delete('line_preview')
 
-    def _draw_saved_line(self,line):
+    def _draw_saved_line(self,line,index):
         g = self.geometry['1H']
         a,b = line['points']
         coords = self._clip_line(self._line_xy(a,g),self._line_xy(b,g),g)
         if coords:
-            self.canvas.create_line(*coords,fill='#a1c5ff',width=2,tags=('saved_line',))
+            selected = index == self.selected_line
+            self.canvas.create_line(*coords,fill='#ffd166' if selected else '#a1c5ff',
+                                    width=3 if selected else 2,tags=('saved_line',f'saved_line_{index}'))
+
+    def _line_hit_test(self,x,y):
+        closest = None
+        min_distance = 7.0
+        g = self.geometry.get('1H')
+        if not g:
+            return None
+        for index,line in enumerate(self.lines):
+            if line['created_i'] > self.session.cursor:
+                continue
+            a,b = line['points']
+            coords = self._clip_line(self._line_xy(a,g),self._line_xy(b,g),g)
+            if coords is None:
+                continue
+            x1,y1,x2,y2 = coords
+            dx,dy = x2-x1,y2-y1
+            length_squared = dx*dx+dy*dy
+            fraction = 0 if not length_squared else max(0,min(1,((x-x1)*dx+(y-y1)*dy)/length_squared))
+            distance = ((x-(x1+fraction*dx))**2+(y-(y1+fraction*dy))**2)**.5
+            if distance < min_distance:
+                closest,min_distance = index,distance
+        return closest
+
+    def _delete_selected_line(self):
+        index = self.selected_line
+        if index is None or index >= len(self.lines):
+            return
+        line = self.lines.pop(index)
+        self.selected_line = None
+        try:
+            self.persist()
+        except Exception as exc:
+            self.lines.insert(index,line)
+            self._warn('删除线条失败',exc)
+            self.draw()
+            return 'break'
+        self.draw()
+        self.status.set('线条已删除。')
+        return 'break'
+
+    def clear_all_lines(self):
+        if not self.lines:
+            self.status.set('当前品种没有已保存的划线。')
+            return False
+        if not messagebox.askyesno('清除全部划线',
+                                   f'删除当前品种的 {len(self.lines)} 条划线？', parent=self.win):
+            return False
+        previous_lines = self.lines
+        self.lines = []
+        self.selected_line = None
+        try:
+            self.persist()
+        except Exception as exc:
+            self.lines = previous_lines
+            self._warn('清除划线失败',exc)
+            self.draw()
+            return False
+        self.draw()
+        self.status.set('当前品种的全部划线已清除。')
+        return True
 
     def _line_xy(self,point,g):
         timestamp,price,*offsets = point

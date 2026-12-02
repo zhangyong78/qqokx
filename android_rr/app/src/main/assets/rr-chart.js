@@ -12,6 +12,19 @@
   let dragCallback = null;
   let bounds = null;
   let activeLine = null;
+  let activeLinePointerId = null;
+  let lineScale = null;
+  let viewStart = 0;
+  let visibleCount = 120;
+  let pointerGesture = null;
+  let touchPoints = new Map();
+  let renderQueued = false;
+  let viewportCallback = null;
+  let lastViewportKey = '';
+  let emaSource = null;
+  let emaCache = new Map();
+  let pendingCandles = null;
+  const MIN_VISIBLE = 20, MAX_VISIBLE = 240;
 
   const colors = { up: '#35c99a', down: '#f06e78', grid: '#26343d', text: '#7f919d' };
 
@@ -28,6 +41,8 @@
   }
 
   function emaValues(period) {
+    if (emaSource !== candles) { emaSource = candles; emaCache = new Map(); }
+    if (emaCache.has(period)) return emaCache.get(period);
     const result = [];
     const alpha = 2 / (period + 1);
     let average = null;
@@ -37,7 +52,37 @@
       average = average === null ? close : (close - average) * alpha + average;
       result.push(index >= period - 1 ? average : null);
     });
+    emaCache.set(period, result);
     return result;
+  }
+
+  function queueRender() {
+    if (renderQueued) return;
+    renderQueued = true;
+    requestAnimationFrame(() => { renderQueued = false; render(); });
+  }
+
+  function emitViewport() {
+    if (!viewportCallback) return;
+    const state = { start: viewStart, end: Math.min(candles.length, viewStart + visibleCount), visible: Math.min(visibleCount, candles.length), total: candles.length, atLatest: viewStart + visibleCount >= candles.length };
+    const key = `${state.start}:${state.end}:${state.visible}:${state.total}:${state.atLatest}`;
+    if (key === lastViewportKey) return;
+    lastViewportKey = key;
+    viewportCallback(state);
+  }
+
+  function clampViewport() {
+    visibleCount = Math.max(MIN_VISIBLE, Math.min(MAX_VISIBLE, visibleCount));
+    viewStart = Math.max(0, Math.min(Math.max(0, candles.length - visibleCount), viewStart));
+  }
+
+  function zoomAt(factor, anchorRatio = 1) {
+    const oldCount = visibleCount;
+    const nextCount = Math.max(MIN_VISIBLE, Math.min(MAX_VISIBLE, Math.round(oldCount / factor)));
+    const anchor = viewStart + oldCount * anchorRatio;
+    visibleCount = nextCount;
+    viewStart = anchor - nextCount * anchorRatio;
+    clampViewport(); queueRender();
   }
 
   function addText(parent, x, y, value, anchor = 'start', extra = {}) {
@@ -58,8 +103,8 @@
       return;
     }
 
-    const viewStart = Math.max(0, candles.length - 120);
-    const visibleCandles = candles.slice(viewStart);
+    clampViewport();
+    const visibleCandles = candles.slice(viewStart, viewStart + visibleCount);
     const values = [];
     for (const bar of visibleCandles) values.push(Number(bar.low), Number(bar.high));
     if (plan) for (const value of [plan.entry, plan.stop, plan.target]) if (Number.isFinite(Number(value))) values.push(Number(value));
@@ -70,6 +115,7 @@
     const y = value => plot.y + (high - value) / (high - low) * plot.h;
     const x = index => plot.x + (index + .5) / visibleCandles.length * plot.w;
     bounds = { plot, low, high, y, width, height };
+    bounds.viewStart = viewStart; bounds.visibleCount = visibleCandles.length;
 
     for (let i = 0; i <= 4; i++) {
       const price = high - (high - low) * i / 4;
@@ -88,14 +134,14 @@
       chart.appendChild(node('line', { x1: cx, y1: y(highPrice), x2: cx, y2: y(lowPrice), stroke: color, 'stroke-width': 1.2 }));
       const topBody = Math.min(y(open), y(close));
       const bodyHeight = Math.max(1, Math.abs(y(open) - y(close)));
-      chart.appendChild(node('rect', { x: cx - candleWidth / 2, y: topBody, width: candleWidth, height: bodyHeight, rx: .7, fill: color }));
+      chart.appendChild(node('rect', { x: cx - candleWidth / 2, y: topBody, width: candleWidth, height: bodyHeight, rx: .7, fill: color, 'data-candle-ts': bar.ts }));
     }
 
     const emaPalette = ['#e5b85c', '#68a9ee', '#b98be5', '#e990bc'];
     emaPeriods.forEach((period, seriesIndex) => {
       const valuesForEma = emaValues(Number(period));
       let path = '';
-      valuesForEma.slice(viewStart).forEach((value, index) => {
+      valuesForEma.slice(viewStart, viewStart + visibleCandles.length).forEach((value, index) => {
         if (value === null) return;
         path += `${path ? ' L' : 'M'}${x(index).toFixed(2)},${y(value).toFixed(2)}`;
       });
@@ -129,39 +175,106 @@
 
     chart.querySelectorAll('[data-line]').forEach(group => {
       group.addEventListener('pointerdown', event => {
-        if (!bounds) return;
+        if (!bounds || pointerGesture || activeLine) return;
+        event.stopPropagation();
         activeLine = group.getAttribute('data-line');
+        activeLinePointerId = event.pointerId;
+        lineScale = { ...bounds, rect: chart.getBoundingClientRect() };
         chart.setPointerCapture?.(event.pointerId);
         event.preventDefault();
       });
     });
+    emitViewport();
   }
 
+  chart.addEventListener('pointerdown', event => {
+    if (activeLine || !bounds || event.button !== 0) return;
+    if (!pointerGesture) {
+      pointerGesture = { id: event.pointerId, x: event.clientX, start: viewStart, scale: { plot: bounds.plot, visibleCount } };
+    }
+    chart.setPointerCapture?.(event.pointerId);
+  });
   chart.addEventListener('pointermove', event => {
-    if (!activeLine || !bounds || typeof dragCallback !== 'function') return;
+    if (touchPoints.has(event.pointerId)) touchPoints.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    if (activeLine) return;
+    if (touchPoints.size >= 2) {
+      const pts = [...touchPoints.values()];
+      const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+      const centerX = (pts[0].x + pts[1].x) / 2;
+      const rect = chart.getBoundingClientRect();
+      const ratio = bounds ? Math.max(0, Math.min(1, (centerX - rect.left - bounds.plot.x) / bounds.plot.w)) : .5;
+      if (pointerGesture?.pinchDist && dist > 0) zoomAt(dist / pointerGesture.pinchDist, ratio);
+      pointerGesture = { ...(pointerGesture || {}), pinchDist: dist };
+      return;
+    }
+    if (pointerGesture?.id === event.pointerId && bounds) {
+      const dx = event.clientX - pointerGesture.x;
+      const scale = pointerGesture.scale || bounds;
+      viewStart = pointerGesture.start - Math.round(dx / scale.plot.w * scale.visibleCount);
+      clampViewport(); queueRender();
+    }
+  });
+  const endPointer = event => {
+    touchPoints.delete(event.pointerId);
+    if (pointerGesture?.id === event.pointerId || (touchPoints.size < 2 && pointerGesture?.pinchDist)) pointerGesture = null;
+    if (activeLinePointerId === event.pointerId) { activeLine = null; activeLinePointerId = null; lineScale = null; }
+    if (!pointerGesture && pendingCandles) { const next = pendingCandles; pendingCandles = null; applyCandles(next); }
+  };
+  chart.addEventListener('pointerup', endPointer);
+  chart.addEventListener('pointercancel', endPointer);
+  chart.addEventListener('lostpointercapture', endPointer);
+  chart.addEventListener('pointerdown', event => { if (event.pointerType === 'touch') touchPoints.set(event.pointerId, { x: event.clientX, y: event.clientY }); });
+  chart.addEventListener('wheel', event => {
+    event.preventDefault();
     const rect = chart.getBoundingClientRect();
-    const ratio = (event.clientY - rect.top) / Math.max(1, rect.height);
-    const localY = ratio * bounds.height;
-    const value = bounds.high - (localY - bounds.plot.y) / bounds.plot.h * (bounds.high - bounds.low);
+    const ratio = bounds ? Math.max(0, Math.min(1, (event.clientX - rect.left - bounds.plot.x) / bounds.plot.w)) : .5;
+    zoomAt(event.deltaY < 0 ? 1.15 : 1 / 1.15, ratio);
+  }, { passive: false });
+
+  chart.addEventListener('pointermove', event => {
+    if (!activeLine || activeLinePointerId !== event.pointerId || !lineScale || typeof dragCallback !== 'function') return;
+    const ratio = (event.clientY - lineScale.rect.top) / Math.max(1, lineScale.rect.height);
+    const localY = ratio * lineScale.height;
+    const value = lineScale.high - (localY - lineScale.plot.y) / lineScale.plot.h * (lineScale.high - lineScale.low);
     if (!Number.isFinite(value)) return;
     const step = Number(tickSize);
     const snapped = step > 0 ? Math.round(value / step) * step : value;
     dragCallback(activeLine, snapped);
   });
-  chart.addEventListener('pointerup', () => { activeLine = null; });
-  chart.addEventListener('pointercancel', () => { activeLine = null; });
 
-  const observer = new ResizeObserver(render);
+  const observer = new ResizeObserver(queueRender);
   observer.observe(chart);
 
   window.RRChart = {
-    draw(nextCandles, nextPlan, nextEmaPeriods, nextTick, onDrag) {
-      candles = Array.isArray(nextCandles) ? nextCandles : [];
+    draw(nextCandles, nextPlan, nextEmaPeriods, nextTick, onDrag, onViewportChange) {
+      const next = Array.isArray(nextCandles) ? nextCandles : [];
+      if (pointerGesture && candles.length && candles !== next) pendingCandles = next;
+      else applyCandles(next);
       plan = nextPlan && typeof nextPlan === 'object' ? nextPlan : null;
       emaPeriods = Array.isArray(nextEmaPeriods) ? nextEmaPeriods.filter(value => Number(value) > 0) : [];
       tickSize = Number(nextTick) || 0;
       dragCallback = typeof onDrag === 'function' ? onDrag : null;
-      render();
-    }
+      viewportCallback = typeof onViewportChange === 'function' ? onViewportChange : null;
+      queueRender();
+    },
+    resetViewport() { visibleCount = 120; viewStart = Math.max(0, candles.length - visibleCount); queueRender(); },
+    zoom(factor) { if (Number(factor) > 0) zoomAt(Number(factor)); }
   };
+
+  function applyCandles(next) {
+    if (!candles.length) viewStart = Math.max(0, next.length - visibleCount);
+    else if (candles !== next) {
+      const wasAtLatest = viewStart + visibleCount >= candles.length;
+      if (wasAtLatest) viewStart = Math.max(0, next.length - visibleCount);
+      else {
+        const anchorTs = candles[Math.min(candles.length - 1, viewStart + visibleCount - 1)]?.ts;
+        if (anchorTs != null) {
+          const idx = next.findIndex(bar => Number(bar.ts) >= Number(anchorTs));
+          if (idx >= 0) viewStart = idx - visibleCount + 1;
+        }
+      }
+    }
+    candles = next;
+    clampViewport(); queueRender();
+  }
 })();

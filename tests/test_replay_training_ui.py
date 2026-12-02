@@ -150,6 +150,44 @@ class ReplayWindowTests(unittest.TestCase):
         self.w.draw()
         self.assertFalse(self.w.canvas.find_withtag('saved_line'))
 
+    def test_clicking_saved_line_selects_it_and_delete_key_removes_it(self):
+        self.w.lines = [{'points':[[self.w.bars[280].ts,100],[self.w.bars[290].ts,102]],
+                         'created_i':self.w.session.cursor}]
+        self.w.draw()
+        x1,y1,x2,y2 = self.w.canvas.coords('saved_line')
+        event = SimpleNamespace(widget=self.w.canvas,x=(x1+x2)/2,y=(y1+y2)/2,keysym='Delete')
+        self.w.click_chart(event)
+        self.assertEqual(self.w.selected_line,0)
+        self.assertIn('按 Delete 删除',self.w.status.get())
+        self.w.on_key(event)
+        self.assertFalse(self.w.lines)
+        self.assertFalse(self.w.canvas.find_withtag('saved_line'))
+        self.assertIsNone(self.w.selected_line)
+
+    def test_clear_all_lines_menu_removes_and_persists_only_line_data(self):
+        import json
+
+        self.w.lines = [
+            {'points':[[self.w.bars[280].ts,100],[self.w.bars[290].ts,102]],'created_i':290},
+            {'points':[[self.w.bars[281].ts,99],[self.w.bars[291].ts,103]],'created_i':291},
+        ]
+        self.w.selected_line = 1
+        self.w.draw()
+        menu_button = next(child for child in self.w.controls.winfo_children()
+                           if child.winfo_class() == 'TMenubutton' and child.cget('text') == '▾')
+        menu = menu_button.nametowidget(menu_button.cget('menu'))
+        self.assertEqual(menu.entrycget(0,'label'),'清除全部划线')
+        with patch('okx_quant.replay_training_ui.messagebox.askyesno',return_value=False):
+            self.assertFalse(self.w.clear_all_lines())
+        self.assertEqual(len(self.w.lines),2)
+        with patch('okx_quant.replay_training_ui.messagebox.askyesno',return_value=True):
+            self.assertTrue(self.w.clear_all_lines())
+        saved = json.loads(self.w.path.read_text(encoding='utf-8'))
+        self.assertEqual(saved['lines'],[])
+        self.assertEqual(saved['events'],self.w.session.events)
+        self.assertIsNone(self.w.selected_line)
+        self.assertFalse(self.w.canvas.find_withtag('saved_line'))
+
     def test_switching_symbol_flushes_finished_line_and_discards_unfinished_draft(self):
         import json
 

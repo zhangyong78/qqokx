@@ -131,21 +131,55 @@
     return rows.sort((a, b) => b.turnover - a.turnover);
   }
 
-  async function chart(instId, instType, tf) {
-    // A 233-period EMA needs substantial prior history to settle. OKX's
-    // candles endpoint allows up to 1440 rows in a single request.
+  function normalizeCandles(rows, beforeTs, includeForming = false) {
+    const before = Number(beforeTs);
+    const unique = new Map();
+    const latestFormingTs = includeForming
+      ? rows.reduce((latest, row) => row?.[8] === '0' && Number.isFinite(Number(row[0])) ? Math.max(latest, Number(row[0])) : latest, 0)
+      : 0;
+    for (const row of rows) {
+      if (!Array.isArray(row) || (row[8] !== '1' && !(includeForming && row[8] === '0' && Number(row[0]) === latestFormingTs))) continue;
+      const [ts, open, high, low, close] = row.slice(0, 5).map(Number);
+      if (![ts, open, high, low, close].every(Number.isFinite) || ts <= 0 ||
+          open <= 0 || high <= 0 || low <= 0 || close <= 0 || high < low ||
+          high < Math.max(open, close) || low > Math.min(open, close)) continue;
+      if (Number.isFinite(before) && ts >= before) continue;
+      unique.set(ts, { ts, open, high, low, close, closed: row[8] === '1' });
+    }
+    return [...unique.values()].sort((a, b) => a.ts - b.ts);
+  }
+
+  function candleLimit(value) {
+    const limit = Math.floor(Number(value));
+    return Number.isFinite(limit) && limit > 0 ? Math.min(limit, 300) : 300;
+  }
+
+  async function olderCandles(instId, tf, beforeTs, signal) {
+    const before = Number(beforeTs);
+    if (!instId || !tf || !Number.isFinite(before) || before <= 0) {
+      throw new Error('历史K线参数无效');
+    }
+    const rows = await request('/api/v5/market/history-candles', {
+      instId, bar: tf, after: String(Math.floor(before)), limit: '300'
+    }, signal);
+    return normalizeCandles(rows, before);
+  }
+
+  async function chart(instId, instType, tf, options = {}) {
+    const limit = candleLimit(options.limit);
+    const candleRequest = request('/api/v5/market/candles', { instId, bar: tf, limit: String(limit) }, options.signal);
+    if (options.includeMeta === false) {
+      return { candles: normalizeCandles(await candleRequest, undefined, true) };
+    }
     const [candleRows, marks, tickers] = await Promise.all([
-      request('/api/v5/market/candles', { instId, bar: tf, limit: '1440' }),
-      request('/api/v5/public/mark-price', { instType, instId }),
-      request('/api/v5/market/ticker', { instId })
+      candleRequest,
+      request('/api/v5/public/mark-price', { instType, instId }, options.signal),
+      request('/api/v5/market/ticker', { instId }, options.signal)
     ]);
     const ticker = tickers[0] || null;
     const markValue = finitePositive(marks[0]?.markPx);
     return {
-      candles: candleRows
-        .filter(row => row[8] === '1')
-        .map(row => ({ ts: Number(row[0]), open: Number(row[1]), high: Number(row[2]), low: Number(row[3]), close: Number(row[4]) }))
-        .reverse(),
+      candles: normalizeCandles(candleRows, undefined, true),
       mark: markValue,
       last: finitePositive(ticker?.last),
       change: percentChange(ticker)
@@ -182,5 +216,5 @@
       : []));
   }
 
-  window.RRMarket = { catalog, chart, search, optionQuotes };
+  window.RRMarket = { catalog, chart, olderCandles, search, optionQuotes };
 })();

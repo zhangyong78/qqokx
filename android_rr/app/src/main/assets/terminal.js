@@ -2,12 +2,21 @@
   'use strict';
   const $ = id => document.getElementById(id);
   const top = ['BTC','ETH','SOL','XRP','BNB','DOGE','ADA','TRX','LINK','LTC'];
-  const defaults = {lookback:3, atr:0.5, offset:0, rr:2, risk:100, ema:[21,55]};
+  const defaults = {lookback:3, atr:0.5, offset:0, rr:2, risk:100, ema:[21,55], emaPeriods:[21,55,114,233]};
   let settings = {...defaults};
   try { settings = {...defaults, ...JSON.parse(localStorage.getItem('rrClientParams') || '{}')}; } catch {}
+  if (!Array.isArray(settings.emaPeriods) || settings.emaPeriods.length !== 4) settings.emaPeriods = [...defaults.emaPeriods];
+  settings.emaPeriods = settings.emaPeriods.map((period, i) => Number.isInteger(+period) && +period >= 1 && +period <= 2000 ? +period : defaults.emaPeriods[i]);
   let catalog = [], symbol = 'BTC-USDT-SWAP', tf = '1H', data = null, plan = null, preview = null;
   let expanded = false, searchOpen = false, marketLoading = false, marketSeq = 0, catalogSeq = 0;
   let busyPreview = false, accountSeq = 0, last = null, requestCount = 0;
+  const warmupCandles = () => Math.min(maxChartCandles, Math.max(1440, ...settings.ema.map(period => period * 6)));
+  const maxChartCandles = 12000;
+  let latestRequest = null;
+  let historyRequest = null;
+  let historyExhausted = false;
+  let historyFailed = false;
+  let marketQuoteUsable = false;
   const prices = ['entry','stop','target'];
   const item = () => catalog.find(row => row.instId === symbol);
   const tick = () => Number(item()?.tickSz) || 0.01;
@@ -82,43 +91,163 @@
     }
     const valid = validPlan();
     $('preview').disabled=$('chartSubmit').disabled=!valid||busyPreview;
-    $('createLong').disabled=$('createShort').disabled=!data?.candles.length||!item()?.tradable||marketLoading;
+    $('createLong').disabled=$('createShort').disabled=!marketQuoteUsable||!data?.candles.length||!item()?.tradable||marketLoading;
     $('ticketSide').textContent=plan?(plan.side==='buy'?'买入开多':'卖出开空'):'RR 计划';
     $('rrValue').textContent=plan?(valid?'预期收益 / 风险  '+(Math.abs(plan.target-plan.entry)/Math.abs(plan.entry-plan.stop)).toFixed(2)+' R':'请核对风险金额和三个价格的位置。'):'点击 RR 多或 RR 空生成计划。';
-    RRChart.draw(data?.candles || [], valid?plan:null,settings.ema,tick(),adjust);
+    RRChart.draw(data?.candles || [], valid?plan:null,settings.ema,tick(),adjust,chartViewChanged);
   }
   function validPlan() {
-    if (!plan || !data || !item()?.tradable || !(+$('risk').value>0) || prices.some(k=>!Number.isFinite(plan[k])||plan[k]<=0)) return false;
+    if (!plan || !data || !marketQuoteUsable || !item()?.tradable || !(+$('risk').value>0) || prices.some(k=>!Number.isFinite(plan[k])||plan[k]<=0)) return false;
     return plan.side==='buy' ? plan.stop<plan.entry && plan.entry<plan.target : plan.target<plan.entry && plan.entry<plan.stop;
   }
+  function stopHistory() {
+    historyRequest?.abort();
+    historyRequest = null;
+    updateHistoryStatus();
+  }
+
+  function resetHistory() {
+    stopHistory();
+    historyExhausted = false;
+    historyFailed = false;
+    RRChart.resetViewport();
+  }
+
+  function updateHistoryStatus() {
+    const count = data?.candles.length ?? 0;
+    const message = historyRequest ? ' · 加载历史…'
+      : historyFailed ? ' · 历史暂不可用'
+      : count >= maxChartCandles ? ' · 达到本次回看上限'
+      : historyExhausted ? ' · 已到最早记录' : '';
+    $('historyStatus').textContent = count ? '已加载 ' + count.toLocaleString() + ' 根' + message : '等待行情';
+    $('olderCandles').disabled = !count || marketLoading || !!historyRequest || historyExhausted || count >= maxChartCandles;
+    for (const id of ['zoomOut', 'zoomIn', 'latestCandles']) $(id).disabled = !count;
+  }
+
+  function canLoadHistory() {
+    return !document.hidden && !$('marketView').hidden && !!data?.candles.length
+      && !historyRequest && !historyExhausted && data.candles.length < maxChartCandles;
+  }
+
+  async function loadOlderCandles(warmup) {
+    if (!canLoadHistory()) return;
+    const controller = new AbortController();
+    const instId = symbol, timeframe = tf;
+    historyRequest = controller;
+    historyFailed = false;
+    updateHistoryStatus();
+    try {
+      do {
+        const oldest = data.candles[0].ts;
+        const page = await RRMarket.olderCandles(instId, timeframe, oldest, controller.signal);
+        if (historyRequest !== controller) return;
+        const older = page.filter(bar => bar.ts < data.candles[0].ts);
+        if (!older.length) {
+          historyExhausted = true;
+          break;
+        }
+        const count = data.candles.length;
+        data.candles = older.slice(-Math.min(older.length, maxChartCandles - count)).concat(data.candles);
+        renderPlan();
+        updateHistoryStatus();
+      } while (warmup && !plan && !document.hidden && !$('marketView').hidden && data.candles.length < warmupCandles());
+    } catch (error) {
+      if (historyRequest === controller) historyFailed = true;
+    } finally {
+      if (historyRequest === controller) {
+        historyRequest = null;
+        updateHistoryStatus();
+      }
+    }
+  }
+
+  function warmHistory() {
+    if (!historyFailed && !plan && data?.candles.length < warmupCandles()) loadOlderCandles(true);
+  }
+
+  function chartViewChanged(view) {
+    if (!view.atLatest && view.start <= 20 && !historyFailed) loadOlderCandles(false);
+  }
+
+  function mergeRecent(previous, recent) {
+    if (!previous.length || previous[previous.length - 1].ts < recent[0].ts) return recent;
+    const existing = new Map(previous.map(bar => [bar.ts, bar]));
+    let changed = false;
+    for (const bar of recent) {
+      const prior = existing.get(bar.ts);
+      if (!prior || prior.closed !== bar.closed || ['open', 'high', 'low', 'close'].some(key => bar[key] !== prior[key])) {
+        existing.set(bar.ts, bar);
+        changed = true;
+      }
+    }
+    return changed ? [...existing.values()].sort((a, b) => a.ts - b.ts).slice(-maxChartCandles) : previous;
+  }
+
   async function loadChart(preserve) {
     const revision=++marketSeq, row=item(), id=symbol;
+    latestRequest?.abort();
+    const controller = new AbortController();
+    latestRequest = controller;
     marketLoading=true; if(!preserve){data=null; plan=null; preview=null;}
+    if (!preserve) {
+      marketQuoteUsable = false;
+      resetHistory();
+    }
+    updateHistoryStatus();
     if(!row){marketLoading=false; paintQuote();renderPlan();return;}
     if(!preserve) $('marketStatus').textContent='读取 '+id+' 行情…';
     paintQuote(); renderPlan();
     try {
-      const result=await RRMarket.chart(id,row.instType,tf);
+      const timeframe = tf;
+      const limit = preserve && data?.candles.length ? 30 : 300;
+      const options = { limit, signal: controller.signal };
+      const result=await RRMarket.chart(id,row.instType,timeframe,options);
       if(revision!==marketSeq) return;
       if(!Number.isFinite(result.last)||!result.candles.length) throw new Error('没有可用的报价或已收盘 K 线');
+      if (limit === 30 && data.candles.at(-1).ts < result.candles[0].ts) {
+        const wider = await RRMarket.chart(id,row.instType,timeframe,{ signal: controller.signal, includeMeta: false });
+        if (revision!==marketSeq) return;
+        if (!wider.candles.length) throw new Error('无法接续最新的 K 线');
+        result.candles = wider.candles;
+      }
+      const previous = data?.candles ?? [];
+      const recent = result.candles;
+      if (previous.length && recent[recent.length - 1].ts < previous[previous.length - 1].ts) {
+        result.candles = previous;
+      } else {
+        if (previous.length && previous[previous.length - 1].ts < recent[0].ts) resetHistory();
+        result.candles = mergeRecent(previous, recent);
+      }
       data=result;
+      marketQuoteUsable = true;
       $('marketStatus').textContent='OKX · '+new Date().toLocaleTimeString()+' 更新'+(row.tradable?'':' · 此合约可查看行情');
     } catch(e) {
       if(revision!==marketSeq)return;
-      data=null; plan=null; preview=null; $('marketStatus').textContent='行情读取失败 · '+e.message;
-    } finally {if(revision===marketSeq){marketLoading=false; paintQuote();renderPlan();}}
+      marketQuoteUsable = false;
+      if (!preserve) {data=null; plan=null; preview=null;}
+      $('marketStatus').textContent='行情读取失败 · '+e.message;
+    } finally {
+      if (revision===marketSeq) {
+        latestRequest=null;
+        marketLoading=false;
+        paintQuote();
+        renderPlan();
+        updateHistoryStatus();
+        warmHistory();
+      }
+    }
   }
   async function loadCatalog() {
     const seq=++catalogSeq;
     try {const rows=await RRMarket.catalog(); if(seq!==catalogSeq)return; catalog=rows;renderPairs();await loadChart(Boolean(data));}
-    catch(e){if(seq!==catalogSeq)return; $('marketStatus').textContent='目录读取失败 · '+e.message; data=null;plan=null;paintQuote();renderPlan();}
+    catch(e){if(seq!==catalogSeq)return; $('marketStatus').textContent='目录读取失败 · '+e.message; if(!data)marketQuoteUsable=false;paintQuote();renderPlan();}
   }
   $('refresh').onclick=loadCatalog;
   document.querySelectorAll('[data-tf]').forEach(button=>button.onclick=()=>{
     tf=button.dataset.tf; document.querySelectorAll('[data-tf]').forEach(b=>b.classList.toggle('active',b===button));loadChart(false);
   });
   function createPlan(side) {
-    const bars=data?.candles||[], n=settings.lookback;
+    const bars=(data?.candles||[]).filter(bar=>bar.closed!==false), n=settings.lookback;
     if(bars.length<Math.max(15,n)) {$('marketStatus').textContent='计算本计划的已收盘 K 线数量不足';return;}
     const end=bars[bars.length-1], tail=bars.slice(-n), sign=side==='buy'?1:-1;
     let atr=0;
@@ -142,17 +271,22 @@
   function summary(){ $('paramSummary').textContent='参考 '+settings.lookback+' 根 K 线 · ATR × '+settings.atr+' · 目标 '+settings.rr+' R · 每笔风险 '+settings.risk+' USDT'; }
   function editParams(){
     const f=$('paramForm');for(const key of ['lookback','atr','offset','rr','risk']) f.elements[key].value=settings[key];
-    f.querySelectorAll('[name=ema]').forEach(c=>c.checked=settings.ema.includes(+c.value));
+    f.querySelectorAll('[name=ema]').forEach((c,i)=>{c.checked=settings.ema.includes(settings.emaPeriods[i]);f.elements['emaPeriod'+i].value=settings.emaPeriods[i];});
     $('params').showModal();
   }
   $('tradingParams').onclick=$('editParams').onclick=editParams;
   $('paramForm').onsubmit=e=>{e.preventDefault();const f=e.currentTarget;for(const k of ['lookback','atr','offset','rr','risk'])settings[k]=+f.elements[k].value;
-    settings.ema=[...f.querySelectorAll('[name=ema]:checked')].map(c=>+c.value); localStorage.setItem('rrClientParams',JSON.stringify(settings));summary();$('params').close();paintQuote();renderPlan();};
+    settings.emaPeriods=[...f.querySelectorAll('[name=emaPeriod]')].map(input=>Math.max(1,Math.min(2000,Math.floor(+input.value)||1)));
+    settings.ema=[...f.querySelectorAll('[name=ema]')].flatMap((c,i)=>c.checked?[settings.emaPeriods[i]]:[]); localStorage.setItem('rrClientParams',JSON.stringify(settings));summary();$('params').close();paintQuote();renderPlan();warmHistory();};
   const panelMap={toggleLeft:'watchlist',toggleRight:'ticket',toggleBottom:'quickPositions'};
   function syncPanels(){ for(const [btn,id] of Object.entries(panelMap)) $(btn).setAttribute('aria-pressed',String(!$(id).hidden)); }
   $('ticket').hidden=window.innerWidth<980; $('watchlist').hidden=window.innerWidth<600; $('quickPositions').hidden=true;
   for(const [btn,id] of Object.entries(panelMap)) $(btn).onclick=()=>{$(id).hidden=!$(id).hidden;syncPanels();if(window.innerWidth<=700&&id!=='quickPositions'&&!$(id).hidden)$(id).scrollIntoView({block:'nearest'});};
   $('expandChart').onclick=()=>{const full=$('app').classList.toggle('full');$('expandChart').setAttribute('aria-pressed',String(full));$('expandChart').textContent=full?'退出全屏':'⛶ 全屏';};
+  $('zoomOut').onclick = () => RRChart.zoom(0.8);
+  $('zoomIn').onclick = () => RRChart.zoom(1.25);
+  $('latestCandles').onclick = () => RRChart.resetViewport();
+  $('olderCandles').onclick = () => loadOlderCandles(false);
   document.querySelectorAll('[data-close]').forEach(b=>b.onclick=()=>$(b.dataset.close).close());
   function addReview(rows) {const list=$('reviewRows');list.replaceChildren();for(const [key,val] of rows) list.append(make('dt',key),make('dd',String(val)));}
   async function review() {
@@ -450,6 +584,8 @@
   document.querySelectorAll('[data-tab]').forEach(b=>b.onclick=()=>{
     const next=b.dataset.tab;document.querySelectorAll('[data-tab]').forEach(n=>{if(n===b)n.setAttribute('aria-current','page');else n.removeAttribute('aria-current');});
     for(const tab of ['market','account','settings'])$(tab+'View').hidden=tab!==next;
+    if (next !== 'market') stopHistory();
+    else warmHistory();
     if (next === 'account') {
       refreshAccount();
       refreshLast(false);
@@ -457,6 +593,10 @@
       cancelQuoteRequest();
     }
     window.scrollTo(0,0);
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) stopHistory();
+    else warmHistory();
   });
   summary();syncPanels();renderPairs();paintQuote();renderPlan();loadCatalog();
   setInterval(()=>{if(!document.hidden&&!$('marketView').hidden&&!$('review').open&&!marketLoading&&!plan&&item())loadChart(true);},30000);
