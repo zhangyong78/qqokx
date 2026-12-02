@@ -210,8 +210,8 @@ _CHART_UP_COLOR = "#22c55e"
 _CHART_DOWN_COLOR = "#e04f84"
 _CHART_EMA15_COLOR = "#ff4d6d"
 _CHART_SMA50_COLOR = "#58c66d"
-_CHART_EMA21_COLOR = "#38bdf8"
-_CHART_EMA55_COLOR = "#a78bfa"
+_CHART_EMA21_COLOR = "#ef4444"
+_CHART_EMA55_COLOR = "#22c55e"
 _CHART_BEST_INDICATOR_COLORS = ("#f59e0b", "#8b5cf6", "#38bdf8", "#ec4899")
 _HISTORY_TRADE_OPEN_COLOR = "#38bdf8"
 _HISTORY_TRADE_CLOSE_COLOR = "#f97316"
@@ -4202,7 +4202,7 @@ if QChartView is not None:
             self._channel_overlays: list[dict[str, Any]] = []
             self._structure_overlay: dict[str, Any] = {}
             self._future_projection: dict[str, Any] | None = None
-            self._future_ma_specs: list[tuple[str, int, str, int]] = []
+            self._future_ma_specs: list[tuple[str, int, str, float]] = []
             self._selected_workspace_line_index = -1
             self._selected_workspace_rr_index = -1
             self._hovered_workspace_line_index = -1
@@ -4564,9 +4564,9 @@ if QChartView is not None:
                         self._fit_y_axis_to_visible_range()
             self.viewport().update()
 
-        def set_future_ma_specs(self, specs: list[tuple[str, int, str, int]]) -> None:
+        def set_future_ma_specs(self, specs: list[tuple[str, int, str, float]]) -> None:
             self._future_ma_specs = [
-                (str(ma_type), int(period), str(color), int(width))
+                (str(ma_type), int(period), str(color), float(width))
                 for ma_type, period, color, width in specs
                 if str(ma_type).strip().lower() in {"ema", "ma", "sma"} and int(period) > 0
             ]
@@ -7896,6 +7896,7 @@ class KlineAnalysisWindow(QMainWindow):
         self._loader: KlineDataLoader | None = None
         self._retired_loaders: set[QThread] = set()
         self._symbol_prices_loader: QThread | None = None
+        self._chart_ma_settings: dict[str, list[dict[str, Any]]] = {}
         self._area_shape_replay_thread: QThread | None = None
         self._area_shape_replay_context: tuple[AreaShapePlan, int, tuple[str, ...], str, dict[str, int]] | None = None
         self._area_shape_replay_overlay: dict[str, Any] | None = None
@@ -8724,6 +8725,7 @@ class KlineAnalysisWindow(QMainWindow):
             "volatility_currency": self._current_volatility_currency() if self._secondary_chart_kind() == "volatility" else None,
             "limit": self._limit_spin.value(), "local": self._prefer_local_checkbox.isChecked(),
             "chart_display_options": {target: dict(options) for target, options in self._chart_display_options.items()},
+            "chart_ma_settings": copy.deepcopy(self._chart_ma_settings),
             "options": {key: widget.isChecked() for key, widget in {
                 "ema15": self._ema9, "sma50": self._ema21, "ema21_55": self._ema21_55_check,
                 "ema114": self._ema114_check, "ema233": self._ema233_check,
@@ -8828,6 +8830,8 @@ class KlineAnalysisWindow(QMainWindow):
         finally:
             for widget, previous in zip(widgets, old): widget.blockSignals(previous)
         saved_display = view.get("chart_display_options")
+        saved_ma = view.get("chart_ma_settings", {})
+        self._chart_ma_settings = copy.deepcopy(saved_ma) if isinstance(saved_ma, dict) else {}
         legacy_options = view.get("options", {})
         for target, options in self._chart_display_options.items():
             saved = saved_display.get(target, {}) if isinstance(saved_display, dict) else {}
@@ -9476,6 +9480,9 @@ class KlineAnalysisWindow(QMainWindow):
         ma_group_layout.addWidget(self._swing_higher_context_check)
         ma_group_layout.addWidget(self._wenhua_formula_check)
         ma_group_layout.addWidget(self._xzzb_ma_check)
+        ma_settings_btn = QPushButton("均线设置")
+        ma_settings_btn.clicked.connect(self._open_chart_ma_settings)
+        ma_group_layout.addWidget(ma_settings_btn)
         ma_panel = QScrollArea(header)
         ma_panel.setFrameShape(QFrame.Shape.NoFrame)
         ma_panel.setWidgetResizable(False)
@@ -10295,8 +10302,9 @@ class KlineAnalysisWindow(QMainWindow):
         layout.addWidget(title, 0, Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(price)
         title_width = title.fontMetrics().horizontalAdvance(name)
-        container.setMinimumSize(max(title_width, price.fontMetrics().horizontalAdvance("—")) + 4,
-                                 title.fontMetrics().height() + price.fontMetrics().height() + 2)
+        container.setProperty("symbolTitleWidth", title_width)
+        container.setFixedWidth(max(title_width, price.fontMetrics().horizontalAdvance("—")) + 6)
+        container.setMinimumHeight(title.fontMetrics().height() + price.fontMetrics().height() + 2)
         self._symbol_price_labels[key] = price
         self._symbol_price_containers[key] = container
         self._symbol_tab_bar.setTabButton(index, QTabBar.ButtonPosition.LeftSide, container)
@@ -10307,7 +10315,9 @@ class KlineAnalysisWindow(QMainWindow):
         loader = _SymbolPricesLoader()
         self._symbol_prices_loader = loader
         loader.loaded.connect(self._apply_symbol_prices)
-        loader.finished.connect(lambda: self._release_finished_loader("_symbol_prices_loader"))
+        loader.finished.connect(lambda finished_loader=loader: self._release_finished_loader(
+            "_symbol_prices_loader", finished_loader
+        ))
         loader.start()
 
     def _apply_symbol_prices(self, prices: object) -> None:
@@ -10323,9 +10333,17 @@ class KlineAnalysisWindow(QMainWindow):
                 label.setToolTip("更新于 " + datetime.now().strftime("%H:%M:%S"))
                 container = self._symbol_price_containers.get(symbol)
                 if container is not None:
-                    container.updateGeometry()
-        if self._symbol_tab_bar is not None:
-            self._symbol_tab_bar.updateGeometry()
+                    width = max(int(container.property("symbolTitleWidth")),
+                                label.fontMetrics().horizontalAdvance(formatted)) + 6
+                    if container.width() != width:
+                        container.setFixedWidth(width)
+                        # Changing a tab button's size does not always cause QTabBar
+                        # to recompute its tab rectangles; invalidate its layout.
+                        for index in range(self._symbol_tab_bar.count()):
+                            if self._symbol_tab_bar.tabData(index) == symbol:
+                                self._symbol_tab_bar.setTabText(index, " ")
+                                self._symbol_tab_bar.setTabText(index, "")
+                                break
 
     def _set_chart_count(self, count: int) -> None:
         count = max(1, min(4, int(count)))
@@ -11192,7 +11210,52 @@ class KlineAnalysisWindow(QMainWindow):
         if key not in {"ema15", "sma50", "ema21_55", "ema114", "ema233", "wenhua_formula", "xzzb_ma", "swing_breakout"}:
             return
         self._chart_display_options[self._active_chart_target][key] = bool(enabled)
+        settings = self._chart_ma_settings.get(self._active_chart_target)
+        if settings and key in {"ema21_55", "ema114", "ema233"}:
+            for index in ({"ema21_55": (0, 1), "ema114": (2,), "ema233": (3,)}[key]):
+                settings[index]["visible"] = bool(enabled)
         self._sync_chart_options()
+
+    def _open_chart_ma_settings(self) -> None:
+        target = self._active_chart_target
+        opts = self._chart_display_options[target]
+        defaults = [
+            {"period": 21, "color": _CHART_EMA21_COLOR, "width": 1.0, "style": "solid", "visible": opts["ema21_55"]},
+            {"period": 55, "color": _CHART_EMA55_COLOR, "width": 2.0, "style": "solid", "visible": opts["ema21_55"]},
+            {"period": 114, "color": "#f59e0b", "width": 1.0, "style": "dash", "visible": opts["ema114"]},
+            {"period": 233, "color": "#ec4899", "width": 1.0, "style": "dash", "visible": opts["ema233"]},
+        ]
+        values = self._chart_ma_settings.get(target, defaults)
+        dialog = QDialog(self)
+        dialog.setWindowTitle("当前图表均线设置")
+        layout = QVBoxLayout(dialog)
+        grid = QGridLayout()
+        for col, text in enumerate(("槽位", "显示", "周期", "颜色", "线宽", "线型")):
+            grid.addWidget(QLabel(text), 0, col)
+        rows = []
+        for index, default in enumerate(defaults):
+            item = values[index] if index < len(values) and isinstance(values[index], dict) else default
+            visible = QCheckBox(); visible.setChecked(bool(item.get("visible", default["visible"])))
+            period = QSpinBox(); period.setRange(1, 5000); period.setValue(int(item.get("period", default["period"])))
+            color = QLineEdit(str(item.get("color", default["color"])))
+            width = QDoubleSpinBox(); width.setRange(0.1, 10); width.setSingleStep(0.5); width.setValue(float(item.get("width", default["width"])))
+            style = QComboBox(); style.addItem("实线", "solid"); style.addItem("虚线", "dash"); style.setCurrentIndex(1 if item.get("style") == "dash" else 0)
+            for col, widget in enumerate((QLabel(f"EMA {index + 1}"), visible, period, color, width, style)):
+                grid.addWidget(widget, index + 1, col)
+            rows.append((visible, period, color, width, style))
+        layout.addLayout(grid)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dialog.accept); buttons.rejected.connect(dialog.reject); layout.addWidget(buttons)
+        while dialog.exec() == QDialog.DialogCode.Accepted:
+            if not all(QColor(color.text().strip()).isValid() for _, _, color, _, _ in rows):
+                QMessageBox.warning(dialog, "均线设置", "请输入有效颜色，例如 #f0717d。")
+                continue
+            self._chart_ma_settings[target] = [dict(visible=visible.isChecked(), period=period.value(), color=color.text().strip(), width=width.value(), style=style.currentData()) for visible, period, color, width, style in rows]
+            opts["ema21_55"] = any(row[0].isChecked() for row in rows[:2])
+            opts["ema114"] = rows[2][0].isChecked(); opts["ema233"] = rows[3][0].isChecked()
+            self._sync_chart_display_controls()
+            self._sync_chart_options()
+            break
 
     def _set_chart_display_option(self, key: str, enabled: bool) -> None:
         linked = self._symbol_link_all_check is not None and self._symbol_link_all_check.isChecked()
@@ -13359,9 +13422,9 @@ class KlineAnalysisWindow(QMainWindow):
         if getattr(self, attribute, None) is loader:
             setattr(self, attribute, None)
 
-    def _release_finished_loader(self, attribute: str) -> None:
-        loader = self.sender()
-        if loader is None:
+    def _release_finished_loader(self, attribute: str, finished_loader: QThread | None = None) -> None:
+        loader = finished_loader or self.sender()
+        if not isinstance(loader, QThread):
             loader = getattr(self, attribute, None)
         if loader is None or loader.isRunning():
             return
@@ -14989,17 +15052,30 @@ class KlineAnalysisWindow(QMainWindow):
                     1,
                 ),
             )
+            custom_ma = self._chart_ma_settings.get(display_target)
+            if isinstance(custom_ma, list) and len(custom_ma) == 4:
+                line_specs = line_specs[:2] + tuple(
+                    (f"EMA {int(item['period'])}", _ema_chart_points(candles, int(item["period"])),
+                     bool(item["visible"]), str(item["color"]), float(item["width"]))
+                    for item in custom_ma
+                )
         if pane_options["xzzb_ma"]:
             line_specs = (*line_specs, *((label, points, True, color, 1) for label, points, color in _xzzb_ma_chart_specs(candles)))
         if show_ema60_context:
             line_specs = (*line_specs, ("EMA60背景", _ema_chart_points(candles, 60), True, "#fb923c", 1))
-        for label, points, enabled, color, width in line_specs:
+        for line_index, (label, points, enabled, color, width) in enumerate(line_specs):
             if not enabled:
                 continue
             line_series = QLineSeries()
             line_series.setName(label)
             line_pen = QPen(QColor(color))
-            line_pen.setWidth(width)
+            line_pen.setWidthF(float(width))
+            custom_ma = self._chart_ma_settings.get(display_target, [])
+            if label == "EMA 233" or (
+                not self._best_parameter_indicators_check.isChecked() and len(custom_ma) == 4
+                and 2 <= line_index < 6 and custom_ma[line_index - 2].get("style") == "dash"
+            ):
+                line_pen.setStyle(Qt.PenStyle.DashLine)
             line_pen.setCosmetic(True)
             line_series.setPen(line_pen)
             values: list[float] = []
@@ -15282,12 +15358,15 @@ class KlineAnalysisWindow(QMainWindow):
                         future_ma_specs.append(("ema", 15, _CHART_EMA15_COLOR, _EMA15_LINE_WIDTH))
                     if primary_options["sma50"]:
                         future_ma_specs.append(("sma", 50, _CHART_SMA50_COLOR, _SMA50_LINE_WIDTH))
-                    if primary_options["ema21_55"]:
+                    custom_ma = self._chart_ma_settings.get("primary")
+                    if custom_ma:
+                        future_ma_specs.extend(("ema", int(item["period"]), str(item["color"]), float(item["width"])) for item in custom_ma if item["visible"])
+                    elif primary_options["ema21_55"]:
                         future_ma_specs.append(("ema", 21, _CHART_EMA21_COLOR, _EMA15_LINE_WIDTH))
                         future_ma_specs.append(("ema", 55, _CHART_EMA55_COLOR, _SMA50_LINE_WIDTH))
-                    if primary_options["ema114"]:
+                    if not custom_ma and primary_options["ema114"]:
                         future_ma_specs.append(("ema", 114, "#f59e0b", 1))
-                    if primary_options["ema233"]:
+                    if not custom_ma and primary_options["ema233"]:
                         future_ma_specs.append(("ema", 233, "#ec4899", 1))
                 chart_view.set_future_ma_specs(future_ma_specs)
                 self._restore_area_shape_projection(chart_view, symbol=symbol, period=period)

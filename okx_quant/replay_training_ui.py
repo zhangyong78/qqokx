@@ -10,13 +10,24 @@ import random
 import re
 import time
 import tkinter as tk
+from bisect import bisect_left, bisect_right
 from datetime import datetime
 from pathlib import Path
 from tkinter import messagebox, simpledialog, ttk
 
-from .replay_training import (CHINA, HOUR, ReplaySession, aggregate_bars, context,
+from .replay_training import (CHINA, HOUR, ReplaySession, aggregate_bars, bucket_start, context,
                               ema, fixed_rr_target, load_bars, load_symbols, patterns, save_state)
 from .replay_training_dialogs import DEFAULT_REASONS, DEFAULT_SETTINGS, edit_settings, manage_reasons
+
+REPLAY_SYMBOLS = (
+    'BTC-USDT-SWAP', 'ETH-USDT-SWAP', 'SOL-USDT-SWAP', 'DOGE-USDT-SWAP',
+    'BNB-USDT-SWAP', 'OKB-USDT-SWAP', 'ETH-BTC', 'SOL-BTC', 'BTC-DVOL', 'ETH-DVOL',
+)
+
+
+def _available_replay_symbols(local_symbols):
+    local_symbols = set(local_symbols)
+    return tuple(symbol for symbol in REPLAY_SYMBOLS if symbol in local_symbols)
 
 
 def stamp(ts):
@@ -74,8 +85,9 @@ class ReplayTrainingWindow:
                 self.library = prefs.get('library',self.library)
                 self.selected = prefs.get('selected',[])
                 self._reason_label()
+                self._sync_speed_menu()
             self._refresh_scan_menu()
-            self.combo['values'] = load_symbols(self.db)
+            self.combo['values'] = _available_replay_symbols(load_symbols(self.db))
             if self.combo['values'] and self.symbol.get() not in self.combo['values']:
                 self.combo.current(0)
             if not self.combo['values']:
@@ -109,22 +121,9 @@ class ReplayTrainingWindow:
             self.load()
 
     def _build(self):
-        top = ttk.Frame(self.win,padding=6)
-        top.pack(fill='x')
-        self.combo = ttk.Combobox(top,textvariable=self.symbol,state='readonly',width=23)
-        self.combo.pack(side='left')
-        ttk.Button(top,text='加载 / 恢复',command=self.load).pack(side='left',padx=4)
-        ttk.Label(top,text='定位北京时间 / #根数').pack(side='left',padx=5)
-        self.start_index = ttk.Entry(top,width=19)
-        self.start_index.insert(0,'2026-01-01')
-        self.start_index.pack(side='left')
-        self.start_index.bind('<Return>',self._seek_from_entry)
-        ttk.Button(top,text='选日期',command=self.choose_start_date).pack(side='left',padx=2)
-        ttk.Button(top,text='随机日期',command=self.random_start_date).pack(side='left',padx=2)
-        ttk.Button(top,text='参数 / EMA样式',command=self.configure).pack(side='left',padx=4)
         style=ttk.Style(self.win)
-        style.configure('ReplayToolbar.TButton',font=('Microsoft YaHei UI',10),padding=(4,2))
-        style.configure('ReplayToolbar.TMenubutton',font=('Microsoft YaHei UI',10),padding=(4,2))
+        style.configure('ReplayToolbar.TButton',font=('Microsoft YaHei UI',10),padding=(0,2))
+        style.configure('ReplayToolbar.TMenubutton',font=('Microsoft YaHei UI',10),padding=(0,2))
         self.action_panel=ttk.Frame(self.win,padding=(6,2,6,2))
         self.action_panel.pack(side='bottom',fill='x')
         controls = ttk.Frame(self.action_panel)
@@ -133,6 +132,7 @@ class ReplayTrainingWindow:
         def toolbar_button(parent,text=None,command=None,**kwargs):
             if text is not None:
                 kwargs['text']=text
+            kwargs.setdefault('width',-1)
             return ttk.Button(parent,command=command,style='ReplayToolbar.TButton',**kwargs)
         def toolbar_menu(parent,text,items):
             button=ttk.Menubutton(parent,text=text,style='ReplayToolbar.TMenubutton')
@@ -141,34 +141,52 @@ class ReplayTrainingWindow:
                 menu.add_command(label=label,command=command)
             button.configure(menu=menu)
             return button
+        self.combo = ttk.Combobox(controls,textvariable=self.symbol,state='readonly',width=14)
+        self.combo.pack(side='left')
+        self.combo.bind('<<ComboboxSelected>>',self._on_symbol_selected)
+        self.start_index = ttk.Entry(controls,width=11)
+        self.start_index.insert(0,'2026-01-01')
+        self.start_index.pack(side='left')
+        self.start_index.bind('<Return>',self._seek_from_entry)
+        toolbar_button(controls,'定位',self.seek,width=4).pack(side='left')
+        toolbar_button(controls,'选日期',self.choose_start_date,width=5).pack(side='left')
+        toolbar_button(controls,'随机',self.random_start_date,width=4).pack(side='left')
+        toolbar_button(controls,'参数',self.configure).pack(side='left')
         back_button=toolbar_button(controls,'← 回退',lambda:self.move(-1))
-        back_button.pack(side='left',padx=1)
         forward_button=toolbar_button(controls,'前进 →',lambda:self.move(1))
-        forward_button.pack(side='left',padx=1)
         back_button.bind('<Double-Button-1>',lambda event:self._double_step(-1))
         forward_button.bind('<Double-Button-1>',lambda event:self._double_step(1))
-        toolbar_button(controls,'空格 播放/暂停',self.play).pack(side='left',padx=1)
-        scan_button=ttk.Menubutton(controls,text='扫描',style='ReplayToolbar.TMenubutton')
-        self.scan_menu=tk.Menu(scan_button,tearoff=False)
-        scan_button.configure(menu=self.scan_menu)
-        scan_button.pack(side='left',padx=1)
-        self._refresh_scan_menu()
-        ttk.Separator(controls,orient='vertical').pack(side='left',fill='y',padx=4,pady=2)
-        for text,command in [('8 快捷多',lambda:self.open('long')),('9 快捷空',lambda:self.open('short'))]:
-            toolbar_button(controls,text,command).pack(side='left',padx=1)
-        toolbar_menu(controls,'交易管理',[
+        toolbar_menu(controls,'交易',[
+            ('8 快捷多',lambda:self.open('long')),('9 快捷空',lambda:self.open('short')),
             ('手动平仓',self.close),('修改 SL/TP',self.modify),('撤销待成交',self.cancel_pending),
+            ('撤销上一笔',self.undo_last_trade),
             ('交易 / 统计',self.show_trades),
-        ]).pack(side='left',padx=1)
+        ]).pack(side='left')
         self.reason_button=toolbar_button(controls,textvariable=self.reason_text,command=self.reasons)
-        self.reason_button.pack(side='left',padx=1)
-        ttk.Label(controls,text='备注').pack(side='left',padx=(4,1))
-        self.note = ttk.Entry(controls,width=12)
-        self.note.pack(side='left',padx=2)
-        ttk.Separator(controls,orient='vertical').pack(side='left',fill='y',padx=4,pady=2)
+        self.reason_button.pack(side='left')
+        ttk.Label(controls,text='备注').pack(side='left',padx=(2,1))
+        self.note = ttk.Entry(controls,width=5)
+        self.note.pack(side='left',padx=(0,3))
         for text,mode in [('画线','line'),('RR多','rr_long'),('RR空','rr_short')]:
-            toolbar_button(controls,text,lambda m=mode:self.set_drawing(m)).pack(side='left',padx=1)
-        toolbar_button(controls,text='确认RR开仓',command=self.confirm_rr).pack(side='left',padx=1)
+            toolbar_button(controls,text,lambda m=mode:self.set_drawing(m)).pack(side='left')
+        toolbar_button(controls,text='确认RR开仓',command=self.confirm_rr).pack(side='left')
+        toolbar_button(controls,'空格 播放/暂停',self.play).pack(side='left')
+        speed_button=ttk.Menubutton(controls,style='ReplayToolbar.TMenubutton',width=1)
+        self.speed_menu=tk.Menu(speed_button,tearoff=False)
+        self.scan_menu=self.speed_menu
+        self.speed_var=tk.IntVar(self.win,value=int(self.settings.get('speed_ms',500)))
+        self._refresh_scan_menu()
+        self.speed_menu.add_separator()
+        for milliseconds in (10,50,100,250,500,1000,2000):
+            self.speed_menu.add_radiobutton(label=f'{milliseconds} ms',variable=self.speed_var,
+                                            value=milliseconds,
+                                            columnbreak=milliseconds==10,
+                                            command=lambda value=milliseconds:self.set_playback_speed(value))
+        speed_button.configure(menu=self.speed_menu)
+        speed_button.pack(side='left')
+        self.speed_button=speed_button
+        back_button.pack(side='left')
+        forward_button.pack(side='left')
         ttk.Separator(self.action_panel).pack(fill='x',pady=(2,1))
         ttk.Label(self.action_panel,textvariable=self.position_text,font=('Microsoft YaHei UI',9)).pack(fill='x')
         ttk.Label(self.action_panel,textvariable=self.context_text,wraplength=1000,font=('Microsoft YaHei UI',9)).pack(fill='x')
@@ -219,6 +237,8 @@ class ReplayTrainingWindow:
         self.pause()
         try:
             symbol = self.symbol.get()
+            if symbol == self.loaded_symbol and self.session is not None:
+                return
             bars = load_bars(self.db,symbol)
             if not bars:
                 raise ValueError('该品种没有已确认的本地1H数据；不会联网补取')
@@ -236,6 +256,9 @@ class ReplayTrainingWindow:
         except Exception as exc:
             self._warn('复盘加载失败（未覆盖存档）',exc)
 
+    def _on_symbol_selected(self,event=None):
+        self.load()
+
     def persist(self):
         if self.session and self.path:
             save_state(self.path,{**self.session.state(),'symbol':self.loaded_symbol,'lines':self.lines})
@@ -243,12 +266,24 @@ class ReplayTrainingWindow:
     def save_preferences(self):
         save_state(self.preferences_path,{'settings':self.settings,'library':self.library,'selected':self.selected})
 
+    def _sync_speed_menu(self):
+        self.speed_var.set(int(self.settings.get('speed_ms',250)))
+
+    def set_playback_speed(self,milliseconds):
+        self.settings['speed_ms']=milliseconds
+        self._sync_speed_menu()
+        try:
+            self.save_preferences()
+        except OSError as exc:
+            self._warn('播放速度保存失败',exc)
+
     def configure(self):
         self.pause()
         result = edit_settings(self.win,self.settings)
         if result is not None:
             self.settings = result
             self._refresh_scan_menu()
+            self._sync_speed_menu()
             try:
                 self.save_preferences()
             except OSError as exc:
@@ -265,12 +300,18 @@ class ReplayTrainingWindow:
         menu=getattr(self,'scan_menu',None)
         if menu is None:
             return
-        menu.delete(0,'end')
+        end=menu.index('end')
+        separator=next((i for i in range(end+1) if menu.type(i)=='separator'),None) if end is not None else None
+        scan_end=separator if separator is not None else (end+1 if end is not None else 0)
+        for _ in range(scan_end):
+            menu.delete(0)
+        insert_at=0
         for slot,key in zip((21,55,114,233),'2345'):
             period=self._ema_period(slot)
-            menu.add_command(label=f'触及 EMA{period}（快捷键{key}）',
-                             command=lambda slot=slot:self.scan('ema',self._ema_period(slot)))
-        menu.add_command(label='形态（快捷键6）',command=lambda:self.scan('pattern'))
+            menu.insert_command(insert_at,label=f'触及 EMA{period}（快捷键{key}）',
+                                command=lambda slot=slot:self.scan('ema',self._ema_period(slot)))
+            insert_at+=1
+        menu.insert_command(insert_at,label='形态（快捷键6）',command=lambda:self.scan('pattern'))
 
     def reasons(self):
         popup=getattr(self,'_reason_popup',None)
@@ -401,6 +442,33 @@ class ReplayTrainingWindow:
         reward=(target-entry if side=='long' else entry-target)-fee*(entry+target)
         return max(1e-9,reward/risk) if risk>0 else float(self.settings.get('rr',2))
 
+    def _rr_summary(self, plan, trade):
+        entry, stop, target = (plan[level] for level in ('entry', 'stop', 'target'))
+        risk = abs(entry - stop)
+        if trade and trade.status == 'open':
+            qty = trade.qty
+            fee_rate = float(trade.params.get('fee_rate', 0))
+            entry_fee = trade.fees
+        elif risk:
+            qty = 100.0 / risk
+            settings = trade.params if trade else self.settings
+            fee_rate = float(settings.get('fee_rate', .0005))
+            entry_fee = entry * qty * fee_rate
+        else:
+            return ''
+
+        direction = 1 if plan['side'] == 'long' else -1
+        stop_net = direction * (stop - entry) * qty - entry_fee - stop * qty * fee_rate
+        summary = f'按价成交 · 止损 {stop_net:+.2f} U'
+        if target is None:
+            return f'{summary} · 动态止盈'
+        target_net = direction * (target - entry) * qty - entry_fee - target * qty * fee_rate
+        if trade is None and self.settings.get('dynamic_stop_enabled', False):
+            return f'{summary} · 参考目标 {target_net:+.2f} U · 动态止盈'
+        if stop_net < 0 < target_net:
+            return f'{summary} · 止盈 {target_net:+.2f} U · 净盈亏比 {target_net / -stop_net:.2f}'
+        return f'{summary} · 止盈 {target_net:+.2f} U'
+
     def open(self,side,stop=None,source=None):
         self.pause()
         if not self.session:
@@ -474,6 +542,38 @@ class ReplayTrainingWindow:
             self.session.cancel_pending()
             self.persist()
             self.update_view()
+
+    def undo_last_trade(self):
+        self.pause()
+        if not self.session or not self.session.trades:
+            self.status.set('当前回放位置没有可撤销的模拟交易。')
+            return False
+        trade=self.session.trades[-1]
+        if not messagebox.askyesno(
+            '撤销上一笔模拟交易',
+            f'撤销模拟交易 #{trade.id}（包括开仓、平仓和期间的保护价修改），保留当前回放位置？',
+            parent=self.win,
+        ):
+            return False
+        return self.save_trade_change(self.session.undo_last_trade, f'已撤销模拟交易 #{trade.id}')
+
+    def save_trade_change(self, change, success_message, parent=None):
+        self.pause()
+        session = self.session
+        previous_events = session.events
+        try:
+            if not change():
+                self.status.set('当前回放位置没有找到这笔模拟交易。')
+                return False
+            self.persist()
+        except Exception as exc:
+            session.events = previous_events
+            session._rebuild()
+            messagebox.showwarning('交易记录保存失败', str(exc), parent=parent or self.win)
+            return False
+        self.update_view()
+        self.status.set(success_message)
+        return True
 
     def move(self,n):
         self.pause()
@@ -597,7 +697,7 @@ class ReplayTrainingWindow:
                 if self.session.cursor >= len(self.bars)-1:
                     self.pause()
                 else:
-                    interval=max(50,int(self.settings.get('speed_ms',500)))
+                    interval=max(10,int(self.settings.get('speed_ms',500)))
                     elapsed=int((time.perf_counter()-started)*1000)
                     self._job = self.win.after(max(10,interval-elapsed),tick)
             except Exception as exc:
@@ -709,9 +809,11 @@ class ReplayTrainingWindow:
         entry_price=t.params.get('limit_entry',t.entry) if t and t.status=='pending' else t.entry if t else None
         target_label=f'TP {t.target:.8g}' if t and t.target is not None else '动态止盈'
         self.position_text.set(f'模拟#{t.id} {t.side} · {t.status} · {"挂单价" if t.status=="pending" else "入场"}{entry_price:.8g} SL {t.stop:.8g} {target_label} 数量{t.qty:.6g}' if t else '无模拟持仓 / 待成交')
-        gaps = sum(b.ts-a.ts != HOUR for a,b in zip(self.bars[:i],self.bars[1:i+1]))
+        self._prepare_chart_history()
+        gaps = bisect_right(self._gap_indices, i)
+        closed_count = sum(trade.status == 'closed' for trade in self.session.trades)
         self.status.set(f'{self.loaded_symbol} · 北京时间{stamp(self.bars[i].ts)}开盘小时已收盘 · {i+1}/{len(self.bars)}根 · '
-                        f'缺口{gaps}处 · EMA233{"已预热" if i >= 232 else "预热不足"} · 已平仓{self.session.stats()["count"]}笔 · 仅本地模拟')
+                        f'缺口{gaps}处 · EMA233{"已预热" if i >= 232 else "预热不足"} · 已平仓{closed_count}笔 · 仅本地模拟')
         if render:
             self.draw()
 
@@ -962,6 +1064,45 @@ class ReplayTrainingWindow:
             self._custom_ema_cache[period]=ema([bar.close for bar in self.bars],period)
         return self._custom_ema_cache[period]
 
+    def _prepare_chart_history(self):
+        if getattr(self, '_chart_history_bars', None) is self.bars:
+            return
+        self._chart_history_bars = self.bars
+        self._gap_indices = [i for i in range(1, len(self.bars))
+                             if self.bars[i].ts - self.bars[i-1].ts != HOUR]
+        self._aggregated_chart_bars = {}
+        self._aggregated_chart_ema = {}
+
+    def _visible_timeframe(self, timeframe, end, count, periods):
+        if timeframe not in self._aggregated_chart_bars:
+            self._aggregated_chart_bars[timeframe] = aggregate_bars(self.bars, timeframe)
+        source = self._aggregated_chart_bars[timeframe]
+        cached_periods, all_ema = self._aggregated_chart_ema.get(timeframe, ((), {}))
+        if cached_periods != periods:
+            closes = [bar.close for bar in source]
+            all_ema = {period: ema(closes, period) for period in set(periods)}
+            self._aggregated_chart_ema[timeframe] = (periods, all_ema)
+
+        bucket = bucket_start(self.bars[end-1].ts, timeframe)
+        last = bisect_left(source, bucket, key=lambda bar: bar.ts)
+        start = max(0, last + 1 - count)
+        data = source[start:last+1]
+        series = {period: values[start:last+1] for period, values in all_ema.items()}
+        if end < len(self.bars) and bucket_start(self.bars[end].ts, timeframe) == bucket:
+            # Replace the final bucket with the hours visible at the replay cursor.
+            hour_start = bisect_left(self.bars, bucket, hi=end, key=lambda bar: bar.ts)
+            data[-1] = aggregate_bars(self.bars[hour_start:end], timeframe)[0]
+            for period, values in series.items():
+                if last + 1 < period:
+                    continue
+                if last + 1 == period:
+                    closes = [bar.close for bar in source[:last]] + [data[-1].close]
+                    values[-1] = ema(closes, period)[-1]
+                else:
+                    alpha = 2 / (period + 1)
+                    values[-1] = alpha * data[-1].close + (1-alpha) * all_ema[period][last-1]
+        return data, series
+
     def _draw_ema_legend(self,canvas):
         for index,slot in enumerate((21,55,114,233)):
             x=12+index*106
@@ -983,31 +1124,23 @@ class ReplayTrainingWindow:
                 if tf==(self.maximized_chart or '1W'):
                     self._draw_ema_legend(canvas)
             return
-        prefix = self.bars[:self.session.cursor+1]
-        main_end = max(1,len(prefix)-self.pan)
+        self._prepare_chart_history()
+        main_end = max(1,self.session.cursor+1-self.pan)
         self.geometry = {}
         for tf,canvas in self.chart_canvases.items():
             canvas.delete('all')
             if self.maximized_chart and tf!=self.maximized_chart:
                 continue
             w,h=max(480,canvas.winfo_width()),max(220,canvas.winfo_height())
-            source=prefix[:main_end] if tf == '1H' else aggregate_bars(prefix[:main_end],tf)
             count=self.view_count if tf == '1H' else min(250,max(30,self.view_count))
-            data=source[-count:]
-            if not data:
-                continue
             ema_slots=(21,55,114,233)
             periods=tuple(int(self.settings.get(f'ema{slot}_period',slot)) for slot in ema_slots)
             if tf == '1H':
-                series={period:self._display_ema_1h(period) for period in set(periods)}
+                offset = max(0, main_end-count)
+                data = self.bars[offset:main_end]
+                series = {period: self._display_ema_1h(period)[offset:main_end] for period in set(periods)}
             else:
-                cache_key=(tf,len(source),source[-1].ts,periods)
-                cached=getattr(self,'_timeframe_ema_cache',{}).get(cache_key)
-                if cached is None:
-                    cached={p:ema([bar.close for bar in source],p) for p in periods}
-                    self._timeframe_ema_cache={cache_key:cached}
-                series=cached
-            offset=len(source)-len(data)
+                data, series = self._visible_timeframe(tf, main_end, count, periods)
             values=[bar.low for bar in data]+[bar.high for bar in data]
             active_trade=self.session.open_trade
             pending_trade=self.session.pending_trade
@@ -1015,7 +1148,6 @@ class ReplayTrainingWindow:
             if rr_visible is None and pending_trade and pending_trade.params.get('entry_mode')=='limit':
                 pending_entry=float(pending_trade.params['limit_entry'])
                 pending_risk=abs(pending_entry-pending_trade.stop)
-                sign=1 if pending_trade.side=='long' else -1
                 rr_visible={'entry':pending_entry,'stop':pending_trade.stop,
                             'target':None if pending_trade.params.get('dynamic_stop_enabled',False) else fixed_rr_target(
                                 pending_entry,pending_risk,pending_trade.side,pending_trade.params['rr'],
@@ -1027,7 +1159,7 @@ class ReplayTrainingWindow:
                 values.append(active_trade.entry)
             for slot_id,period in zip(ema_slots,periods):
                 if self.settings.get(f'ema{slot_id}_visible',True):
-                    values.extend(v for v in series[period][offset:len(source)] if v is not None)
+                    values.extend(v for v in series[period] if v is not None)
             lo,hi=min(values),max(values)
             pad=max((hi-lo)*.05,hi*.0001)
             lo,hi=lo-pad,hi+pad
@@ -1058,7 +1190,7 @@ class ReplayTrainingWindow:
                     continue
                 coords=[]
                 for j in range(len(data)):
-                    value=series[period][offset+j]
+                    value=series[period][j]
                     if value is not None:
                         coords.extend((left+(j+.5)*slot,y(value)))
                 if len(coords)>=4:
@@ -1079,23 +1211,26 @@ class ReplayTrainingWindow:
                     a,b=line['points']
                     if data[0].ts<=a[0]<=data[-1].ts and data[0].ts<=b[0]<=data[-1].ts:
                         canvas.create_line(x_at(a[0]),y(a[1]),x_at(b[0]),y(b[1]),fill='#a1c5ff',width=2)
-            active=self.session.open_trade
+            active=active_trade
             rr=rr_visible
             if active:
-                rr={'entry':active.entry,'stop':active.stop,'target':active.target}
+                rr={'entry':active.entry,'stop':active.stop,'target':active.target,'side':active.side}
             if rr:
-                x0=max(left,right-slot*15)
+                x0=candle_right+4
                 for level,color in [('stop','#6e333f'),('target','#235849')]:
                     if rr[level] is None:
                         continue
                     y0,y1=sorted((y(rr['entry']),y(rr[level])))
                     if y0<bottom and y1>top:
                         canvas.create_rectangle(x0,max(top,y0),right,min(bottom,y1),fill=color,stipple='gray50',outline='')
-                for level,color in [('entry','#70a8ff'),('stop','#ff7b7b'),('target','#62d69b')]:
+                for level,color,guide in [('entry','#70a8ff','#3a4c66'),
+                                          ('stop','#ff7b7b','#654548'),
+                                          ('target','#62d69b','#365649')]:
                     if rr[level] is None:
                         continue
                     yy=y(rr[level])
                     if top<=yy<=bottom:
+                        canvas.create_line(left,yy,x0,yy,fill=guide,dash=(3,5),tags=('rr_guide',level))
                         canvas.create_line(x0,yy,right,yy,fill=color,dash=(4,3))
                         canvas.create_text(x0,yy,anchor='sw',text=f'{level} {rr[level]:.6g}',fill=color)
                         if active is None and self.rr_draft is not None and level in ('entry','stop','target'):
@@ -1103,14 +1238,18 @@ class ReplayTrainingWindow:
                             handle_x=(candle_right+right)/2
                             canvas.create_oval(handle_x-12,yy-12,handle_x+12,yy+12,fill=handle_color,outline='#f3f6fa',width=2,tags=(f'rr_handle_{level}',))
                             canvas.create_text(handle_x,yy,text='↕',fill='#17212b',font=('TkDefaultFont',11,'bold'),tags=(f'rr_handle_{level}',))
-                risk=abs(rr['entry']-rr['stop'])
-                ratio=abs(rr['target']-rr['entry'])/risk if risk and rr['target'] is not None else None
-                canvas.create_text(left+150,top+3,anchor='nw',text=f'风险 {risk:.5g} · {f"RR {ratio:.3g}" if ratio is not None else "动态止盈"}',fill='#dce7f8')
+                trade = active if active else pending_trade if rr_visible is not self.rr_draft else None
+                canvas.create_text(left,top+3,anchor='nw',text=self._rr_summary(rr,trade),
+                                   fill='#dce7f8',width=right-left,tags=('rr_summary',))
+            note_boxes = []
             for t in self.session.trades:
+                if not (offset <= t.entry_i < main_end or
+                        t.exit_i is not None and offset <= t.exit_i < main_end):
+                    continue
                 entry_label='开多' if t.side=='long' else '开空'
                 entry_color='#64b5f6' if t.side=='long' else '#ba68c8'
                 direction='做多' if t.side=='long' else '做空'
-                entry_ts=t.entry_ts or (source[t.entry_i].ts if 0<=t.entry_i<len(source) else None)
+                entry_ts=t.entry_ts or (self.bars[t.entry_i].ts if 0<=t.entry_i<main_end else None)
                 entry_lines=[f'模拟交易 #{t.id} · {entry_label}',f'方向：{direction}']
                 if entry_ts is not None:
                     entry_lines.append(f'开仓时间：{stamp(entry_ts)}')
@@ -1125,13 +1264,16 @@ class ReplayTrainingWindow:
                 entry_detail_tag=f'trade_detail_{t.id}_entry'
                 self._trade_marker_details[entry_detail_tag]='\n'.join(entry_lines)
                 markers=[(t.entry_i,t.entry,entry_label,entry_color,entry_detail_tag)]
+                if t.note and offset <= t.entry_i < main_end:
+                    x = left+(t.entry_i-offset+.5)*slot
+                    note_boxes.append((x, y(t.entry), t.note, entry_detail_tag))
                 if t.exit_i is not None and t.exit is not None:
                     gross=(t.exit-t.entry)*(1 if t.side=='long' else -1)*t.qty
                     net_pnl=gross-t.fees
                     exit_color='#4dd0e1' if net_pnl>0 else '#ffb74d' if net_pnl<0 else '#b0bec5'
                     outcome='盈利' if net_pnl>0 else '亏损' if net_pnl<0 else '保本'
                     r_multiple=t.r_multiple()
-                    exit_ts=t.exit_ts or (source[t.exit_i].ts+HOUR if 0<=t.exit_i<len(source) else None)
+                    exit_ts=t.exit_ts or (self.bars[t.exit_i].ts+HOUR if 0<=t.exit_i<main_end else None)
                     exit_condition=t.reason or '未记录'
                     if 'TP' in exit_condition and not t.params.get('dynamic_stop_enabled',False):
                         rr_value=float(t.params.get('rr',2))
@@ -1151,7 +1293,7 @@ class ReplayTrainingWindow:
                     self._trade_marker_details[exit_detail_tag]='\n'.join(exit_lines)
                     markers.append((t.exit_i,t.exit,'平',exit_color,exit_detail_tag))
                 for index,price,label,color,detail_tag in markers:
-                    if index is not None and index>=offset and index<len(source) and price is not None:
+                    if index is not None and offset<=index<main_end and price is not None:
                         x=left+(index-offset+.5)*slot
                         point_y=y(price)
                         label_y=max(top+16,min(bottom-16,point_y-24))
@@ -1160,6 +1302,26 @@ class ReplayTrainingWindow:
                         canvas.create_oval(x-3,point_y-3,x+3,point_y+3,fill=color,outline='',tags=marker_tags)
                         canvas.create_rectangle(x-13,label_y-13,x+13,label_y+13,fill='#152434',outline=color,width=2,tags=marker_tags)
                         canvas.create_text(x,label_y,text=label,fill=color,font=('Microsoft YaHei UI',13,'bold'),tags=marker_tags)
+            for x, point_y, note, detail_tag in note_boxes:
+                self._draw_trade_note(canvas, x, point_y, note, detail_tag, left, candle_right, top, bottom)
+            canvas.tag_raise('trade_marker')
+
+    def _draw_trade_note(self, canvas, x, point_y, note, detail_tag, left, right, top, bottom):
+        preview = ' '.join(note.split())
+        if not preview:
+            return
+        if len(preview) > 32:
+            preview = preview[:32] + '…'
+        tags = ('trade_note', detail_tag)
+        label = canvas.create_text(x+8, point_y+8, anchor='nw', text=f'备注：{preview}',
+                                   fill='#f2dba5', width=176, font=('Microsoft YaHei UI',9), tags=tags)
+        x0, y0, x1, y1 = canvas.bbox(label)
+        dx = max(left+4-x0, min(0, right-4-x1))
+        dy = max(top+3-y0, min(0, bottom-3-y1))
+        canvas.move(label, dx, dy)
+        x0, y0, x1, y1 = canvas.bbox(label)
+        background = canvas.create_rectangle(x0-4, y0-2, x1+4, y1+2, fill='#25242b', outline='#826f4f', tags=tags)
+        canvas.tag_lower(background, label)
 
     def toggle_chart(self,timeframe):
         self.maximized_chart=None if self.maximized_chart==timeframe else timeframe

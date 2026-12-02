@@ -33,6 +33,22 @@ class TimeframeAcceptance(unittest.TestCase):
         self.assertEqual(bucket_start(BASE,'1W'),BASE)
         self.assertEqual(bucket_start(BASE-1,'1W'),BASE-168*HOUR)
 
+    def test_cached_chart_matches_visible_prefix_across_buckets(self):
+        from okx_quant.replay_training_ui import ReplayTrainingWindow
+
+        window = ReplayTrainingWindow.__new__(ReplayTrainingWindow)
+        window.bars = [bar(i, o=100+i, h=102+i, l=98+i, c=101+i) for i in range(350) if i != 170]
+        window._prepare_chart_history()
+        periods = (1, 2, 3, 5)
+        for tf in ('4H', '1D', '1W'):
+            for end in (1, 6, 19, 23, 24, 25, 167, 168, 169, 170, 334, 345, len(window.bars), 18):
+                with self.subTest(timeframe=tf, end=end):
+                    expected = aggregate_bars(window.bars[:end], tf)
+                    visible, averages = window._visible_timeframe(tf, end, 5, periods)
+                    self.assertEqual(visible, expected[-5:])
+                    for period in periods:
+                        self.assertEqual(averages[period], ema([b.close for b in expected], period)[-5:])
+
     def test_weekly_is_partial_until_last_hour(self):
         bars = [bar(i,c=100+i) for i in range(168)]
         self.assertFalse(aggregate_bars(bars[:167],'1W')[0].confirmed)
@@ -206,6 +222,19 @@ class ExecutionAcceptance(unittest.TestCase):
         s.advance(2)
         self.assertEqual(asdict(s.trades[0]),final)
         self.assertEqual(len(s.trades),1)
+
+    def test_recent_rewind_matches_full_replay_with_limit_fill_and_exit(self):
+        bars = [bar(i, h=101, l=99) for i in range(200)]
+        bars[95] = bar(95, h=101, l=97)
+        bars[97] = bar(97, h=120, l=99)
+        s = session(bars)
+        s.advance(88)
+        s.open('long', 95, entry_mode='limit', entry=98, risk_cash=100)
+        s.advance(11)
+        for step in [-1] * 12 + [1] * 12 + [-70, 70]:
+            s.advance(step)
+            fresh = ReplaySession(bars, s.state())
+            self.assertEqual([asdict(t) for t in s.trades], [asdict(t) for t in fresh.trades])
 
     def test_rewind_before_entry_hides_trade_replay_once(self):
         s = session()

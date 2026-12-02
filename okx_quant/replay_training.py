@@ -7,6 +7,7 @@ import math
 import os
 import sqlite3
 import tempfile
+from bisect import bisect_left
 from contextlib import closing
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -16,6 +17,7 @@ from urllib.parse import quote
 HOUR = 3_600_000
 CHINA = timezone(timedelta(hours=8))
 RULE_VERSION = '1h-training-1'
+REWIND_CACHE_BARS = 64
 
 
 @dataclass
@@ -146,8 +148,7 @@ def context(bars,i,*,flat_pct=.01,gentle_pct=.05,steep_pct=.15,lookback=5,series
         return {}
     if not 0 <= flat_pct <= gentle_pct <= steep_pct or lookback < 1:
         raise ValueError('斜率参数无效')
-    visible = bars[:i+1]
-    series = series or {p:ema([b.close for b in visible],p) for p in (21,55,114,233)}
+    series = series or {p:ema([b.close for b in bars[:i+1]],p) for p in (21,55,114,233)}
     e = {str(p):series[p][i] for p in (21,55,114,233)}
     e233 = e['233']
     side,slope,slope_name,confirmation = '预热不足',None,'预热不足',0
@@ -171,12 +172,17 @@ def context(bars,i,*,flat_pct=.01,gentle_pct=.05,steep_pct=.15,lookback=5,series
             if (series[114][j] >= series[233][j]) != bullish:
                 break
             duration += 1
+    timeframes = {}
+    if include_timeframes:
+        for tf in ('4H', '1D', '1W'):
+            start = bisect_left(bars, bucket_start(bars[i].ts, tf), hi=i, key=lambda bar: bar.ts)
+            timeframes[tf] = asdict(aggregate_bars(bars[start:i+1], tf)[0])
     return {'ema':e,'side233':side,'slope233':slope_name,'slope_pct':slope,
             'confirmation':confirmation,'cross':cross,'cross_hours':duration,
             'distance233_pct':(bars[i].close/e233-1)*100 if e233 else None,
             'spread_pct':(max(e.values())-min(e.values()))/bars[i].close*100 if all(v is not None for v in e.values()) else None,
             'patterns':patterns(bars,i),'month':datetime.fromtimestamp(bars[i].ts/1000,CHINA).strftime('%Y-%m'),
-            'timeframes':{tf:asdict(aggregate_bars(visible,tf)[-1]) for tf in ('4H','1D','1W')} if include_timeframes else {}}
+            'timeframes':timeframes}
 
 
 @dataclass
@@ -412,8 +418,23 @@ class ReplaySession:
             pending.status = 'cancelled'
             pending.reason = '手动撤销待成交'
 
+    @staticmethod
+    def _copy_trade_state(trades):
+        snapshot = list(trades)
+        # Only the last trade can still be changed by replay.
+        if snapshot and snapshot[-1].status in ('open', 'pending'):
+            snapshot[-1] = copy.copy(snapshot[-1])
+        return snapshot
+
+    def _remember_trade_state(self, index):
+        self._recent_trades.pop(index, None)
+        self._recent_trades[index] = self._copy_trade_state(self.trades)
+        if len(self._recent_trades) > REWIND_CACHE_BARS:
+            del self._recent_trades[next(iter(self._recent_trades))]
+
     def _rebuild(self):
         self.trades = []
+        self._recent_trades = {}
         by_index = {}
         for e in self.events:
             if e['i'] <= self.cursor:
@@ -423,12 +444,17 @@ class ReplaySession:
                 self._market(i)
                 for e in by_index.get(i,[]):
                     self._apply(e)
+                if i >= self.cursor - REWIND_CACHE_BARS + 1:
+                    self._remember_trade_state(i)
 
     def advance(self,step=1):
         dest = min(max(0,self.cursor+int(step)),max(0,len(self.bars)-1))
         if dest < self.cursor:
             self.cursor = dest
-            self._rebuild()
+            if dest in self._recent_trades:
+                self.trades = self._copy_trade_state(self._recent_trades[dest])
+            else:
+                self._rebuild()
             return None
         closed = None
         for i in range(self.cursor+1,dest+1):
@@ -437,6 +463,8 @@ class ReplaySession:
             for e in self.events:
                 if e['i'] == i:
                     self._apply(e)
+            if self.events and i >= dest - REWIND_CACHE_BARS + 1:
+                self._remember_trade_state(i)
         return closed
 
     def open(self,side,stop,rr=2.,qty=1.,*,entry_mode='close',entry=None,tags=None,note='',params=None,source=None,risk_cash=None):
@@ -488,6 +516,36 @@ class ReplaySession:
     def cancel_pending(self):
         if self.pending_trade:
             self._event('cancel',{})
+
+    def _trade_open_index(self, trade_id):
+        return next((i for i, event in enumerate(self.events)
+                     if event['kind'] == 'open' and event['payload']['id'] == trade_id), None)
+
+    def set_trade_note(self, trade_id, note):
+        index = self._trade_open_index(trade_id)
+        if index is None or not any(trade.id == trade_id for trade in self.trades):
+            return False
+        event = self.events[index]
+        updated = {**event, 'payload': {**event['payload'], 'note': note}}
+        self.events = self.events[:index] + [updated] + self.events[index+1:]
+        self._rebuild()
+        return True
+
+    def delete_trade(self, trade_id):
+        trade = next((trade for trade in self.trades if trade.id == trade_id), None)
+        start = self._trade_open_index(trade_id)
+        if trade is None or start is None:
+            return None
+        # Only one order or position is active. Its actions end at the next opening.
+        end = next((i for i in range(start+1,len(self.events))
+                    if self.events[i]['kind']=='open'),len(self.events))
+        self.events = self.events[:start] + self.events[end:]
+        self._rebuild()
+        return trade
+
+    def undo_last_trade(self):
+        if self.trades:
+            return self.delete_trade(self.trades[-1].id)
 
     def stats(self):
         return trade_stats(self.trades)

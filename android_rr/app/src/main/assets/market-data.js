@@ -1,0 +1,186 @@
+(() => {
+  'use strict';
+
+  const aliases = {
+    BTC: ['比特币', 'bitcoin'], ETH: ['以太坊', 'ethereum'], SOL: ['索拉纳', 'solana'],
+    XRP: ['瑞波币', '瑞波', 'ripple'], BNB: ['币安币', 'binance coin'], DOGE: ['狗狗币', 'dogecoin'],
+    ADA: ['艾达币', 'cardano'], TRX: ['波场', 'tron'], LINK: ['链克', 'chainlink'], LTC: ['莱特币', 'litecoin'],
+    AAPL: ['苹果', '苹果公司', 'apple'], AMZN: ['亚马逊', 'amazon'], GOOGL: ['谷歌', 'google', 'alphabet'],
+    GOOG: ['谷歌', 'google', 'alphabet'], MSFT: ['微软', 'microsoft'], NVDA: ['英伟达', 'nvidia'],
+    TSLA: ['特斯拉', 'tesla'], META: ['脸书', 'meta', 'facebook'], COIN: ['coinbase'],
+    MSTR: ['微策略', 'microstrategy', 'strategy'], PLTR: ['帕兰提尔', 'palantir'], NFLX: ['奈飞', 'netflix'],
+    ORCL: ['甲骨文', 'oracle'], AMD: ['超威', 'amd'], INTC: ['英特尔', 'intel'], DIS: ['迪士尼', 'disney'],
+    BA: ['波音', 'boeing'], JPM: ['摩根大通', 'jpmorgan'], BABA: ['阿里巴巴', 'alibaba'],
+    PDD: ['拼多多', 'pinduoduo'], TSM: ['台积电', 'tsmc'], NIO: ['蔚来', 'nio'],
+    XOM: ['埃克森美孚', 'exxon'], WMT: ['沃尔玛', 'walmart'], COST: ['好市多', 'costco'],
+    CRM: ['赛富时', 'salesforce'], QCOM: ['高通', 'qualcomm'], AVGO: ['博通', 'broadcom'],
+    ABBV: ['艾伯维', 'abbvie'], LLY: ['礼来', 'lilly']
+  };
+  const stockCodes = new Set([
+    'AAPL', 'AMZN', 'GOOGL', 'GOOG', 'MSFT', 'NVDA', 'TSLA', 'META', 'COIN', 'MSTR', 'PLTR', 'NFLX',
+    'ORCL', 'AMD', 'INTC', 'DIS', 'BA', 'JPM', 'BABA', 'PDD', 'TSM', 'NIO', 'XOM', 'WMT', 'COST',
+    'CRM', 'QCOM', 'AVGO', 'ABBV', 'LLY'
+  ]);
+
+  async function request(path, params, signal) {
+    const query = new URLSearchParams(params);
+    const response = await fetch(`${path}?${query}`, { cache: 'no-store', signal });
+    if (!response.ok) throw new Error(`行情服务 HTTP ${response.status}`);
+    const payload = await response.json();
+    if (payload.code !== '0' || !Array.isArray(payload.data)) {
+      throw new Error(payload.msg || 'OKX 公共行情返回异常');
+    }
+    return payload.data;
+  }
+
+  function turnover(ticker) {
+    if (!ticker) return 0;
+    const quoteVolume = Number(ticker.volCcyQuote24h);
+    if (Number.isFinite(quoteVolume) && quoteVolume > 0) return quoteVolume;
+    return Number(ticker.volCcy24h || 0) * Number(ticker.last || 0);
+  }
+
+  function percentChange(ticker) {
+    if (!ticker) return null;
+    const last = Number(ticker.last);
+    const open = Number(ticker.open24h);
+    return Number.isFinite(last) && open > 0 ? (last / open - 1) * 100 : 0;
+  }
+
+  function equityCode(instId) {
+    return String(instId).replace(/-?USD_UM_XPERP(?:-\d{6})?$/, '').replace(/-$/, '');
+  }
+
+  function isEquityXperp(instId) {
+    return /^[A-Z0-9]+-?USD_UM_XPERP(?:-\d{6})?$/.test(instId || '');
+  }
+
+  function equityName(instrument, code) {
+    if (instrument.displayName || instrument.name) return instrument.displayName || instrument.name;
+    const names = aliases[code] || [];
+    return names.find(name => /[\u4e00-\u9fff]/.test(name)) ||
+      names.find(name => /^[a-z]/i.test(name))?.replace(/\b\w/g, char => char.toUpperCase()) || code;
+  }
+
+  function catalogRow(instrument, ticker, equity) {
+    const code = equity ? equityCode(instrument.instId) : instrument.instId.split('-')[0];
+    const change = percentChange(ticker);
+    const stockSwap = !equity && isEquityInstrument(instrument);
+    return {
+      instId: instrument.instId,
+      instType: instrument.instType,
+      code,
+      name: equity || stockSwap ? equityName(instrument, code) : (instrument.displayName || instrument.name || code),
+      tickSz: instrument.tickSz || '',
+      turnover: turnover(ticker),
+      change,
+      last: finitePositive(ticker?.last),
+      equity: equity || stockSwap,
+      tradable: !equity && instrument.state === 'live' && instrument.settleCcy === 'USDT' && instrument.ctType === 'linear'
+    };
+  }
+
+  function finitePositive(value) {
+    const number = Number(value);
+    return value !== undefined && value !== null && value !== '' && Number.isFinite(number) && number > 0 ? number : null;
+  }
+
+  function isEquityInstrument(instrument) {
+    if (instrument.instCategory !== undefined && instrument.instCategory !== null && instrument.instCategory !== '') {
+      return String(instrument.instCategory) === '3';
+    }
+    const category = String(instrument.category ?? instrument.instFamily ?? '').toLowerCase();
+    const code = String(instrument.instId || '').split('-')[0].toUpperCase();
+    return stockCodes.has(code) || category === '3' || category.includes('equity') || category.includes('stock') || category.includes('tradfi');
+  }
+
+  async function catalog() {
+    const [swapResult, futureResult] = await Promise.allSettled([
+      Promise.all([
+        request('/api/v5/public/instruments', { instType: 'SWAP' }),
+        request('/api/v5/market/tickers', { instType: 'SWAP' })
+      ]),
+      Promise.all([
+        request('/api/v5/public/instruments', { instType: 'FUTURES' }),
+        request('/api/v5/market/tickers', { instType: 'FUTURES' })
+      ])
+    ]);
+
+    if (swapResult.status === 'rejected') throw swapResult.reason;
+    const [swaps, swapTickers] = swapResult.value;
+    const swapTickerMap = new Map(swapTickers.map(ticker => [ticker.instId, ticker]));
+    const rows = swaps
+      .filter(item => item.state === 'live' && item.settleCcy === 'USDT' && item.ctType === 'linear' && item.instId.endsWith('-USDT-SWAP'))
+      .map(item => {
+        const ticker = swapTickerMap.get(item.instId);
+        return catalogRow(item, ticker, false);
+      });
+
+    if (futureResult.status === 'fulfilled') {
+      const [futures, futureTickers] = futureResult.value;
+      const tickerMap = new Map(futureTickers.map(ticker => [ticker.instId, ticker]));
+      for (const item of futures) {
+        if (item.state !== 'live' || item.ruleType !== 'xperp' || !isEquityXperp(item.instId)) continue;
+        if (!isEquityInstrument(item)) continue;
+        const code = equityCode(item.instId);
+        const ticker = tickerMap.get(item.instId);
+        rows.push(catalogRow(item, ticker, true));
+      }
+    }
+
+    return rows.sort((a, b) => b.turnover - a.turnover);
+  }
+
+  async function chart(instId, instType, tf) {
+    // A 233-period EMA needs substantial prior history to settle. OKX's
+    // candles endpoint allows up to 1440 rows in a single request.
+    const [candleRows, marks, tickers] = await Promise.all([
+      request('/api/v5/market/candles', { instId, bar: tf, limit: '1440' }),
+      request('/api/v5/public/mark-price', { instType, instId }),
+      request('/api/v5/market/ticker', { instId })
+    ]);
+    const ticker = tickers[0] || null;
+    const markValue = finitePositive(marks[0]?.markPx);
+    return {
+      candles: candleRows
+        .filter(row => row[8] === '1')
+        .map(row => ({ ts: Number(row[0]), open: Number(row[1]), high: Number(row[2]), low: Number(row[3]), close: Number(row[4]) }))
+        .reverse(),
+      mark: markValue,
+      last: finitePositive(ticker?.last),
+      change: percentChange(ticker)
+    };
+  }
+
+  function search(rows, query) {
+    const needle = String(query || '').trim().toLocaleLowerCase();
+    if (!needle) return [...rows].sort((a, b) => b.turnover - a.turnover);
+    return rows.filter(row => {
+      const code = String(row.code || '').toLocaleLowerCase();
+      const names = [row.name, ...(aliases[String(row.code || '').toUpperCase()] || [])]
+        .filter(Boolean).map(value => String(value).toLocaleLowerCase());
+      return code.startsWith(needle) || names.some(name => name.startsWith(needle));
+    }).sort((a, b) => b.turnover - a.turnover);
+  }
+
+  async function optionQuotes(instIds, signal) {
+    const families = new Map();
+    for (const id of new Set(instIds)) {
+      const family = id.split('-').slice(0, 2).join('-');
+      if (!families.has(family)) families.set(family, new Set());
+      families.get(family).add(id);
+    }
+
+    const results = await Promise.allSettled([...families].map(async ([instFamily, ids]) => {
+      const rows = ids.size === 1
+        ? await request('/api/v5/market/ticker', { instId: ids.values().next().value }, signal)
+        : await request('/api/v5/market/tickers', { instType: 'OPTION', instFamily }, signal);
+      return rows.filter(row => ids.has(row.instId));
+    }));
+    return new Map(results.flatMap(result => result.status === 'fulfilled'
+      ? result.value.map(row => [row.instId, row])
+      : []));
+  }
+
+  window.RRMarket = { catalog, chart, search, optionQuotes };
+})();

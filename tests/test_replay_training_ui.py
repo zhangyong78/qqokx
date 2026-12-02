@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from okx_quant.replay_training import Bar, CHINA, HOUR, ReplaySession
-from okx_quant.replay_training_ui import ReplayTrainingWindow
+from okx_quant.replay_training_ui import REPLAY_SYMBOLS, ReplayTrainingWindow, _available_replay_symbols
 from okx_quant.replay_training_dialogs import DEFAULT_SETTINGS
 
 
@@ -331,6 +331,9 @@ class ReplayWindowTests(unittest.TestCase):
             '触及 EMA9（快捷键2）','触及 EMA20（快捷键3）',
             '触及 EMA34（快捷键4）','触及 EMA89（快捷键5）',
         ])
+        self.assertIn('10 ms',[self.w.scan_menu.entrycget(i,'label')
+                               for i in range(self.w.scan_menu.index('end')+1)
+                               if self.w.scan_menu.type(i)!='separator'])
         for key,period in (('2',9),('3',20),('4',34),('5',89)):
             with self.subTest(key=key),patch.object(self.w,'scan') as scan:
                 self.w.on_key(SimpleNamespace(widget=self.w.canvas,keysym=key))
@@ -392,11 +395,57 @@ class ReplayWindowTests(unittest.TestCase):
 
     def test_action_controls_fit_a_single_row(self):
         self.w.win.geometry('1050x760+50+50')
+        self.w.reason_text.set('理由（已选20）')
         self.root.update_idletasks()
-        rows={child.winfo_y() for child in self.w.controls.winfo_children()}
-        self.assertEqual(len(rows),1)
-        right=max(child.winfo_x()+child.winfo_width() for child in self.w.controls.winfo_children())
-        self.assertLessEqual(right,self.w.controls.winfo_width())
+        controls = self.w.controls.pack_slaves()
+        self.assertTrue(all(child.winfo_ismapped() for child in controls))
+        self.assertGreaterEqual(self.w.controls.winfo_width(), self.w.controls.winfo_reqwidth())
+        self.assertIs(controls[0], self.w.combo)
+        confirm, play, speed, back, forward = controls[-5:]
+        self.assertEqual(confirm.cget('text'), '确认RR开仓')
+        self.assertIn('播放/暂停', play.cget('text'))
+        self.assertIs(speed, self.w.speed_button)
+        self.assertIn('回退', back.cget('text'))
+        self.assertIn('前进', forward.cget('text'))
+
+    def test_playback_speed_menu_saves_and_restores_selection(self):
+        menu = self.w.speed_menu
+        labels=[menu.entrycget(i,'label') for i in range(menu.index('end')+1)
+                if menu.type(i)=='radiobutton']
+        self.assertIn('10 ms',labels)
+        self.assertIn('50 ms',labels)
+        choice = next(i for i in range(menu.index('end') + 1)
+                      if menu.type(i)=='radiobutton' and int(menu.entrycget(i, 'value')) == 500)
+        menu.invoke(choice)
+        self.assertEqual(self.w.settings['speed_ms'], 500)
+        reopened = ReplayTrainingWindow(self.root, Path(self.temp.name))
+        try:
+            self.assertEqual(reopened.settings['speed_ms'], 500)
+            self.assertEqual(reopened.speed_var.get(), 500)
+        finally:
+            reopened.close_window()
+
+    def test_symbol_selection_reloads_and_scan_is_grouped_with_playback_speed(self):
+        from unittest.mock import patch
+        with patch.object(self.w,'load') as load:
+            self.w._on_symbol_selected()
+            load.assert_called_once_with()
+        children=self.w.controls.pack_slaves()
+        self.assertNotIn('扫描', [child.cget('text') for child in children if 'text' in child.keys()])
+        self.assertIs(children[-3], self.w.speed_button)
+        self.assertIs(self.w.scan_menu,self.w.speed_menu)
+        self.assertEqual(self.w.scan_menu.entrycget('0','label'),'触及 EMA21（快捷键2）')
+        self.assertEqual(self.w.speed_menu.entrycget('4','label'),'形态（快捷键6）')
+        self.assertEqual(self.w.speed_menu.entrycget('6','label'),'10 ms')
+        self.assertEqual(self.w.speed_menu.entrycget('6','columnbreak'),1)
+
+    def test_symbol_list_is_limited_to_requested_local_instruments(self):
+        local_symbols=['OTHER-SWAP', 'SOL-BTC', 'BTC-USDT-SWAP', 'ETH-DVOL']
+        self.assertEqual(
+            _available_replay_symbols(local_symbols),
+            ('BTC-USDT-SWAP', 'SOL-BTC', 'ETH-DVOL'),
+        )
+        self.assertEqual(len(REPLAY_SYMBOLS), 10)
 
     def test_right_margin_allows_price_selection_after_last_candle(self):
         g=self.w.geometry['1H']
@@ -449,6 +498,25 @@ class ReplayWindowTests(unittest.TestCase):
             self.assertEqual(self.w._double_step(1),'break')
         move.assert_called_once_with(9)
 
+    def test_rr_guides_cross_the_candles_and_show_net_exit_amounts(self):
+        self.w.settings.update(dynamic_stop_enabled=False, fee_offset_multiplier=2, rr=2)
+        for side in ('rr_long', 'rr_short'):
+            with self.subTest(side=side):
+                self.w.set_drawing(side)
+                chart = self.w.canvas
+                guides = chart.find_withtag('rr_guide')
+                self.assertEqual(len(guides), 3)
+                geometry = self.w.geometry['1H']
+                for guide in guides:
+                    x1, y1, x2, y2 = chart.coords(guide)
+                    self.assertEqual((x1, y1), (geometry['left'], y2))
+                    self.assertGreaterEqual(x2, geometry['candle_right'])
+                    self.assertTrue(chart.itemcget(guide, 'dash'))
+                summary = chart.itemcget('rr_summary', 'text')
+                self.assertIn('止损 -10', summary)
+                self.assertIn('止盈 +200.00 U', summary)
+                self.assertIn('净盈亏比', summary)
+
     def test_stray_chart_clicks_do_not_replace_automatic_rr_plan(self):
         self.w.set_drawing('rr_long')
         original=dict(self.w.rr_draft)
@@ -479,6 +547,48 @@ class ReplayWindowTests(unittest.TestCase):
         info.assert_not_called()
         self.assertIsNotNone(self.w.session.open_trade)
         self.assertIn('本笔未选理由',self.w.status.get())
+
+    def test_statistics_edits_notes_and_deletes_only_the_selected_closed_trade(self):
+        import json
+
+        session = self.w.session
+        first = session.open('long', 95)
+        session.close()
+        session.advance(1)
+        second = session.open('short', 105)
+        session.advance(1)
+        session.close()
+        view = self.w.show_trades()
+        try:
+            note = '等待确认\n记录这笔交易的复盘心得'
+            with patch('okx_quant.replay_training_stats_ui.TradeNoteDialog', return_value=SimpleNamespace(result=note)):
+                view.note_button.invoke()
+            self.assertIn(note, view.detail.get('1.0', 'end'))
+
+            view.trades_tree.selection_set('1')
+            view.select_trade()
+            with patch('okx_quant.replay_training_ui.messagebox.askyesno', return_value=True):
+                view.delete_button.invoke()
+            self.assertEqual([trade.id for trade in session.trades], [second.id])
+            self.assertFalse(any(event['payload'].get('id') == first.id for event in session.events))
+            self.assertEqual(view.cards['count'].cget('text'), '1')
+
+            view.review_button.invoke()
+            self.assertEqual(session.cursor, second.entry_i-1)
+            self.w.draw()
+            self.assertFalse(self.w.canvas.find_withtag('trade_note'))
+            self.w.move(1)
+            self.w.draw()
+            self.assertTrue(self.w.canvas.find_withtag('trade_note'))
+            self.assertIn(note, self.w._trade_marker_details[f'trade_detail_{second.id}_entry'])
+            self.w.move(1)
+            self.assertEqual(session.trades[0].status, 'closed')
+            saved = json.loads(self.w.path.read_text(encoding='utf-8'))
+            reopened = ReplaySession(self.w.bars, saved)
+            self.assertEqual([(trade.id, trade.note) for trade in reopened.trades], [(second.id, note)])
+        finally:
+            if view.win.winfo_exists():
+                view.win.destroy()
 
     def test_statistics_show_net_results_and_pending_without_fake_fill(self):
         from okx_quant.replay_training import ReplayTrade

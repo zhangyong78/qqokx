@@ -1,4 +1,4 @@
-"""Small authenticated LAN API for the Fold RR companion. Demo profiles only."""
+"""Authenticated LAN API for the RR companion: Demo orders and isolated live read-only access."""
 from __future__ import annotations
 import argparse, hashlib, hmac, json, os, re, socket, ssl, sqlite3, time
 import base64
@@ -15,6 +15,8 @@ TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{32,128}$")
 DB = Path(os.environ.get("QQOKX_MOBILE_DB", "mobile_rr_orders.sqlite3"))
 PROFILE = os.environ.get("QQOKX_MOBILE_DEMO_PROFILE", "").strip()
 TOKEN = os.environ.get("QQOKX_MOBILE_TOKEN", "")
+LIVE_READONLY_PROFILE = os.environ.get("QQOKX_MOBILE_LIVE_READONLY_PROFILE", "").strip()
+LIVE_READONLY_TOKEN = os.environ.get("QQOKX_MOBILE_LIVE_READONLY_TOKEN", "")
 CLIENT = OkxRestClient()
 
 def runtime():
@@ -23,6 +25,14 @@ def runtime():
     rt = load_runtime(PROFILE)
     if not rt or rt.environment != "demo":
         raise RuntimeError("The selected profile must exist and be configured for Demo trading")
+    return rt
+
+def live_readonly_runtime():
+    if not LIVE_READONLY_PROFILE:
+        raise RuntimeError("Set QQOKX_MOBILE_LIVE_READONLY_PROFILE to an explicit live profile")
+    rt = load_runtime(LIVE_READONLY_PROFILE)
+    if not rt or rt.environment != "live":
+        raise RuntimeError("The selected read-only profile must exist and be configured for live")
     return rt
 
 def config(inst_id):
@@ -96,9 +106,12 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers(); self.wfile.write(body)
     def handle_req(self):
         if self.command=="OPTIONS": return self.reply(200,{})
-        if not hmac.compare_digest(self.headers.get("X-QQOKX-Token",""), TOKEN): return self.reply(401,{"error":"unauthorized"})
         parsed=urlsplit(self.path); bits=parsed.path.strip("/").split("/")
         if len(self.path)>2000: return self.reply(400,{"error":"invalid request"})
+        is_live_readonly = bits[:2] == ["v1", "live"]
+        expected_token = LIVE_READONLY_TOKEN if is_live_readonly else TOKEN
+        if not TOKEN_RE.fullmatch(expected_token): return self.reply(503,{"error":"service is not configured"})
+        if not hmac.compare_digest(self.headers.get("X-QQOKX-Token",""), expected_token): return self.reply(401,{"error":"unauthorized"})
         try:
             if self.command=="GET" and bits==["v1","market"]:
                 from urllib.parse import parse_qs
@@ -108,6 +121,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200,{"environment":"DEMO","profile":PROFILE,"ticker":{"instId":ticker.inst_id,"last":str(ticker.last),"mark":str(ticker.mark),"bid":str(ticker.bid),"ask":str(ticker.ask)},"candles":[{"ts":x.ts,"open":str(x.open),"high":str(x.high),"low":str(x.low),"close":str(x.close),"volume":str(x.volume)} for x in candles if x.confirmed],"instrument":{"instId":instrument.inst_id,"tickSize":str(instrument.tick_size),"lotSize":str(instrument.lot_size),"minSize":str(instrument.min_size)}})
             if self.command=="GET" and bits==["v1","positions"]:
                 rt=runtime(); return self.reply(200,{"positions":[{"instId":x.inst_id,"posSide":x.pos_side,"position":str(x.position),"avgPrice":str(x.avg_price),"markPrice":str(x.mark_price),"unrealizedPnl":str(x.unrealized_pnl),"leverage":str(x.leverage)} for x in CLIENT.get_positions(rt.credentials,environment="demo",inst_type="SWAP",prefer_cache=False)]})
+            if self.command=="GET" and bits==["v1","live","positions"]:
+                rt=live_readonly_runtime()
+                positions=CLIENT.get_positions(rt.credentials,environment="live",prefer_cache=False)
+                return self.reply(200,{"environment":"LIVE","profile":LIVE_READONLY_PROFILE,"readOnly":True,"positions":[{"instId":x.inst_id,"instType":x.inst_type,"posSide":x.pos_side,"position":str(x.position),"avgPrice":str(x.avg_price),"markPrice":str(x.mark_price),"unrealizedPnl":str(x.unrealized_pnl),"leverage":str(x.leverage)} for x in positions]})
             if self.command=="POST" and bits==["v1","preview"]:
                 if not self.headers.get("Content-Length","").isdigit() or int(self.headers["Content-Length"])>8192: return self.reply(400,{"error":"invalid body"})
                 body=json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -179,15 +196,22 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     p=argparse.ArgumentParser(); p.add_argument("--host",default="127.0.0.1"); p.add_argument("--port",type=int,default=8787); p.add_argument("--cert"); p.add_argument("--key"); a=p.parse_args()
-    if not TOKEN_RE.fullmatch(TOKEN): p.error("Set QQOKX_MOBILE_TOKEN to a random 32–128 character token")
-    try: rt=runtime()
-    except Exception as e: p.error(str(e))
+    if not PROFILE and not LIVE_READONLY_PROFILE: p.error("Configure an explicit Demo or live read-only profile")
+    if PROFILE:
+        if not TOKEN_RE.fullmatch(TOKEN): p.error("Set QQOKX_MOBILE_TOKEN to a random 32–128 character token")
+        try: runtime()
+        except Exception as e: p.error(str(e))
+    if LIVE_READONLY_PROFILE:
+        if not TOKEN_RE.fullmatch(LIVE_READONLY_TOKEN): p.error("Set QQOKX_MOBILE_LIVE_READONLY_TOKEN to a separate random 32–128 character token")
+        if hmac.compare_digest(LIVE_READONLY_TOKEN, TOKEN): p.error("LIVE read-only token must be different from the Demo API token")
+        try: live_readonly_runtime()
+        except Exception as e: p.error(str(e))
     if bool(a.cert)!=bool(a.key): p.error("Provide both --cert and --key")
     if a.host not in ("127.0.0.1","::1","localhost") and not a.cert: p.error("LAN binding requires TLS")
     server=ThreadingHTTPServer((a.host,a.port),Handler)
     if a.cert:
         ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); ctx.minimum_version=ssl.TLSVersion.TLSv1_2; ctx.load_cert_chain(a.cert,a.key); server.socket=ctx.wrap_socket(server.socket,server_side=True)
-    print(f"Mobile Demo API listening on {a.host}:{a.port} profile={PROFILE}"); server.serve_forever()
+    print(f"Mobile companion API listening on {a.host}:{a.port} demo_profile={PROFILE} live_readonly_profile={LIVE_READONLY_PROFILE or 'disabled'}"); server.serve_forever()
 if __name__=="__main__": main()
 
 

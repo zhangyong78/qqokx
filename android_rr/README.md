@@ -1,21 +1,25 @@
-# QQOKX RR Android companion
+# QQOKX RR 安卓客户端
 
-The app reads ticker, mark price, and confirmed candlesticks directly from OKX public REST endpoints; public market data requires no API key. To view positions or submit a limit order, connect the authenticated Demo API. The app does not store OKX exchange credentials. Run the local desktop service with an explicit credential profile set to Demo and expose it only over HTTPS with a high entropy `QQOKX_MOBILE_TOKEN`.
+手机版直接访问 OKX。行情页支持合约搜索、K 线全屏、交易参数和 RR 多空画线。点击「品种」「报单面板」「持仓」分别切换三个面板。自选栏默认显示三个币，展开可查看十个。搜索读取交易所目录，支持代码和已收录的中英文别名，按成交额排序。
 
-Example (PowerShell):
+## 首次连接
 
-```powershell
-$env:QQOKX_MOBILE_DEMO_PROFILE = 'your-demo-profile'
-$env:QQOKX_MOBILE_TOKEN = 'replace-with-a-random-32-plus-character-token'
-python -m okx_quant.mobile_rr_server --host 0.0.0.0 --port 8787 --cert .\server.crt --key .\server.key
-```
+进入「设置 → 管理 API 凭据」，在 Android 原生窗口输入 OKX 的 API Key、Secret Key 和 Passphrase，再点击「测试连接」。手机在本机通过 Android Keystore 加密保存凭据，使用 www.okx.com 签名访问账户。私有接口能读取账户配置代表连接成功，实盘报单另需此 Key 具备交易权限，且满足该账户的产品及 IP 限制。
 
-Only USDT settled linear swap limit orders are accepted. Quantity is estimated from risk divided by price-to-stop loss and contract value, rounded down to the exchange lot size. Fees, funding, execution slippage, and gap risk are not included in that estimate. The server places an OKX limit order with attached TP/SL and stores request IDs / client order IDs in SQLite for idempotency and status lookup.
+## 下单
 
-The Android page stores only the API URL and bearer token in WebView local storage. Never connect over plain HTTP on a shared network. Public market data remains available without the Demo service; positions, risk preview, and order submission require that service. Network failures never fall back to sample prices or candles.
+1. 在行情页选择合约和周期，打开「交易参数」设置风险金额、止损参考和目标倍数。
+2. 点击「RR 多」或「RR 空」生成计划。拖动入场或止损会按当前倍数重算止盈，也可单独拖动止盈。打开「报单面板」可输入价格和选择全仓或逐仓。
+3. 点击「预览限价单」。应用按合约面值、价格间距、最小张数和手数步长核算数量。价差风险估算未计手续费、滑点或跳空。
+4. 核对价格和张数，进入原生实盘确认后点击「提交实盘委托」。可报单品种为 OKX 支持的 USDT 线性永续合约。独立的 FUTURES 股票 X-Perp 可查看行情。
+5. 在「持仓」查看仓位、权益和本机最近报单。点「读取委托」加载当前未成交委托。提交回执只表明入场委托获受理。固定止盈止损随母单提交，按最新价触发市价退出，实际成交和保护委托状态以交易所记录为准。提交结果不明时使用「查单」核对原委托。
 
-The market list covers BTC, ETH, SOL, XRP, BNB, DOGE, ADA, TRX, LINK, and LTC USDT swaps. It shows the first three by default and can expand to show all ten. Latest prices and 24-hour changes come from OKX public tickers; selected-chart price precision and order input steps use the selected instrument's public `tickSz` metadata. Only the selected instrument's candles are loaded.
+## 持仓与期权盘口
 
-The search control above the market list searches all live OKX USDT swaps by case-insensitive symbol prefix or supported coin name/alias. Results sort by 24-hour USDT quote turnover and use the already refreshed ticker/instrument cache while typing; manually refreshing market data refreshes that cache. Selecting a result loads that contract into the existing chart.
+进入「持仓」时读取仓位和权益，15 秒内再次进入会复用成功的结果。期权按标的及到期日分组，支持方向筛选和搜索。点击「刷新期权盘口」一次获取所持期权的买一、卖一快照。同一系列持有多笔合约时按系列请求，页面仅显示持仓中的合约。
 
-Search also includes live TradFi equity X-Perps from OKX FUTURES metadata (`ruleType=xperp` and equity-style `...USD_UM_XPERP` IDs), excluding symbols whose base code is present in the crypto SWAP instrument list. Their ticker, mark price, and candles use OKX public FUTURES endpoints and display USD quotes. Equity X-Perps are view-only: RR generation, order inputs, and submission are disabled because the local Demo order service only supports USDT SWAP.
+行情页的「本品种持仓」在点刷新后只读取当前 USDT 永续合约的持仓。
+
+## 验证
+
+在仓库根目录执行 PowerShell 脚本 android_rr/qa/run_offline_qa.ps1，使用仓库本地 Android SDK 和 JDK。离线验证不会向交易所提交订单。
