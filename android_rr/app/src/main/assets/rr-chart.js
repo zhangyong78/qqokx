@@ -7,7 +7,9 @@
 
   let candles = [];
   let plan = null;
+  let pendingOrders = [];
   let emaPeriods = [];
+  let emaSlots = [];
   let tickSize = 0;
   let dragCallback = null;
   let bounds = null;
@@ -146,17 +148,23 @@
       chart.appendChild(node('rect', { x: cx - candleWidth / 2, y: topBody, width: candleWidth, height: bodyHeight, rx: .7, fill: color, 'data-candle-ts': bar.ts }));
     }
 
-    const emaPalette = document.documentElement.dataset.theme === 'light'
-      ? ['#986304', '#1764a7', '#7641ac', '#ae376d']
-      : ['#e5b85c', '#68a9ee', '#b98be5', '#e990bc'];
+    const emaStyles = [
+      { color: '#f0717d', width: 2 },
+      { color: '#36c49a', width: 2 },
+      { color: '#b08ae0', width: 2, dash: '8 8' },
+      { color: '#f08a55', width: 2, dash: '8 8' }
+    ];
     emaPeriods.forEach((period, seriesIndex) => {
+      const slot = emaSlots[seriesIndex] ?? seriesIndex;
+      const style = emaStyles[slot];
+      if (!style) return;
       const valuesForEma = emaValues(Number(period));
       let path = '';
       valuesForEma.slice(viewStart, viewStart + visibleCandles.length).forEach((value, index) => {
         if (value === null) return;
         path += `${path ? ' L' : 'M'}${x(index).toFixed(2)},${y(value).toFixed(2)}`;
       });
-      if (path) chart.appendChild(node('path', { d: path, fill: 'none', stroke: emaPalette[seriesIndex % emaPalette.length], 'stroke-width': 1.35, opacity: .88 }));
+      if (path) chart.appendChild(node('path', { d: path, fill: 'none', stroke: style.color, 'stroke-width': style.width, ...(style.dash ? { 'stroke-dasharray': style.dash } : {}) }));
     });
 
     if (plan) {
@@ -173,6 +181,54 @@
         group.appendChild(node('rect', { x: width - right + 3, y: py - 10, width: right - 7, height: 20, rx: 5, fill: color }));
         addText(group, width - right + 7, py + 3, `${label} ${formatPrice(value)}`, 'start', { fill: '#101820', 'font-size': 9, 'font-weight': 700 });
         group.appendChild(node('rect', { x: plot.x, y: py - 10, width: width - plot.x - 4, height: 20, fill: 'transparent', 'pointer-events': 'all' }));
+        chart.appendChild(group);
+      }
+    }
+
+    // Live orders belong to the current chart edge. Hide them while the user is
+    // inspecting older candles, and never let distant order prices rescale candles.
+    const atLatest = viewStart + visibleCount >= candles.length;
+    if (atLatest && pendingOrders.length) {
+      const orders = pendingOrders.map(order => {
+        const price = Number(order.px);
+        const size = Number(order.sz);
+        const filled = Number(order.accFillSz) || 0;
+        const remaining = Number.isFinite(size) ? Math.max(0, size - filled) : null;
+        return { order, price, remaining };
+      }).filter(item => Number.isFinite(item.price) && item.remaining !== 0);
+      const sorted = orders.map(item => ({ ...item, rawY: y(item.price) })).sort((a, b) => a.rawY - b.rawY);
+      const labelSlots = [];
+      for (const item of sorted) {
+        const { order, price, remaining, rawY } = item;
+        const clippedY = Math.max(plot.y + 5, Math.min(plot.y + plot.h - 5, rawY));
+        const side = String(order.side || '').toLowerCase();
+        const color = side === 'buy' ? '#36b7a0' : '#e98758';
+        const roundedRemaining = remaining == null ? null : Number(remaining.toPrecision(8));
+        const label = `${side === 'buy' ? '买' : side === 'sell' ? '卖' : '挂单'}${roundedRemaining == null ? '' : ` ${roundedRemaining}`}`;
+        const candidates = [0, ...Array.from({ length: 12 }, (_, i) => (i + 1) * 18).flatMap(offset => [-offset, offset])];
+        const labelY = candidates.map(offset => clippedY + offset).find(candidate =>
+          candidate >= plot.y + 9 && candidate <= plot.y + plot.h - 9 && !labelSlots.some(slot => Math.abs(slot - candidate) < 18)
+        );
+        if (labelY == null) continue;
+        labelSlots.push(labelY);
+        const group = node('g', { 'pointer-events': 'none', 'data-pending-order': order.ordId || '' });
+        const offscreen = rawY < plot.y || rawY > plot.y + plot.h;
+        if (!offscreen) group.appendChild(node('line', {
+          x1: plot.x, y1: clippedY, x2: plot.x + plot.w, y2: clippedY,
+          stroke: color, 'stroke-width': 1.5, 'stroke-dasharray': '7 4', opacity: .95
+        }));
+        if (offscreen) {
+          const direction = rawY < plot.y ? -1 : 1;
+          const edgeX = plot.x + 5;
+          const points = direction < 0
+            ? `${edgeX - 4},${clippedY + 4} ${edgeX + 4},${clippedY + 4} ${edgeX},${clippedY - 3}`
+            : `${edgeX - 4},${clippedY - 4} ${edgeX + 4},${clippedY - 4} ${edgeX},${clippedY + 3}`;
+          group.appendChild(node('polygon', { points, fill: color }));
+        }
+        group.appendChild(node('rect', { x: width - right + 3, y: labelY - 9, width: right - 7, height: 18, rx: 4, fill: color }));
+        addText(group, width - right + 6, labelY + 3, `${label} ${formatPrice(price)}`, 'start', {
+          fill: '#101820', 'font-size': 8, 'font-weight': 700
+        });
         chart.appendChild(group);
       }
     }
@@ -258,12 +314,16 @@
   window.addEventListener('qqokx-theme-change', queueRender);
 
   window.RRChart = {
-    draw(nextCandles, nextPlan, nextEmaPeriods, nextTick, onDrag, onViewportChange) {
+    draw(nextCandles, nextPlan, nextEmaPeriods, nextTick, onDrag, onViewportChange, orderRows, nextEmaSlots) {
       const next = Array.isArray(nextCandles) ? nextCandles : [];
       if (pointerGesture && candles.length && candles !== next) pendingCandles = next;
       else applyCandles(next);
       plan = nextPlan && typeof nextPlan === 'object' ? nextPlan : null;
+      pendingOrders = Array.isArray(orderRows) ? orderRows.filter(order =>
+        order && ['live', 'partially_filled'].includes(String(order.state || '').toLowerCase())
+      ) : [];
       emaPeriods = Array.isArray(nextEmaPeriods) ? nextEmaPeriods.filter(value => Number(value) > 0) : [];
+      emaSlots = Array.isArray(nextEmaSlots) ? nextEmaSlots : emaPeriods.map((_, index) => index);
       tickSize = Number(nextTick) || 0;
       dragCallback = typeof onDrag === 'function' ? onDrag : null;
       viewportCallback = typeof onViewportChange === 'function' ? onViewportChange : null;

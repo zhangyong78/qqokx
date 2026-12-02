@@ -212,11 +212,11 @@
     }
     const tasks = [];
     for (const [type, ids] of byType) {
-      const params = { instType: type };
       if (type === 'OPTION') continue;
+      const params = { instType:type };
       tasks.push((async () => {
-        const rows = await request('/api/v5/public/instruments', params, signal);
-        rows.filter(item => ids.has(item.instId)).forEach(item => instruments.set(item.instId, item));
+        const specs = await productSpecs(type, [...ids], signal);
+        specs.forEach(item => instruments.set(item.instId, item));
       })());
       tasks.push((async () => {
         const data = await request('/api/v5/market/tickers', params, signal);
@@ -226,7 +226,7 @@
     for (const [family, ids] of optionFamilies) {
       tasks.push((async () => {
         const [specResult, quoteResult] = await Promise.allSettled([
-          request('/api/v5/public/instruments', { instType:'OPTION', instFamily:family }, signal),
+          productSpecs('OPTION', [...ids], signal),
           request('/api/v5/market/tickers', { instType:'OPTION', instFamily:family }, signal)
         ]);
         if (specResult.status === 'fulfilled') specResult.value.filter(item => ids.has(item.instId)).forEach(item => instruments.set(item.instId, item));
@@ -277,5 +277,25 @@
     return { instruments, quotes, indexes, fx, fees, partial: missingMarket || missingFees };
   }
 
-  window.RRMarket = { catalog, chart, olderCandles, search, positionDetails };
+  const instrumentCache = new Map();
+  async function productSpecs(type, instIds, signal) {
+    const ids = [...new Set(instIds)].filter(Boolean);
+    const missing = ids.filter(id => {
+      const cached = instrumentCache.get(`${type}:${id}`);
+      return !cached || cached.expires <= Date.now();
+    });
+    // OKX instruments endpoint supports instId; group requests by product type and batch IDs.
+    if (missing.length) {
+      const families = new Map();
+      for (const id of missing) { const family=id.split('-').slice(0,2).join('-'); if(!families.has(family))families.set(family,[]); families.get(family).push(id); }
+      await Promise.all([...families].map(async ([family, familyIds]) => {
+        const result = await request('/api/v5/public/instruments', { instType:type, instFamily:family }, signal);
+        const found = new Map(result.map(item => [item.instId, item]));
+        for (const id of familyIds) { const item=found.get(id); if(item)instrumentCache.set(`${type}:${id}`,{item,expires:Date.now()+300000}); }
+      }));
+    }
+    return ids.map(id => instrumentCache.get(`${type}:${id}`)?.item).filter(Boolean);
+  }
+
+  window.RRMarket = { catalog, chart, olderCandles, search, positionDetails, productSpecs };
 })();

@@ -68,7 +68,7 @@ test('activity shutdown drains accepted worker tasks and credentials are not bac
 
 test('bundled terminal uses the native asynchronous bridge methods', () => {
   const js = fs.readFileSync(path.join(base, 'assets/terminal.js'), 'utf8');
-  const names = ['previewLimitOrder', 'submitLimitOrder', 'getPositions', 'getRecentOrders', 'getLastOrder', 'queryOrder'];
+  const names = ['previewLimitOrder', 'submitLimitOrder', 'getPositions', 'getTodayOrders', 'getInstrumentOrders', 'getLastOrder', 'queryOrder'];
   for (const name of names) {
     assert.ok(js.includes("native('" + name + "'"), 'UI native dispatch ' + name);
     assert.ok(client.includes('case "' + name + '"'), 'native dispatcher case ' + name);
@@ -78,6 +78,18 @@ test('bundled terminal uses the native asynchronous bridge methods', () => {
   assert.match(activity, /addJavascriptInterface\(trading,"AndroidTrading"\)/);
   assert.match(activity, /setAllowFileAccess\(false\)/);
   assert.match(activity, /appassets\.androidplatform\.net/);
+});
+
+test('order management submits only operations on the original order', () => {
+  const panel = fs.readFileSync(path.join(base, 'assets/order-management.js'), 'utf8');
+  for (const name of ['previewOrderAction', 'confirmOrderAction', 'getOrderFollow', 'stopOrderFollow']) {
+    assert.ok(panel.includes("'" + name + "'"), 'order panel bridge ' + name);
+    assert.ok(client.includes('case "' + name + '"'), 'native order bridge ' + name);
+  }
+  assert.match(client, /"\/api\/v5\/trade\/amend-order"/);
+  assert.match(client, /"\/api\/v5\/trade\/cancel-order"/);
+  assert.match(client, /\.put\("cxlOnFail",\s*false\)/);
+  assert.match(activity, /trading\.setForeground\(false\)/);
 });
 
 test('positions expose all products and a validated single USDT SWAP instrument lookup', () => {

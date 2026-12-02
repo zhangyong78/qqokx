@@ -11,6 +11,7 @@ import android.graphics.Rect;
 import android.widget.LinearLayout;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.webkit.JavascriptInterface;
 import android.webkit.WebResourceRequest;
 import android.net.Uri;
 import android.webkit.WebResourceResponse;
@@ -41,6 +42,7 @@ public final class MainActivity extends Activity {
         view.getSettings().setJavaScriptCanOpenWindowsAutomatically(false);
         view.getSettings().setSupportMultipleWindows(false);
         view.addJavascriptInterface(trading,"AndroidTrading");
+        view.addJavascriptInterface(new AppInfoBridge(),"AndroidAppInfo");
         view.setWebViewClient(new WebViewClient(){
             private boolean trusted(Uri u){return "https".equals(u.getScheme())&&"appassets.androidplatform.net".equals(u.getHost())&&u.getPort()==-1;}
             @Override public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r){return !trusted(r.getUrl());}
@@ -68,11 +70,27 @@ public final class MainActivity extends Activity {
         view.loadUrl("https://appassets.androidplatform.net/index.html");
     }
     public void evaluateTradingCallback(String js){runOnUiThread(()->{if(webView!=null)webView.evaluateJavascript(js,null);});}
+    @Override protected void onResume() {
+        super.onResume();
+        if (trading != null) trading.setForeground(true);
+    }
+
+    @Override protected void onPause() {
+        if (trading != null) trading.setForeground(false);
+        super.onPause();
+    }
+
     @Override protected void onDestroy(){
         if(trading!=null)trading.close();
-        if(webView!=null){webView.removeJavascriptInterface("AndroidTrading");webView.stopLoading();webView.destroy();webView=null;}
+        if(webView!=null){webView.removeJavascriptInterface("AndroidTrading");webView.removeJavascriptInterface("AndroidAppInfo");webView.stopLoading();webView.destroy();webView=null;}
         super.onDestroy();
     }
     private static Map<String,String> corsHeaders(){Map<String,String> h=new HashMap<>();h.put("Access-Control-Allow-Origin","https://appassets.androidplatform.net");h.put("X-Content-Type-Options","nosniff");h.put("Content-Security-Policy","default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'");return h;}
+    public final class AppInfoBridge {
+        @JavascriptInterface public String getAppVersion(){
+            try{return getPackageManager().getPackageInfo(getPackageName(),0).versionName;}
+            catch(Exception e){return "";}
+        }
+    }
     private static WebResourceResponse response(int code,String mime,String body){return new WebResourceResponse(mime,"UTF-8",code,code==404?"Not Found":"Blocked",corsHeaders(),new java.io.ByteArrayInputStream(body.getBytes(java.nio.charset.StandardCharsets.UTF_8)));}
 }

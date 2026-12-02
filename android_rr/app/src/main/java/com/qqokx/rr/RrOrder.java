@@ -30,6 +30,19 @@ final class RrOrder {
         return size;
     }
 
+    static BigDecimal sizeAtOrBelowStopRisk(BigDecimal oldSize, BigDecimal oldDistance,
+                                           BigDecimal newDistance, BigDecimal lot, BigDecimal minimum) {
+        if (oldSize.signum() <= 0 || oldDistance.signum() <= 0 || newDistance.signum() <= 0
+                || lot.signum() <= 0 || minimum.signum() <= 0) {
+            throw new IllegalArgumentException("原委托数量、止损距离或合约规格无效");
+        }
+        BigDecimal risk = oldSize.multiply(oldDistance);
+        BigDecimal lotRisk = oldDistance.max(newDistance).multiply(lot);
+        BigDecimal size = risk.divide(lotRisk, 0, RoundingMode.DOWN).multiply(lot);
+        if (size.compareTo(minimum) < 0) throw new IllegalArgumentException("维持原止损风险后低于最小委托量");
+        return size;
+    }
+
     static JSONObject payload(JSONObject preview, String clientId) throws JSONException {
         JSONObject order = new JSONObject();
         for (String key : new String[]{"instId","tdMode","posSide","side","px","sz"}) order.put(key, preview.getString(key));

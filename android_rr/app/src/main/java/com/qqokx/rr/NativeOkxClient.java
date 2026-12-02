@@ -3,6 +3,8 @@ package com.qqokx.rr;
 import android.app.AlertDialog;
 import android.content.SharedPreferences;
 import android.os.SystemClock;
+import android.os.Handler;
+import android.os.Looper;
 import android.text.InputType;
 import android.view.WindowManager;
 import android.webkit.JavascriptInterface;
@@ -41,6 +43,19 @@ public final class NativeOkxClient {
     private long draftRevision;
     private volatile long accountRevision = 1;
     private long draftTime;
+    private JSONObject actionDraft;
+    private String actionAccount;
+    private long actionRevision, actionTime;
+    private volatile boolean foreground = true;
+    private volatile long foregroundRevision;
+    private final Handler mainHandler=new Handler(Looper.getMainLooper());
+    private JSONObject followState;
+    private volatile String followMessage="";
+    private String followAccount;
+    private long followRevision,followForegroundRevision;
+    private volatile boolean followActive;
+    private volatile long followGeneration;
+    private volatile Runnable followTimer;
 
     NativeOkxClient(MainActivity activity) {
         this.activity = activity;
@@ -50,7 +65,15 @@ public final class NativeOkxClient {
 
     void close() {
         // Graceful shutdown drains accepted work; never interrupt an order POST already in flight.
+        setForeground(false);
         worker.shutdown();
+    }
+
+    // Wired by MainActivity lifecycle. Order management remains available only while foregrounded.
+    synchronized void setForeground(boolean visible) {
+        if(foreground!=visible)foregroundRevision++;
+        foreground=visible;
+        if(!visible)stopFollow("应用离开前台");
     }
 
     @JavascriptInterface public void invoke(String id, String method, String args) {
@@ -68,7 +91,9 @@ public final class NativeOkxClient {
     private JSONObject dispatch(String method, JSONObject args) throws Exception {
         if ("getActiveAccount".equals(method)) return ok().put("name",credentials.activeName())
             .put("configured",credentials.read()!=null).put("revision",accountRevision);
-        if ("previewLimitOrder".equals(method) || "submitLimitOrder".equals(method) || "getPositionFees".equals(method)) {
+        if ("previewLimitOrder".equals(method) || "submitLimitOrder".equals(method) || "getPositionFees".equals(method)
+                || method.startsWith("previewOrder") || "confirmOrderAction".equals(method)
+                || "getInstrumentOrders".equals(method) || "getTodayOrders".equals(method)) {
             if (!args.has("accountRevision") || args.optLong("accountRevision",-1)!=accountRevision)
                 throw new IllegalStateException("账户状态已变化，请刷新后重试");
         }
@@ -89,10 +114,16 @@ public final class NativeOkxClient {
             case "getAccountBalance": return get("/api/v5/account/balance",key);
             case "getPositionFees": return positionFees(args, key);
             case "getRecentOrders": return get("/api/v5/trade/orders-pending?instType=SWAP",key);
+            case "getInstrumentOrders": return get("/api/v5/trade/orders-pending?instType=SWAP&instId="+encode(swapInst(args.getString("instId"))),key);
+            case "getTodayOrders": return todayOrders(args,key);
             case "getLastOrder": return ok().put("order",journal.contains(account) ? readRecord(account) : JSONObject.NULL);
             case "previewLimitOrder": return prepare(args,key,account);
             case "submitLimitOrder": return confirm(args,key,account);
             case "queryOrder": return query(args,key,account);
+            case "previewOrderAction": return previewOrderAction(args,key,account);
+            case "confirmOrderAction": return confirmOrderAction(args,key,account);
+            case "getOrderFollow": return orderFollowStatus(args,account);
+            case "stopOrderFollow": return stopOrderFollow(args);
             default: throw new IllegalArgumentException("未知操作");
         }
     }
@@ -137,6 +168,279 @@ public final class NativeOkxClient {
         }
         return ok().put("fees", fees);
     }
+
+    private JSONObject todayOrders(JSONObject args, JSONObject key) throws Exception {
+        long begin=args.getLong("begin"), now=System.currentTimeMillis();
+        if(begin<now-26L*60*60*1000 || begin>now)
+            throw new IllegalArgumentException("本地日开始时间无效");
+        JSONObject open=get("/api/v5/trade/orders-pending?instType=SWAP",key);
+        JSONArray rows=new JSONArray(); java.util.HashSet<String> ids=new java.util.HashSet<>();
+        JSONArray od=open.optJSONArray("data");
+        if(od!=null) for(int i=0;i<od.length();i++){JSONObject x=od.optJSONObject(i);if(x!=null){rows.put(x);ids.add(x.optString("instId")+"/"+x.optString("ordId"));}}
+        boolean partial=od!=null&&od.length()>=100;
+        try {
+            JSONObject hist=get("/api/v5/trade/orders-history?instType=SWAP&begin="+begin,key);
+            JSONArray hd=hist.optJSONArray("data");
+            if (hd!=null&&hd.length()>=100) partial=true;
+            if(hd!=null) for(int i=0;i<hd.length();i++){JSONObject x=hd.optJSONObject(i);if(x==null)continue;
+                long ct;try{ct=Long.parseLong(x.optString("cTime","0"));}catch(Exception e){continue;}
+                String id=x.optString("instId")+"/"+x.optString("ordId");
+                if(ct>=begin && ids.add(id))rows.put(x);
+            }
+        } catch(Exception e){partial=true;}
+        return ok().put("data",rows).put("partial",partial);
+    }
+
+    private JSONObject previewOrderAction(JSONObject args,JSONObject key,String account) throws Exception {
+        actionDraft=null;
+        String action=args.getString("action"), inst=swapInst(args.getString("instId")), ordId=args.getString("ordId");
+        if(followActive&&followState!=null&&inst.equals(followState.optString("instId"))&&ordId.equals(followState.optString("ordId")))throw new IllegalStateException("该委托正在跟随，请先停止");
+        if(!"amend".equals(action)&&!"cancel".equals(action)&&!"chase".equals(action))throw new IllegalArgumentException("操作类型无效");
+        if(ordId.isEmpty()||ordId.length()>32)throw new IllegalArgumentException("委托编号无效");
+        JSONObject order=exactOrder(inst,ordId,key);
+        requireUnfilled(order);
+        JSONObject plan=ok().put("actionId",UUID.randomUUID().toString()).put("action",action).put("instId",inst).put("ordId",ordId)
+            .put("accountName",credentials.activeName()).put("accountRevision",accountRevision)
+            .put("oldPx",order.optString("px")).put("oldSz",order.optString("sz"))
+            .put("accFillSz",order.optString("accFillSz","0")).put("state",order.optString("state")).put("side",order.optString("side"))
+            .put("attachments",attachmentSignature(order));
+        if("amend".equals(action)){
+            JSONObject spec=get("/api/v5/public/instruments?instType=SWAP&instId="+encode(inst),null).getJSONArray("data").getJSONObject(0);
+            BigDecimal tick=number(spec,"tickSz"), px=number(args,"price");
+            if(px.remainder(tick).signum()!=0)throw new IllegalArgumentException("价格须符合最小报价单位 "+tick);
+            BigDecimal old=new BigDecimal(order.getString("px"));
+            String side=order.getString("side");
+            JSONArray exits=order.optJSONArray("attachAlgoOrds");
+            if(exits!=null&&exits.length()>1)throw new IllegalArgumentException("无法验证多个附带保护单");
+            JSONObject exit=exits==null||exits.length()==0?null:exits.optJSONObject(0);
+            BigDecimal stop=exit==null?null:new BigDecimal(exit.optString("slTriggerPx","0"));
+            BigDecimal target=exit==null?null:new BigDecimal(exit.optString("tpTriggerPx","0"));
+            if(exit!=null&&(stop==null||stop.signum()<=0||target==null||target.signum()<=0))throw new IllegalArgumentException("附带保护单信息不完整");
+            BigDecimal newSize=new BigDecimal(order.getString("sz"));
+            if(stop!=null){
+                if("buy".equals(side)?!(stop.compareTo(px)<0&&target.compareTo(px)>0):!(target.compareTo(px)<0&&stop.compareTo(px)>0))throw new IllegalArgumentException("新价格与原止盈止损价关系无效");
+                BigDecimal oldDistance=old.subtract(stop).abs(), newDistance=px.subtract(stop).abs();
+                if(newDistance.compareTo(oldDistance)>0){
+                    BigDecimal lot=number(spec,"lotSz"), min=number(spec,"minSz");
+                    newSize=RrOrder.sizeAtOrBelowStopRisk(newSize,oldDistance,newDistance,lot,min);
+                }
+                plan.put("stopPx",plain(stop)).put("targetPx",plain(target));
+            }
+            plan.put("newPx",plain(px)).put("newSz",plain(newSize)).put("oldRiskDistance",old.subtract(stop==null?old:stop).abs().toPlainString()).put("newRiskDistance",px.subtract(stop==null?px:stop).abs().toPlainString());
+        } else if("chase".equals(action)) {
+            if(followActive)throw new IllegalStateException("已有跟随委托任务，请先停止");
+            JSONObject exit=singleRrExit(order);
+            if(exit==null)throw new IllegalArgumentException("仅支持可核验的单组固定止盈止损委托");
+            JSONObject spec=get("/api/v5/public/instruments?instType=SWAP&instId="+encode(inst),null).getJSONArray("data").getJSONObject(0);
+            plan.put("stopPx",exit.getString("slTriggerPx")).put("targetPx",exit.getString("tpTriggerPx"));
+            plan.put("tickSz",spec.getString("tickSz")).put("lotSz",spec.getString("lotSz")).put("minSz",spec.getString("minSz"));
+            JSONObject book=get("/api/v5/market/books?instId="+encode(inst)+"&sz=1",null).getJSONArray("data").getJSONObject(0);
+            long ts=Long.parseLong(book.getString("ts"));
+            if(Math.abs(System.currentTimeMillis()-ts)>5000)throw new IllegalStateException("盘口数据已过期");
+            BigDecimal quote=bestQuote(book,order.getString("side"));
+            BigDecimal stop=number(exit,"slTriggerPx"), target=number(exit,"tpTriggerPx");
+            String side=order.getString("side");
+            if (!betweenExits(side,quote,stop,target)) throw new IllegalStateException("盘口价格已越过原止盈止损范围");
+            if (quote.remainder(number(spec,"tickSz")).signum()!=0) throw new IllegalStateException("盘口价格不符合报价精度");
+            BigDecimal newSize=RrOrder.sizeAtOrBelowStopRisk(number(order,"sz"),number(order,"px").subtract(stop).abs(),
+                quote.subtract(stop).abs(),number(spec,"lotSz"),number(spec,"minSz"));
+            plan.put("newPx",plain(quote)).put("newSz",plain(newSize));
+        }
+        actionDraft=plan;actionAccount=account;actionRevision=accountRevision;actionTime=SystemClock.elapsedRealtime();
+        return plan;
+    }
+
+    private JSONObject confirmOrderAction(JSONObject args,JSONObject key,String account)throws Exception{
+        JSONObject p=actionDraft; actionDraft=null;
+        if(p==null||!account.equals(actionAccount)||!p.optString("actionId").equals(args.optString("actionId"))||actionRevision!=accountRevision||SystemClock.elapsedRealtime()-actionTime>60000)
+            throw new IllegalStateException("订单操作预览已过期或账户已切换");
+        JSONObject before=exactOrder(p.getString("instId"),p.getString("ordId"),key);requireUnfilled(before);
+        if(!sameDecimal(p.optString("oldPx"),before.optString("px"))||!sameDecimal(p.optString("oldSz"),before.optString("sz"))||!"0".equals(new BigDecimal(before.optString("accFillSz","0")).stripTrailingZeros().toPlainString())||!p.optString("state").equals(before.optString("state"))||!p.optString("attachments").equals(attachmentSignature(before)))
+            throw new IllegalStateException("委托状态已变化，请重新预览");
+        String inst=p.getString("instId"),ord=p.getString("ordId"),action=p.getString("action");
+        if("chase".equals(action)){
+            JSONObject current=exactOrder(inst,ord,key);requireUnfilled(current);
+            if(!p.optString("attachments").equals(attachmentSignature(current))||!sameDecimal(p.optString("oldPx"),current.optString("px"))||!sameDecimal(p.optString("oldSz"),current.optString("sz")))throw new IllegalStateException("委托或止盈止损已变化，请重新预览");
+            startFollowConfirmation(p,account,actionRevision,foregroundRevision);
+            return ok().put("awaitingNativeConfirmation",true).put("actionId",p.getString("actionId"));
+        }
+        JSONObject payload=new JSONObject().put("instId",inst).put("ordId",ord);
+        String path;
+        if("amend".equals(action)){payload.put("newPx",p.getString("newPx")).put("newSz",p.getString("newSz")).put("cxlOnFail",false)
+            .put("reqId",UUID.randomUUID().toString().replace("-",""));path="/api/v5/trade/amend-order";}
+        else path="/api/v5/trade/cancel-order";
+        showActionConfirmation(p,account,accountRevision,foregroundRevision,payload,path);
+        return ok().put("awaitingNativeConfirmation",true).put("actionId",p.getString("actionId"));
+    }
+
+    private void showActionConfirmation(JSONObject p,String account,long rev,long fgRev,JSONObject payload,String path){
+        String title=path.endsWith("amend-order")?"确认修改委托价格":"确认撤销委托";
+        String summary="账户  "+p.optString("accountName")+"\n\n"+p.optString("instId")+"  ·  委托 "+p.optString("ordId")+
+            "\n方向  "+p.optString("side")+"\n当前价格  "+p.optString("oldPx")+"\n数量  "+p.optString("oldSz")+
+            (p.has("newPx")?"\n新价格  "+p.optString("newPx")+"\n调整后总数量  "+p.optString("newSz"):"")+"\n\n仅对该原委托执行一次。";
+        activity.runOnUiThread(()->{if(activity.isFinishing()||activity.isDestroyed()||!foreground||fgRev!=foregroundRevision)return;
+            new AlertDialog.Builder(activity).setTitle(title).setMessage(summary)
+            .setNegativeButton("取消",(d,w)->reportOrderAction(rev,"已取消操作确认"))
+            .setOnCancelListener(d->reportOrderAction(rev,"已取消操作确认"))
+            .setPositiveButton("确认",(d,w)->worker.execute(()->sendOrderAction(p,account,rev,fgRev,payload,path))).show();});
+    }
+
+    private void sendOrderAction(JSONObject p,String account,long rev,long fgRev,JSONObject payload,String path){
+        try{
+            JSONObject current=credentials.read();if(!foreground||fgRev!=foregroundRevision)throw new IllegalStateException("应用离开前台过，已取消操作");if(rev!=accountRevision||current==null||!account.equals(scope(current)))throw new IllegalStateException("账户已切换");
+            JSONObject now=exactOrder(p.getString("instId"),p.getString("ordId"),current);requireUnfilled(now);
+            if(!sameDecimal(p.optString("oldPx"),now.optString("px"))||!sameDecimal(p.optString("oldSz"),now.optString("sz"))||!"0".equals(new BigDecimal(now.optString("accFillSz","0")).stripTrailingZeros().toPlainString())||!p.optString("attachments").equals(attachmentSignature(now)))throw new IllegalStateException("委托状态或保护单已变化，未执行");
+            if(!foreground||fgRev!=foregroundRevision||rev!=accountRevision)throw new IllegalStateException("发送前应用或账户状态已变化");
+            JSONObject ack=request("POST",path,payload,current).getJSONArray("data").getJSONObject(0);
+            if(!"0".equals(ack.optString("sCode")))throw new Rejected(ack.optString("sMsg")+" ("+ack.optString("sCode")+")");
+            // REST acknowledgement is not final state: query authoritative order and leave pending if unchanged/unknown.
+            if(!foreground||fgRev!=foregroundRevision||rev!=accountRevision)throw new IllegalStateException("应用或账户状态已变化，交易所结果需刷新核对");
+            JSONObject after=exactOrder(p.getString("instId"),p.getString("ordId"),current);
+            String message;
+            if ("cancel".equals(p.optString("action"))) {
+                if (new BigDecimal(after.optString("accFillSz","0")).signum()>0) message="撤单期间有成交，请核对剩余委托和止盈止损状态";
+                else if ("canceled".equals(after.optString("state"))) message="交易所已确认撤单";
+                else message="撤单请求已受理，交易所状态待刷新";
+            } else if (sameDecimal(p.getString("newPx"),after.optString("px")) && sameDecimal(p.getString("newSz"),after.optString("sz"))) {
+                message="交易所已确认新委托价和数量";
+            } else {
+                message="改单请求已受理，交易所尚未确认新价格和数量";
+            }
+            reportOrderAction(rev,message);
+            activity.evaluateTradingCallback("window.onTradingStateChanged && window.onTradingStateChanged()");
+        }catch(Exception e){reportOrderAction(rev,"订单操作需核实 · "+e.getMessage());}
+    }
+    private void reportOrderAction(long rev,String message){
+        activity.evaluateTradingCallback("window.onOrderActionResult && window.onOrderActionResult("+rev+","+JSONObject.quote(message)+")");
+    }
+    private JSONObject exactOrder(String inst,String ord,JSONObject key)throws Exception{
+        JSONObject r=get("/api/v5/trade/order?instId="+encode(inst)+"&ordId="+encode(ord),key);
+        JSONArray d=r.getJSONArray("data");if(d.length()!=1)throw new IllegalStateException("委托不存在或返回不唯一");
+        JSONObject o=d.getJSONObject(0);if(!inst.equals(o.optString("instId"))||!ord.equals(o.optString("ordId")))throw new IllegalStateException("交易所返回了其他委托");return o;
+    }
+    private static void requireUnfilled(JSONObject o){
+        if(!"live".equals(o.optString("state")) || !"limit".equals(o.optString("ordType")) || !sameDecimal(o.optString("accFillSz"),"0"))
+            throw new IllegalStateException("仅允许未成交的活动限价委托");
+        if (!"buy".equals(o.optString("side")) && !"sell".equals(o.optString("side")))
+            throw new IllegalStateException("委托方向无法核对");
+        JSONArray aa=o.optJSONArray("attachAlgoOrds");
+        if(aa!=null&&aa.length()>1||(!o.optString("slTriggerPx","").isEmpty()||!o.optString("tpTriggerPx","").isEmpty())&&aa==null)throw new IllegalStateException("无法安全验证附带止盈止损结构");
+    }
+    private static String attachmentSignature(JSONObject o){JSONArray a=o.optJSONArray("attachAlgoOrds");return a==null?"[]":a.toString();}
+    private static boolean sameDecimal(String a,String b){try{return new BigDecimal(a).compareTo(new BigDecimal(b))==0;}catch(Exception e){return false;}}
+    private static String swapInst(String inst){if(inst==null||!inst.matches("[A-Za-z0-9._-]{1,45}-USDT-SWAP"))throw new IllegalArgumentException("只支持 USDT SWAP 合约");return inst;}
+
+    private void startFollowConfirmation(JSONObject p,String account,long rev,long fgRev){
+        activity.runOnUiThread(()->{if(activity.isFinishing()||activity.isDestroyed()||!foreground||fgRev!=foregroundRevision)return;
+            new AlertDialog.Builder(activity).setTitle("持续跟随买一/卖一")
+                .setMessage("账户  "+p.optString("accountName")+"\n\n"+p.optString("instId")+" · 委托 "+p.optString("ordId")+
+                    "\n原价格 "+p.optString("oldPx")+"\n原数量 "+p.optString("oldSz")+"\n止损 "+p.optString("stopPx")+" · 止盈 "+p.optString("targetPx")+
+                    "\n\n仅在本应用前台，每 4 秒核验并修改此原委托；任何成交、状态不明或账户切换都会停止。")
+                .setNegativeButton("取消",(d,w)->reportOrderAction(rev,"已取消启动跟随"))
+                .setOnCancelListener(d->reportOrderAction(rev,"已取消启动跟随"))
+                .setPositiveButton("开始跟随",(d,w)->worker.execute(()->{
+                    if(!foreground||fgRev!=foregroundRevision||rev!=accountRevision||followActive)return;
+                    try{JSONObject key=credentials.read();if(key==null||!account.equals(scope(key)))return;
+                        JSONObject live=exactOrder(p.getString("instId"),p.getString("ordId"),key);requireUnfilled(live);
+                        if(!p.optString("attachments").equals(attachmentSignature(live))||!sameDecimal(p.optString("oldPx"),live.optString("px"))||!sameDecimal(p.optString("oldSz"),live.optString("sz"))||!p.optString("side").equals(live.optString("side")))
+                            throw new IllegalStateException("委托状态已变更，请重新预览");
+                        long generation=activateFollow(p,live,account,rev,fgRev);
+                        if (generation<0) return;
+                        notifyFollow();
+                        followTick(generation);
+                    }catch(Exception e){reportOrderAction(rev,"无法启动委托跟随 · "+e.getMessage());}
+                })).show();});
+    }
+    private synchronized long activateFollow(JSONObject plan,JSONObject live,String account,long rev,long fgRev) throws Exception {
+        if (!foreground || fgRev!=foregroundRevision || rev!=accountRevision || followActive) return -1;
+        followState=new JSONObject(plan.toString()).put("status","running").put("currentPx",live.getString("px")).put("currentSz",live.getString("sz"));
+        followAccount=account;
+        followRevision=rev;
+        followForegroundRevision=fgRev;
+        followMessage="";
+        followGeneration++;
+        followActive=true;
+        return followGeneration;
+    }
+    private JSONObject orderFollowStatus(JSONObject args,String account)throws Exception{
+        if(args.optLong("accountRevision",-1)!=accountRevision)throw new IllegalStateException("账户已切换");
+        JSONObject visible=followState==null||followRevision!=accountRevision||!account.equals(followAccount)?null:new JSONObject(followState.toString());
+        if(visible!=null)visible.put("status",followActive?"running":"stopped").put("message",followMessage);
+        return ok().put("active",followActive).put("follow",visible==null?JSONObject.NULL:visible);
+    }
+    private JSONObject stopOrderFollow(JSONObject args)throws Exception{
+        if(args.optLong("accountRevision",-1)!=accountRevision)throw new IllegalStateException("账户已切换");
+        if(followActive&&(!followState.optString("ordId").equals(args.optString("ordId"))||!followState.optString("instId").equals(args.optString("instId"))))throw new IllegalArgumentException("委托身份不匹配");
+        stopFollow("用户已停止");return ok().put("active",false);
+    }
+    private boolean canFollow(long generation) {
+        return followActive && foreground && generation==followGeneration
+            && followRevision==accountRevision && followForegroundRevision==foregroundRevision;
+    }
+
+    private void scheduleFollow(long generation) {
+        if (!canFollow(generation)) return;
+        Runnable next = () -> {
+            if (!canFollow(generation)) return;
+            try { worker.execute(() -> followTick(generation)); }
+            catch (java.util.concurrent.RejectedExecutionException e) { stopFollow("委托跟随已停止"); }
+        };
+        followTimer = next;
+        mainHandler.postDelayed(next,4000);
+    }
+
+    private void followTick(long generation) {
+        if (!canFollow(generation)) return;
+        try{
+            JSONObject key=credentials.read();if(key==null||!followAccount.equals(scope(key)))throw new IllegalStateException("账户切换");
+            String inst=followState.getString("instId"),ord=followState.getString("ordId");JSONObject live=exactOrder(inst,ord,key);requireUnfilled(live);
+            if(!followState.optString("attachments").equals(attachmentSignature(live))||!followState.optString("side").equals(live.optString("side")))
+                throw new IllegalStateException("保护单或方向变化");
+            if(!sameDecimal(followState.optString("currentPx"),live.optString("px"))||!sameDecimal(followState.optString("currentSz"),live.optString("sz")))throw new IllegalStateException("委托被外部修改");
+            JSONObject book=get("/api/v5/market/books?instId="+encode(inst)+"&sz=1",null).getJSONArray("data").getJSONObject(0);long ts=Long.parseLong(book.getString("ts"));
+            if(Math.abs(System.currentTimeMillis()-ts)>5000)throw new IllegalStateException("盘口过期");
+            BigDecimal quote=bestQuote(book,live.getString("side"));BigDecimal tick=number(followState,"tickSz");
+            if(quote.remainder(tick).signum()!=0)throw new IllegalStateException("盘口价格不符合报价精度");
+            BigDecimal stop=new BigDecimal(followState.getString("stopPx")),target=new BigDecimal(followState.getString("targetPx"));String side=live.getString("side");
+            if(!betweenExits(side,quote,stop,target))throw new IllegalStateException("报价越过原止盈止损边界");
+            BigDecimal oldPx=new BigDecimal(live.getString("px")), sz=new BigDecimal(live.getString("sz"));BigDecimal oldRisk=oldPx.subtract(stop).abs(),newRisk=quote.subtract(stop).abs();
+            if(newRisk.compareTo(oldRisk)>0)sz=RrOrder.sizeAtOrBelowStopRisk(sz,oldRisk,newRisk,number(followState,"lotSz"),number(followState,"minSz"));
+            if(sameDecimal(quote.toPlainString(),live.getString("px"))&&sameDecimal(sz.toPlainString(),live.getString("sz"))){scheduleFollow(generation);return;}
+            if(!canFollow(generation)) return;
+            if(Math.abs(System.currentTimeMillis()-ts)>5000)throw new IllegalStateException("发送前盘口已过期");
+            JSONObject body=new JSONObject().put("instId",inst).put("ordId",ord).put("newPx",plain(quote)).put("newSz",plain(sz)).put("cxlOnFail",false)
+                .put("reqId",UUID.randomUUID().toString().replace("-",""));
+            JSONObject ack=request("POST","/api/v5/trade/amend-order",body,key).getJSONArray("data").getJSONObject(0);if(!"0".equals(ack.optString("sCode")))throw new IllegalStateException("改单拒绝："+ack.optString("sMsg"));
+            JSONObject after=null;
+            for (int read=0;read<3;read++) {
+                if (!canFollow(generation)) return;
+                after=exactOrder(inst,ord,key);
+                requireUnfilled(after);
+                if (!followState.optString("attachments").equals(attachmentSignature(after)) || !side.equals(after.optString("side")))
+                    throw new IllegalStateException("回读时保护单或方向变化");
+                if (sameDecimal(plain(quote),after.optString("px")) && sameDecimal(plain(sz),after.optString("sz"))) break;
+                if (!sameDecimal(live.getString("px"),after.optString("px")) || !sameDecimal(live.getString("sz"),after.optString("sz")))
+                    throw new IllegalStateException("回读价格或数量与原委托及请求不符");
+                if (read<2) Thread.sleep(250);
+            }
+            if (!sameDecimal(plain(quote),after.optString("px")) || !sameDecimal(plain(sz),after.optString("sz")))
+                throw new IllegalStateException("交易所尚未确认改单");
+            followState.put("currentPx",after.getString("px")).put("currentSz",after.getString("sz"));
+            activity.evaluateTradingCallback("window.onTradingStateChanged && window.onTradingStateChanged()");
+            notifyFollow();
+            scheduleFollow(generation);
+        }catch(Exception e){
+            if (canFollow(generation)) stopFollow("跟随已停止："+e.getMessage());
+            activity.evaluateTradingCallback("window.onTradingStateChanged && window.onTradingStateChanged()");
+        }
+    }
+    private synchronized void stopFollow(String reason){if(!followActive)return;followActive=false;followGeneration++;followMessage=reason;Runnable timer=followTimer;followTimer=null;if(timer!=null)mainHandler.removeCallbacks(timer);notifyFollow();}
+    private static boolean betweenExits(String side,BigDecimal price,BigDecimal stop,BigDecimal target){
+        return "buy".equals(side) ? stop.compareTo(price)<0 && price.compareTo(target)<0 : target.compareTo(price)<0 && price.compareTo(stop)<0;
+    }
+    private void notifyFollow(){activity.evaluateTradingCallback("window.onOrderFollowChanged && window.onOrderFollowChanged()");}
+    private static JSONObject singleRrExit(JSONObject o){JSONArray a=o.optJSONArray("attachAlgoOrds");if(a==null||a.length()!=1)return null;JSONObject x=a.optJSONObject(0);if(x==null||!x.has("slTriggerPx")||!x.has("tpTriggerPx")||!"last".equals(x.optString("slTriggerPxType"))||!"last".equals(x.optString("tpTriggerPxType")))return null;return x;}
+    private static BigDecimal bestQuote(JSONObject book,String side)throws Exception{String field="buy".equals(side)?"bids":"asks";JSONArray levels=book.optJSONArray(field);if(levels==null||levels.length()==0)throw new IllegalStateException("盘口为空");JSONArray first=levels.getJSONArray(0);BigDecimal px=new BigDecimal(first.getString(0)),sz=new BigDecimal(first.getString(1));if(px.signum()<=0||sz.signum()<=0)throw new IllegalStateException("盘口无效");JSONArray opposing=book.optJSONArray("buy".equals(side)?"asks":"bids");if(opposing==null||opposing.length()==0)throw new IllegalStateException("对手盘口为空");BigDecimal other=new BigDecimal(opposing.getJSONArray(0).getString(0));if("buy".equals(side)?px.compareTo(other)>=0:px.compareTo(other)<=0)throw new IllegalStateException("盘口交叉");return px;}
 
     private JSONObject accountConfig(JSONObject key) throws Exception {
         return get("/api/v5/account/config",key).getJSONArray("data").getJSONObject(0);
@@ -454,6 +758,7 @@ public final class NativeOkxClient {
     }
     private void notice(String text) {activity.runOnUiThread(()->Toast.makeText(activity,text,Toast.LENGTH_LONG).show());}
     private void credentialsChanged() {
+        stopFollow("账户凭据已变化");
         activity.evaluateTradingCallback("window.onTradingCredentialsChanged && window.onTradingCredentialsChanged()");
     }
     private static String scope(JSONObject key) throws Exception {

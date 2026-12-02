@@ -1,6 +1,12 @@
 (() => {
   'use strict';
   const $ = id => document.getElementById(id);
+  try {
+    const version = window.AndroidAppInfo?.getAppVersion?.();
+    if (version) $('appVersion').textContent = `v${version}`;
+  } catch (_) {
+    // Keep the explicit Web fallback when the native bridge is unavailable.
+  }
   const top = ['BTC','ETH','SOL','XRP','BNB','DOGE','ADA','TRX','LINK','LTC'];
   const defaults = {lookback:3, atr:0.5, offset:0, rr:2, risk:100, ema:[21,55], emaPeriods:[21,55,114,233]};
   let settings = {...defaults};
@@ -17,6 +23,8 @@
   let historyExhausted = false;
   let historyFailed = false;
   let marketQuoteUsable = false;
+  let chartOrders = [];
+  let chartOrderRequest = null;
   const prices = ['entry','stop','target'];
   const item = () => catalog.find(row => row.instId === symbol);
   const tick = () => Number(item()?.tickSz) || 0.01;
@@ -69,8 +77,12 @@
     $('morePairs').textContent=expanded?'收起 ▴':'展开其余 7 个 ▾'; $('morePairs').setAttribute('aria-expanded',String(expanded));
   }
   function select(id) {
-    if (id !== symbol) resetQuickPosition();
+    if (id !== symbol) {
+      resetQuickPosition();
+      resetChartOrders();
+    }
     symbol=id; searchOpen=false; $('search').hidden=true; $('search').value=''; $('searchToggle').setAttribute('aria-expanded','false'); renderPairs(); loadChart(false);
+    refreshChartOrders();
   }
   $('searchToggle').onclick=()=>{searchOpen=!searchOpen; $('search').hidden=!searchOpen; $('searchToggle').setAttribute('aria-expanded',String(searchOpen)); if(searchOpen)$('search').focus(); renderPairs();};
   $('search').oninput=renderPairs; $('morePairs').onclick=()=>{expanded=!expanded;renderPairs();};
@@ -94,7 +106,7 @@
     $('createLong').disabled=$('createShort').disabled=!marketQuoteUsable||!data?.candles.length||!item()?.tradable||marketLoading;
     $('ticketSide').textContent=plan?(plan.side==='buy'?'买入开多':'卖出开空'):'RR 计划';
     $('rrValue').textContent=plan?(valid?'预期收益 / 风险  '+(Math.abs(plan.target-plan.entry)/Math.abs(plan.entry-plan.stop)).toFixed(2)+' R':'请核对风险金额和三个价格的位置。'):'点击 RR 多或 RR 空生成计划。';
-    RRChart.draw(data?.candles || [], valid?plan:null,settings.ema,tick(),adjust,chartViewChanged);
+    RRChart.draw(data?.candles || [], valid?plan:null,settings.ema,tick(),adjust,chartViewChanged,chartOrders,settings.ema.map(period=>settings.emaPeriods.indexOf(period)));
   }
   function validPlan() {
     if (!plan || !data || !marketQuoteUsable || !item()?.tradable || !(+$('risk').value>0) || prices.some(k=>!Number.isFinite(plan[k])||plan[k]<=0)) return false;
@@ -242,7 +254,7 @@
     try {const rows=await RRMarket.catalog(); if(seq!==catalogSeq)return; catalog=rows;renderPairs();await loadChart(Boolean(data));}
     catch(e){if(seq!==catalogSeq)return; $('marketStatus').textContent='目录读取失败 · '+e.message; if(!data)marketQuoteUsable=false;paintQuote();renderPlan();}
   }
-  $('refresh').onclick=loadCatalog;
+  $('refresh').onclick = () => {loadCatalog(); refreshChartOrders(true);};
   document.querySelectorAll('[data-tf]').forEach(button=>button.onclick=()=>{
     tf=button.dataset.tf; document.querySelectorAll('[data-tf]').forEach(b=>b.classList.toggle('active',b===button));loadChart(false);
   });
@@ -269,10 +281,16 @@
   prices.forEach(key=>{$(key).onchange=()=>{const value=$(key).valueAsNumber;if(Number.isFinite(value)&&value>0)adjust(key,value);else {if(plan)plan[key]=NaN;preview=null;renderPlan();} $(key).value=Number.isFinite(plan?.[key])?plan[key].toFixed(decimals()):'';};});
   $('risk').oninput=()=>{preview=null;renderPlan();}; $('mode').onchange=()=>{preview=null;};
   function summary(){ $('paramSummary').textContent='参考 '+settings.lookback+' 根 K 线 · ATR × '+settings.atr+' · 目标 '+settings.rr+' R · 每笔风险 '+settings.risk+' USDT'; }
-  function editParams(){
-    const f=$('paramForm');for(const key of ['lookback','atr','offset','rr','risk']) f.elements[key].value=settings[key];
-    f.querySelectorAll('[name=ema]').forEach((c,i)=>{c.checked=settings.ema.includes(settings.emaPeriods[i]);f.elements['emaPeriod'+i].value=settings.emaPeriods[i];});
-    $('params').showModal();
+  function editParams() {
+    const form = $('paramForm');
+    for (const key of ['lookback', 'atr', 'offset', 'rr', 'risk']) form.elements[key].value = settings[key];
+    form.querySelectorAll('[name=emaPeriod]').forEach((field, index) => {
+      field.value = settings.emaPeriods[index];
+    });
+    form.querySelectorAll('[name=ema]').forEach((field, index) => {
+      field.checked = settings.ema.includes(settings.emaPeriods[index]);
+    });
+    if (!$('params').open) $('params').showModal();
   }
   $('tradingParams').onclick=$('editParams').onclick=editParams;
   $('paramForm').onsubmit=e=>{e.preventDefault();const f=e.currentTarget;for(const k of ['lookback','atr','offset','rr','risk'])settings[k]=+f.elements[k].value;
@@ -339,6 +357,7 @@
   let credentialsRevision = 0;
   let positionSnapshot = [];
   let positionDetailsRequest = null;
+  let positionSpecsRequest = null;
   let activeAccountName = '';
   let activeAccountRevision = null;
   function showActiveAccount(name, status, revision = null) {
@@ -355,6 +374,10 @@
       const result = await native('getActiveAccount');
       if (revision !== credentialsRevision) return;
       showActiveAccount(result.configured ? result.name : '', '尚未添加账号', result.revision);
+      if (result.configured) {
+        if (!$('accountView').hidden) refreshOrders();
+        else refreshChartOrders();
+      }
     } catch (error) {
       if (revision === credentialsRevision) showActiveAccount('', error.message);
     }
@@ -402,6 +425,29 @@
     $('refreshPositionDetails').disabled = accountLoading || !positionSnapshot.length;
     $('positionTableStatus').textContent = '盘口与扩展估值按需刷新。';
   }
+  function cancelPositionSpecs() {
+    positionSpecsRequest?.abort();
+    positionSpecsRequest = null;
+  }
+  async function loadPositionSpecs(rows, seq, revision, accountRevision) {
+    if (!rows.length) return;
+    cancelPositionSpecs();
+    const controller = new AbortController(), snapshot = rows;
+    positionSpecsRequest = controller;
+    const idsByType = new Map();
+    for (const row of rows) {
+      if (!row.instId || !['OPTION','SWAP','FUTURES'].includes(row.instType)) continue;
+      if (!idsByType.has(row.instType)) idsByType.set(row.instType, []);
+      idsByType.get(row.instType).push(row.instId);
+    }
+    try {
+      const batches = await Promise.all([...idsByType].map(([type, ids]) => RRMarket.productSpecs(type, ids, controller.signal)));
+      if (positionSpecsRequest !== controller || seq !== accountSeq || revision !== credentialsRevision || accountRevision !== activeAccountRevision || positionSnapshot !== snapshot || controller.signal.aborted) return;
+      const instruments = new Map(batches.flat().map(spec => [spec.instId, spec]));
+      RRPositionTable.setDetails({ instruments });
+    } catch { /* Keep the table's explicit 张 fallback when public specifications are unavailable. */ }
+    finally { if (positionSpecsRequest === controller) positionSpecsRequest = null; }
+  }
 
   function renderBalance(payload){
     const account=payload?.data?.[0]||{};const summary=$('accountSummary');summary.replaceChildren();
@@ -435,6 +481,7 @@
     const seq = ++accountSeq;
     accountLoading = true;
     cancelPositionDetails();
+    cancelPositionSpecs();
     $('refreshPositionDetails').disabled = true;
     $('reloadAccount').disabled = true;
     $('accountStatus').textContent = '读取 OKX 持仓与权益…';
@@ -447,6 +494,7 @@
     RRPositionTable.render(positionSnapshot);
     $('positionTableStatus').textContent = positionSnapshot.length ? '盘口与扩展估值按需刷新。' : '';
     $('refreshPositionDetails').disabled = !positionSnapshot.length;
+    if (positions.status === 'fulfilled') loadPositionSpecs(positionSnapshot, seq, credentialsRevision, activeAccountRevision);
     if (positions.status === 'rejected') $('positionTable').textContent = positions.reason.message;
     if (balance.status === 'fulfilled') {
       renderBalance(balance.value);
@@ -481,21 +529,63 @@
     }
   }
 
-  async function refreshOrders() {
-    if (ordersRequest) return;
-    const request = {};
+  function resetChartOrders() {
+    chartOrderRequest = null;
+    chartOrders = [];
+    $('chartOrdersStatus').textContent = '';
+  }
+
+  async function refreshChartOrders(force = false) {
+    if (document.hidden || $('marketView').hidden || activeAccountRevision == null || !activeAccountName || !symbol.endsWith('-USDT-SWAP')) return;
+    if (chartOrderRequest) {
+      if (force) chartOrderRequest.refreshAgain = true;
+      return;
+    }
+    const instId = symbol;
+    const request = {refreshAgain:false};
+    chartOrderRequest = request;
+    try {
+      const result = await native('getInstrumentOrders', {instId, accountRevision:activeAccountRevision});
+      if (chartOrderRequest !== request) return;
+      chartOrders = (result.data || []).filter(row => row.instId === instId && ['live','partially_filled'].includes(row.state) && Number(row.px) > 0);
+      $('chartOrdersStatus').textContent = chartOrders.length ? '委托 ' + chartOrders.length + ' 笔' : '';
+      renderPlan();
+    } catch (error) {
+      if (chartOrderRequest !== request) return;
+      chartOrders = [];
+      $('chartOrdersStatus').textContent = '委托暂未核实';
+      renderPlan();
+    } finally {
+      if (chartOrderRequest === request) {
+        chartOrderRequest = null;
+        if (request.refreshAgain) refreshChartOrders();
+      }
+    }
+  }
+
+  async function refreshOrders(force = false) {
+    if (document.hidden || $('accountView').hidden || activeAccountRevision == null || !activeAccountName) return;
+    if (ordersRequest) {
+      if (force) ordersRequest.refreshAgain = true;
+      return;
+    }
+    const request = {refreshAgain:false};
     ordersRequest = request;
     $('reloadOrders').disabled = true;
-    $('orders').textContent = '读取未成交委托…';
+    $('ordersStatus').textContent = '读取 OKX 委托…';
     try {
-      const result = await native('getRecentOrders');
-      if (ordersRequest === request) listRows('orders', result.data || [], 'order');
+      const begin = new Date().setHours(0, 0, 0, 0);
+      const result = await native('getTodayOrders', {begin, accountRevision:activeAccountRevision});
+      if (ordersRequest !== request) return;
+      RROrders.render(result.data || []);
+      $('ordersStatus').textContent = result.partial ? '部分委托未取回，点刷新可重试。' : '';
     } catch (error) {
-      if (ordersRequest === request) $('orders').textContent = error.message;
+      if (ordersRequest === request) $('ordersStatus').textContent = error.message;
     } finally {
       if (ordersRequest === request) {
         ordersRequest = null;
         $('reloadOrders').disabled = false;
+        if (request.refreshAgain) refreshOrders();
       }
     }
   }
@@ -503,14 +593,29 @@
   $('reloadAccount').onclick = () => refreshAccount(true);
   $('refreshPositionDetails').onclick = refreshPositionDetails;
   $('quickRefresh').onclick = refreshQuickPosition;
-  $('reloadOrders').onclick = refreshOrders;
+  $('reloadOrders').onclick = () => refreshOrders(true);
+  function refreshOrderViews() {
+    refreshChartOrders(true);
+    refreshOrders(true);
+    if (!$('accountView').hidden) RROrders.refreshFollow();
+  }
+  RROrders.init({native, changed:refreshOrderViews, context:() => ({accountRevision:activeAccountRevision, accountName:activeAccountName})});
   window.onTradingStateChanged = () => {
     lastAccountRefreshAt = 0;
     refreshLast(false);
+    refreshOrderViews();
+  };
+  window.onOrderFollowChanged = () => {
+    if (!document.hidden && !$('accountView').hidden) RROrders.refreshFollow();
+  };
+  window.onOrderActionResult = (revision, message) => {
+    if (revision === activeAccountRevision) RROrders.setStatus(message);
   };
   window.onTradingCredentialsChanged = () => {
     credentialsRevision++;
+    resetChartOrders();
     cancelPositionDetails();
+    cancelPositionSpecs();
     positionSnapshot = [];
     accountSeq++;
     accountLoading = false;
@@ -534,7 +639,8 @@
     $('accountStatus').textContent = '';
     $('reloadAccount').disabled = false;
     ordersRequest = null;
-    $('orders').textContent = '按需读取';
+    RROrders.reset();
+    $('ordersStatus').textContent = '';
     $('reloadOrders').disabled = false;
     renderPlan();
     refreshActiveAccount();
@@ -569,8 +675,12 @@
     if (next === 'account') {
       refreshAccount();
       refreshLast(false);
+      refreshOrders();
+      RROrders.refreshFollow();
     } else {
       cancelPositionDetails();
+      cancelPositionSpecs();
+      if (next === 'market') refreshChartOrders();
     }
     window.scrollTo(0,0);
   });
@@ -578,11 +688,18 @@
     if (document.hidden) {
       stopHistory();
       cancelPositionDetails();
+      cancelPositionSpecs();
     } else {
       warmHistory();
+      refreshOrderViews();
     }
   });
   summary();syncPanels();renderPairs();paintQuote();renderPlan();loadCatalog();
   refreshActiveAccount();
-  setInterval(()=>{if(!document.hidden&&!$('marketView').hidden&&!$('review').open&&!marketLoading&&!plan&&item())loadChart(true);},30000);
+  setInterval(() => {
+    if (!document.hidden && !$('marketView').hidden) {
+      if (!$('review').open && !marketLoading && !plan && item()) loadChart(true);
+      if (chartOrders.length || $('chartOrdersStatus').textContent) refreshChartOrders();
+    }
+  }, 30000);
 })();

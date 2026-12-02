@@ -12,6 +12,7 @@ public final class RrOrderHarness {
     public static void main(String[] args) throws Exception {
         signatureMatchesOkxHmac();
         sizingRespectsRiskLotAndLimits();
+        amendmentCannotWidenTotalStopRisk();
         payloadContainsLimitAndAttachedLastExitOrders();
         System.out.println("PASS: RrOrder production JVM helper checks");
     }
@@ -45,6 +46,16 @@ public final class RrOrderHarness {
         JSONObject exit=exits.getJSONObject(0);
         check("last".equals(exit.getString("slTriggerPxType"))&&"-1".equals(exit.getString("slOrdPx")),"SL payload mismatch");
         check("last".equals(exit.getString("tpTriggerPxType"))&&"-1".equals(exit.getString("tpOrdPx")),"TP payload mismatch");
+    }
+    private static void amendmentCannotWidenTotalStopRisk() {
+        BigDecimal size = new BigDecimal("1.7"), distance = new BigDecimal("13");
+        BigDecimal wider = new BigDecimal("20"), lot = new BigDecimal("0.1");
+        BigDecimal reduced = RrOrder.sizeAtOrBelowStopRisk(size, distance, wider, lot, lot);
+        check(reduced.compareTo(new BigDecimal("1.1")) == 0, "amendment rounded fractional lots incorrectly");
+        check(reduced.multiply(wider).compareTo(size.multiply(distance)) <= 0, "amendment increased total stop risk");
+        check(RrOrder.sizeAtOrBelowStopRisk(size, distance, BigDecimal.ONE, lot, lot).compareTo(size) == 0,
+                "amendment increased size after a closer price");
+        expectIllegal(() -> RrOrder.sizeAtOrBelowStopRisk(size, distance, wider, lot, new BigDecimal("1.2")));
     }
     private static void check(boolean condition,String message) { if(!condition)throw new AssertionError(message); }
     private static void expectIllegal(Runnable action) { try { action.run(); } catch(IllegalArgumentException expected) { return; } throw new AssertionError("expected sizing rejection"); }
