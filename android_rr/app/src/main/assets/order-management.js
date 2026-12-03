@@ -72,9 +72,11 @@
         card.innerHTML='<div class="rr-order-top"><div><strong>'+esc(text(row,'instId','symbol')||'—')+'</strong><small>'+esc(({buy:'买入',sell:'卖出'})[side]||side)+' · '+esc(text(row,'ordTypeLabel','ordType')==='limit'?'限价':(text(row,'ordTypeLabel','ordType')||'—'))+'</small></div><span class="rr-order-state">'+esc(label)+'</span></div>'+
           '<div class="rr-order-stats"><div>委托价<b>'+esc(fmt(text(row,'px','price')) )+'</b></div><div>委托量<b>'+esc(this.amount(row,text(row,'sz','size','qty')) )+'</b></div><div>已成交<b>'+esc(this.amount(row,text(row,'accFillSz','filledSize','fillSz')) )+'</b></div></div>'+
           (follow?'<div class="rr-order-following">跟随运行中 · '+esc((follow.side||follow.targetSide)==='buy'?'买一':'卖一')+(follow.currentPx!=null?' · 最近价格 '+esc(fmt(follow.currentPx)):'')+'</div>':'');
+        if(row.isAlgo){const detail=document.createElement('div');detail.className='rr-order-stats';detail.textContent='算法委托 · '+({oco:'双向止盈止损',conditional:'止盈止损',trigger:'条件触发'}[row.ordType]||row.ordType)+' · '+[['止盈',row.tpTriggerPx,row.tpTriggerPxType],['止损',row.slTriggerPx,row.slTriggerPxType],['触发',row.triggerPx,row.triggerPxType]].filter(([,px])=>Number(px)>0).map(([label,px,type])=>label+' '+fmt(px)+' ('+(type||'last')+')').join(' · ');card.append(detail);}
         const actions=document.createElement('div');actions.className='rr-order-actions';
         const eligible=String(text(row,'instId','symbol')||'').endsWith('-USDT-SWAP')&&!!id&&['buy','sell'].includes(side)&&row.ordType==='limit';
-        if(follow){actions.innerHTML='<button type="button" class="follow-stop" data-order-action="stop-follow" data-ord-id="'+esc(id)+'">停止跟随</button>';}
+        if(row.isAlgo){}
+        else if(follow){actions.innerHTML='<button type="button" class="follow-stop" data-order-action="stop-follow" data-ord-id="'+esc(id)+'">停止跟随</button>';}
         else if(open&&eligible){actions.innerHTML='<button type="button" data-order-action="amend" data-ord-id="'+esc(id)+'">改单</button><button type="button" class="danger" data-order-action="cancel" data-ord-id="'+esc(id)+'">撤单</button><button type="button" class="follow-start" data-order-action="chase" data-ord-id="'+esc(id)+'">'+((side==='buy')?'挂买一':'挂卖一')+'</button>';}
         card.append(actions);list.append(card);
       }

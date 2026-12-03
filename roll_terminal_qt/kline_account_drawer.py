@@ -32,6 +32,7 @@ from okx_quant.pricing import format_decimal
 from okx_quant.pending_order_chase import chase_unavailable_reason, get_pending_order_chase_service, order_reference
 from roll_terminal_qt.account_positions_home import (
     POSITION_COLUMNS,
+    _POSITION_OPEN_VALUE_TOOLTIPS,
     _break_even_taker_fee_rate,
     _format_fill_history_exec_type,
     _format_fill_history_fee_cell,
@@ -63,7 +64,6 @@ from okx_quant.ui_shell import (
     _format_mark_price,
     _format_option_trade_side_display,
     _format_okx_ms_timestamp,
-    _format_optional_approx_usdt,
     _format_optional_decimal,
     _format_optional_decimal_fixed,
     _format_optional_integer,
@@ -71,6 +71,8 @@ from okx_quant.ui_shell import (
     _format_optional_usdt_precise,
     _format_position_avg_price,
     _format_position_avg_price_usdt,
+    _format_position_open_value_approx_usdt,
+    _format_position_option_open_premium,
     _format_position_market_value,
     _format_position_mark_price_usdt,
     _format_position_option_component_usdt,
@@ -84,7 +86,7 @@ from okx_quant.ui_shell import (
     _format_ratio,
     _position_delta_value,
     _position_realized_pnl_usdt,
-    _position_signed_open_value_approx_usdt,
+    _load_option_opening_fills,
     _position_theta_usdt,
     _position_unrealized_pnl_usdt,
 )
@@ -106,6 +108,7 @@ def _position_table_values(
     upl_usdt_prices: dict[str, object],
     position_instruments: dict[str, object],
     position_tickers: dict[str, object],
+    option_fills: dict[str, tuple[OkxFillHistoryItem, ...]] | None = None,
 ) -> list[object]:
     values = (
         _format_instrument_type(getattr(position, "inst_type", "-")),
@@ -126,8 +129,10 @@ def _position_table_values(
         _format_position_mark_price_usdt(position, upl_usdt_prices),
         _format_position_avg_price(position, position_instruments),
         _format_position_avg_price_usdt(position, upl_usdt_prices),
-        _format_optional_approx_usdt(_position_signed_open_value_approx_usdt(position, position_instruments, upl_usdt_prices)),
-        "-",  # option premium is only calculated in the full holdings view
+        _format_position_open_value_approx_usdt(
+            position, position_instruments, upl_usdt_prices, option_fills=option_fills,
+        ),
+        _format_position_option_open_premium(position, position_instruments, option_fills=option_fills),
         _format_optional_decimal_fixed(
             _position_break_even_price(position, upl_usdt_prices, fee_rate=_break_even_taker_fee_rate({}, inst_type=getattr(position, "inst_type", ""))),
             places=2,
@@ -500,6 +505,7 @@ class KlineAccountDrawer(QWidget):
         self._history_generation = 0
         self._history_orders_requested = False
         self._fill_history_loaded = False
+        self._position_fill_history_requested = False
         self._position_history_loaded = False
         self._fill_history_thread: FillHistoryFeedThread | None = None
         self._position_history_thread: PositionHistoryFeedThread | None = None
@@ -627,6 +633,9 @@ class KlineAccountDrawer(QWidget):
             ["合约 / 分组", *[heading for _column_id, heading, _width, _alignment in POSITION_COLUMNS]],
             column_defs=(("contract", "合约 / 分组", 220, Qt.AlignmentFlag.AlignLeft), *POSITION_COLUMNS),
         )
+        for column_id, tooltip in _POSITION_OPEN_VALUE_TOOLTIPS.items():
+            column = _POSITION_COLUMN_IDS.index(column_id) + 1
+            self._positions_table.horizontalHeaderItem(column).setToolTip(tooltip)
         positions_tab = QWidget()
         positions_layout = QVBoxLayout(positions_tab)
         positions_layout.setContentsMargins(0, 0, 0, 0)
@@ -744,6 +753,7 @@ class KlineAccountDrawer(QWidget):
         self._history_generation += 1
         self._position_history_render_generation += 1
         self._fill_history_loaded = False
+        self._position_fill_history_requested = False
         self._position_history_loaded = False
         self._fill_history_items = ()
         self._fill_history_instruments.clear()
@@ -923,13 +933,22 @@ class KlineAccountDrawer(QWidget):
         upl_usdt_prices = dict(self._snapshot.upl_usdt_prices or {})
         position_instruments = dict(self._snapshot.position_instruments or {})
         position_tickers = dict(self._snapshot.position_tickers or {})
+        option_fills = _load_option_opening_fills(self._profile_name, self._environment)
+        open_value_column = 1 + _POSITION_COLUMN_INDEX["open_value_usdt"]
+        needs_fill_history = False
         for row, position in enumerate(positions):
             values = _position_table_values(
                 position,
                 upl_usdt_prices=upl_usdt_prices,
                 position_instruments=position_instruments,
                 position_tickers=position_tickers,
+                option_fills=option_fills,
             )
+            premium_column = 1 + _POSITION_COLUMN_INDEX["option_premium"]
+            if getattr(position, "inst_type", "") == "OPTION" and (
+                values[open_value_column] == "-" or values[premium_column] == "-"
+            ):
+                needs_fill_history = True
             for column, value in enumerate(values):
                 item = QTableWidgetItem(self._format_value(value))
                 self._positions_table.setItem(row, column, item)
@@ -942,6 +961,10 @@ class KlineAccountDrawer(QWidget):
                         self._positions_table.item(row, column).setForeground(pnl_color)
                 except (TypeError, ValueError):
                     pass
+        if needs_fill_history and not self._position_fill_history_requested and self._tabs.currentIndex() == 1:
+            self._position_fill_history_requested = True
+            self._fill_history_loaded = False
+            self._ensure_fill_history_loaded()
 
     def _flatten_selected_position(self) -> None:
         row = self._positions_table.currentRow()
@@ -1132,7 +1155,9 @@ class KlineAccountDrawer(QWidget):
         self._fill_history_instruments = dict(payload.get("instruments", {}) or {})
         self._fill_history_usdt_prices = dict(payload.get("usdt_prices", {}) or {})
         self._fill_history_loaded = True
-        if self._tabs.currentIndex() == 3:
+        if self._tabs.currentIndex() == 1:
+            self._schedule_active_table_refresh()
+        elif self._tabs.currentIndex() == 3:
             scope = str(self._scope_combo.currentData() or "symbol")
             self._populate_fill_history_table(
                 filter_account_items(self._fill_history_items, scope=scope, symbol=self._symbol)
@@ -1376,6 +1401,8 @@ def _shared_refresh_data(self: KlineAccountDrawer) -> None:
     # The visible tab is filled from the cached snapshot on the next event
     # loop pass, so the drawer itself can become visible without waiting for
     # any table construction or network reconciliation.
+    if self._tabs.currentIndex() == 1:
+        self._position_fill_history_requested = False
     self._schedule_active_table_refresh()
     self._orders_refresh_deferred_timer.stop()
     self._orders_refresh_waiting_for_realtime = False

@@ -20,6 +20,36 @@
     return value === null || multiplier === null ? null : value * multiplier;
   }
 
+  function originalOptionValues(row, instrument, fills) {
+    const created = positive(row.cTime), updated = positive(row.uTime), contracts = Math.abs(numeric(row.pos) ?? 0);
+    const ctVal = positive(instrument?.ctVal), multiplier = positive(instrument?.ctMult) ?? 1;
+    if (!created || !updated || !contracts || !ctVal || !instrument?.ctValCcy || !Array.isArray(fills)) return null;
+    const posSide = String(row.posSide || 'net').toLowerCase();
+    const selected = fills.filter(fill => fill.instId === row.instId && String(fill.posSide || 'net').toLowerCase() === posSide &&
+      (!fill.mgnMode || fill.mgnMode === row.mgnMode) && Number(fill.fillTime) >= created && Number(fill.fillTime) <= updated)
+      .sort((a,b) => Number(a.fillTime)-Number(b.fillTime) || String(a.billId||a.tradeId||'').length-String(b.billId||b.tradeId||'').length || String(a.billId||a.tradeId||'').localeCompare(String(b.billId||b.tradeId||'')));
+    if (!selected.length || Number(selected[0].fillTime) !== created) return null;
+    let quantity=0, native=0, usd=0;
+    for (const fill of selected) {
+      const size=positive(fill.fillSz);
+      if (size === null || !['buy','sell'].includes(fill.side)) return null;
+      const next=quantity+(fill.side==='buy'?size:-size);
+      if (next===0 || quantity*next<0) { native=0; usd=0; }
+      const opened=quantity*next<=0?Math.abs(next):Math.max(0,Math.abs(next)-Math.abs(quantity));
+      quantity=next;
+      if (!opened) continue;
+      const price=positive(fill.fillPx);
+      const settlement=instrument.settleCcy || row.ccy;
+      const rate=stablecoins.has(settlement)?1:positive(fill.fillIdxPx);
+      const usdPrice=positive(fill.fillPxUsd) ?? (price!==null && rate!==null ? price*rate : null);
+      native=price===null||native===null?null:native+opened*price;
+      usd=usdPrice===null||usd===null?null:usd+opened*usdPrice;
+    }
+    const expected=posSide==='short'?-contracts:(posSide==='long'?contracts:numeric(row.pos));
+    if (expected===null || Math.abs(quantity-expected)>1e-8) return null;
+    return {native:times(native,ctVal*multiplier),usd:times(usd,ctVal*multiplier)};
+  }
+
   function build(row, details = {}) {
     const instrument = details.instruments?.get(row.instId);
     const ticker = details.quotes?.get(row.instId);
@@ -58,6 +88,7 @@
     const positionSize = sign * (baseAmount ?? contracts);
     const sizeCcy = baseAmount === null ? '张' : (inverse ? base : contractCcy);
     const priceFx = toUsdt(priceCcy);
+    const original = isOption ? originalOptionValues(row, instrument, details.optionFills?.get(row.instId)) : null;
     const pnlFx = toUsdt(settleCcy);
     const optionKind = isOption ? tokens.at(-1) : '';
     const strike = isOption ? positive(tokens.at(-2)) : null;
@@ -71,6 +102,11 @@
     const timeValue = valuationPx === null || intrinsicValue === null ? null : valuationPx - intrinsicValue;
 
     const upl = numeric(row.upl);
+    const reportedUplRatio = numeric(row.uplRatio);
+    const initialMargin = positive(row.imr);
+    // Match the local terminal's OKX uplRatio; when OPTION rows omit it, use
+    // unrealized PnL divided by initial margin as the same percentage basis.
+    const uplRatio = reportedUplRatio ?? (isOption && upl !== null && initialMargin !== null ? upl / initialMargin : null);
     const realizedPnl = numeric(row.realizedPnl);
     const marketValueCcy = inverse ? contractCcy : priceCcy;
     let marketValue = inverse ? amount : times(amount, valuationPx);
@@ -100,12 +136,12 @@
       intrinsicValue, intrinsicValueUsdt: times(intrinsicValue, priceFx),
       bidPx, bidUsdt: times(bidPx, priceFx), askPx, askUsdt: times(askPx, priceFx),
       priceCcy, markPx, avgPx, avgUsdt: isOption ? times(avgPx, priceFx) : null,
-      openValueUsdt: times(times(avgPx, baseAmount), times(sign, priceFx)),
-      optionPremium: isOption ? times(times(avgPx, amount), sign) : null,
+      openValueUsdt: isOption ? (original?.usd ?? null) : times(times(avgPx, baseAmount), times(sign, priceFx)),
+      optionPremium: isOption ? (original?.native ?? null) : null,
       breakEvenPx: positive(row.bePx), breakEvenCcy: isOption ? indexCcy : priceCcy,
       positionSize, sizeCcy, positionSizeCcy: sizeCcy, contracts, direction,
       optionSides: optionSides[optionKind + ':' + direction] ?? null,
-      upl, uplRatio: numeric(row.uplRatio), uplUsdt: times(upl, pnlFx),
+      upl, uplRatio, uplUsdt: times(upl, pnlFx),
       realizedPnl, realizedUsdt: times(realizedPnl, pnlFx), pnlCcy: settleCcy, closeFee,
       marketValue, marketValueCcy, marketValueUsdt: times(marketValue, toUsdt(marketValueCcy)),
       closeFeeUnavailable: fee === null ? '未取得手续费率' : (closePx === null || amount === null ? '缺少平仓估值数据' : ''),

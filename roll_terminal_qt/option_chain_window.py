@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, time, timedelta
 from decimal import Decimal, InvalidOperation
 
 from PySide6.QtCore import QSettings, Qt, QTimer
@@ -43,6 +43,8 @@ class OptionChainWindow(QMainWindow):
         self._sized_columns = False
         self._geometry_ready = False
         self._last_refresh_by_family = {}
+        self._display_row_to_chain_index = []
+        self._expiry_countdown_rows = {}
 
         root = QWidget()
         self.setCentralWidget(root)
@@ -130,7 +132,7 @@ class OptionChainWindow(QMainWindow):
         hidden = set(saved if isinstance(saved, list) else [saved])
         self._column_actions = {}
         for key, label in self._columns:
-            if key == "strike" or key in self._column_actions:
+            if key in {"strike", "expiry"} or key in self._column_actions:
                 continue
             action = menu.addAction(label)
             action.setCheckable(True)
@@ -139,6 +141,10 @@ class OptionChainWindow(QMainWindow):
             self._column_actions[key] = action
             self._set_column_visible(key, key not in hidden, save=False)
         layout.addWidget(self._table, 1)
+        self._countdown_timer = QTimer(self)
+        self._countdown_timer.setInterval(60_000)
+        self._countdown_timer.timeout.connect(self._refresh_expiry_countdowns)
+        self._countdown_timer.start()
         actions = QHBoxLayout()
         for label, option_type, side in (("添加认购买入", "C", "buy"), ("添加认购卖出", "C", "sell"),
                                          ("添加认沽买入", "P", "buy"), ("添加认沽卖出", "P", "sell")):
@@ -183,6 +189,8 @@ class OptionChainWindow(QMainWindow):
             self._render()
         else:
             self._rows = []
+            self._display_row_to_chain_index = []
+            self._expiry_countdown_rows = {}
             self._table.setRowCount(0)
             self._refresh()
 
@@ -361,6 +369,8 @@ class OptionChainWindow(QMainWindow):
         spot = snapshot.coin_usdt_price or snapshot.underlying_price
         if near and not spot:
             self._rows = []
+            self._display_row_to_chain_index = []
+            self._expiry_countdown_rows = {}
             self._table.setRowCount(0)
             self._status.setText("当前价格不可用，无法按当前价格周围筛选")
             return
@@ -374,28 +384,138 @@ class OptionChainWindow(QMainWindow):
             if self._expiry and expiry != self._expiry:
                 continue
             grouped.setdefault(expiry, []).append(_build_option_quote(instrument, snapshot.tickers_by_inst_id.get(instrument.inst_id)))
-        self._rows = [(expiry, row) for expiry in sorted(grouped) for row in build_option_chain_rows(grouped[expiry])
-                      if (low is None or row.strike >= low) and (high is None or row.strike <= high)]
-        self._table.setRowCount(len(self._rows))
-        for row_index, (expiry, row) in enumerate(self._rows):
-            call = self._quote_values(row.call_quote, snapshot)
-            put = self._quote_values(row.put_quote, snapshot)
-            values = [call.get(key, "") for key, _ in self._left] + [format_option_expiry_label(expiry), format_decimal(row.strike)] + [put.get(key, "") for key, _ in self._right]
-            for index, ((key, _), value) in enumerate(zip(self._columns, values)):
-                item = QTableWidgetItem(value)
-                item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                color = "#0f6b78" if key.endswith("_usdt") else {"bid": "#13803d", "ask": "#c23b3b", "mark": "#2563eb", "iv": "#7c3aed"}.get(key)
-                if color:
-                    item.setForeground(QColor(color))
-                self._table.setItem(row_index, index, item)
+        market_rows_by_expiry = {expiry: build_option_chain_rows(grouped[expiry]) for expiry in sorted(grouped)}
+        self._rows = [
+            (expiry, row)
+            for expiry, market_rows in market_rows_by_expiry.items()
+            for row in market_rows
+            if (low is None or row.strike >= low) and (high is None or row.strike <= high)
+        ]
+        for old_row in range(self._table.rowCount()):
+            for old_column in range(self._table.columnCount()):
+                if self._table.rowSpan(old_row, old_column) > 1 or self._table.columnSpan(old_row, old_column) > 1:
+                    self._table.setSpan(old_row, old_column, 1, 1)
+        rows_by_expiry = {}
+        for expiry, row in self._rows:
+            rows_by_expiry.setdefault(expiry, []).append(row)
+        visible_rows = sum(len(rows) + 1 for rows in rows_by_expiry.values())
+        self._table.setRowCount(visible_rows)
+        self._table.clearContents()
+        self._display_row_to_chain_index = []
+        self._expiry_countdown_rows = {}
+        row_index = 0
+        left_count = len(self._left)
+        right_start = left_count + 2
+        for expiry, expiry_rows in rows_by_expiry.items():
+            self._table.setSpan(row_index, 0, 1, left_count)
+            self._table.setSpan(row_index, left_count, 1, 2)
+            self._table.setSpan(row_index, right_start, 1, len(self._right))
+            summary_text, countdown = self._expiry_header_values(
+                snapshot, expiry, market_rows_by_expiry.get(expiry, expiry_rows)
+            )
+            left_item = QTableWidgetItem(summary_text)
+            left_item.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+            center_item = QTableWidgetItem(format_option_expiry_label(expiry).replace("-", "/"))
+            center_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            center_item.setForeground(QColor("#17324d"))
+            center_font = center_item.font()
+            center_font.setPointSize(max(10, center_font.pointSize()))
+            center_font.setBold(True)
+            center_item.setFont(center_font)
+            right_item = QTableWidgetItem(countdown)
+            right_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            for item in (left_item, center_item, right_item):
+                item.setBackground(QColor("#eef3f8"))
+            self._table.setItem(row_index, 0, left_item)
+            self._table.setItem(row_index, left_count, center_item)
+            self._table.setItem(row_index, right_start, right_item)
+            self._expiry_countdown_rows[row_index] = expiry
+            self._display_row_to_chain_index.append(None)
+            row_index += 1
+            for chain_index, row in enumerate(self._rows):
+                if row[0] != expiry:
+                    continue
+                _, chain_row = row
+                call = self._quote_values(chain_row.call_quote, snapshot)
+                put = self._quote_values(chain_row.put_quote, snapshot)
+                values = (
+                    [call.get(key, "") for key, _ in self._left]
+                    + ["", format_decimal(chain_row.strike)]
+                    + [put.get(key, "") for key, _ in self._right]
+                )
+                self._display_row_to_chain_index.append(chain_index)
+                for column, ((key, _), value) in enumerate(zip(self._columns, values)):
+                    item = QTableWidgetItem(value)
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                    color = "#0f6b78" if key.endswith("_usdt") else {"bid": "#13803d", "ask": "#c23b3b", "mark": "#2563eb", "iv": "#7c3aed"}.get(key)
+                    if color:
+                        item.setForeground(QColor(color))
+                    self._table.setItem(row_index, column, item)
+                row_index += 1
         self._status.setText(f"{self._family}　标的≈{format_decimal(spot) if spot else '—'} USDT　{len(self._rows)} 行")
+
+    def _expiry_header_values(self, snapshot, expiry, expiry_rows):
+        underlying = snapshot.underlying_price
+        atm_row = min(
+            expiry_rows,
+            key=lambda row: abs(row.strike - underlying) if underlying is not None and underlying > 0 else Decimal("Infinity"),
+            default=None,
+        )
+        atm_strike_text = format_decimal(atm_row.strike) if atm_row is not None else "—"
+        atm_vols = []
+        if atm_row is not None:
+            for quote in (atm_row.call_quote, atm_row.put_quote):
+                if quote is None:
+                    continue
+                summary = snapshot.option_summaries_by_inst_id.get(quote.instrument.inst_id, {})
+                try:
+                    vol = Decimal(str(summary.get("markVol")))
+                except Exception:
+                    continue
+                if vol.is_finite() and vol >= 0:
+                    atm_vols.append(vol)
+        atm_vol_text = "—"
+        if atm_vols:
+            atm_vol_text = _format_option_summary_value(sum(atm_vols) / len(atm_vols), percent=True)
+        underlying_text = format_decimal(underlying) if underlying is not None and underlying > 0 else "—"
+        summary_text = f"标的≈{underlying_text} | 平值行权价 {atm_strike_text} | ATM 波动率 {atm_vol_text}"
+        return summary_text, self._format_expiry_countdown(expiry)
+
+    @staticmethod
+    def _format_expiry_countdown(expiry):
+        try:
+            now = datetime.now().astimezone()
+            expiry_day = datetime.strptime(expiry, "%y%m%d").date()
+            expiry_at = datetime.combine(expiry_day, time(16, 0), tzinfo=now.tzinfo)
+            remaining = expiry_at - now
+        except (TypeError, ValueError):
+            return "到期时间不可用"
+        if remaining.total_seconds() <= 0:
+            return "已到期"
+        total_minutes = int(remaining.total_seconds() // 60)
+        days, remainder = divmod(total_minutes, 24 * 60)
+        hours, minutes = divmod(remainder, 60)
+        parts = []
+        if days:
+            parts.append(f"{days} 天")
+        if hours or days:
+            parts.append(f"{hours} 小时")
+        parts.append(f"{minutes} 分")
+        return "距离到期还有 " + " ".join(parts)
+
+    def _refresh_expiry_countdowns(self):
+        for row_index, expiry in tuple(self._expiry_countdown_rows.items()):
+            item = self._table.item(row_index, len(self._left) + 2)
+            if item is not None:
+                item.setText(self._format_expiry_countdown(expiry))
 
     def _add_leg(self, option_type, side):
         index = self._table.currentRow()
-        if index < 0 or index >= len(self._rows):
+        chain_index = self._data_index_for_table_row(index)
+        if chain_index is None:
             QMessageBox.information(self, "添加策略腿", "请先选择一个行权价。")
             return
-        row = self._rows[index][1]
+        row = self._rows[chain_index][1]
         quote = row.call_quote if option_type == "C" else row.put_quote
         if quote is None:
             QMessageBox.information(self, "添加策略腿", "该行没有对应合约。")
@@ -411,10 +531,11 @@ class OptionChainWindow(QMainWindow):
 
     def _open_linked_chart(self):
         index = self._table.currentRow()
-        if index < 0 or index >= len(self._rows):
+        chain_index = self._data_index_for_table_row(index)
+        if chain_index is None:
             QMessageBox.information(self, "期权联动 K 线", "请先选择一个行权价。")
             return
-        chain_row = self._rows[index][1]
+        chain_row = self._rows[chain_index][1]
         if chain_row.call_quote is None and chain_row.put_quote is None:
             QMessageBox.information(self, "期权联动 K 线", "当前行没有可用的认购或认沽合约。")
             return
@@ -430,6 +551,11 @@ class OptionChainWindow(QMainWindow):
             put_quote=chain_row.put_quote,
             bar="1H",
         )
+
+    def _data_index_for_table_row(self, table_row):
+        if table_row < 0 or table_row >= len(self._display_row_to_chain_index):
+            return None
+        return self._display_row_to_chain_index[table_row]
 
     def _open_strategy(self):
         if self._strategy is not None and self._strategy._legs and self._pending:

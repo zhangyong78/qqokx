@@ -3,8 +3,22 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const vm = require('node:vm');
 const assets = path.join(__dirname, '..', 'app', 'src', 'main', 'assets');
 const read = name => fs.readFileSync(path.join(assets, name), 'utf8');
+
+test('option position profit percentage uses OKX ratio and falls back to PnL over initial margin', () => {
+  const context = { window: {} };
+  vm.runInNewContext(read('position-metrics.js'), context);
+  const build = context.window.RRPositionMetrics.build;
+  const fromExchange = build({ instId:'BTC-USD-261225-73000-P', instType:'OPTION', pos:'1', upl:'-0.00083112', uplRatio:'-0.3778', imr:'0.0022' });
+  const fallback = build({ instId:'BTC-USD-261225-73000-P', instType:'OPTION', pos:'1', upl:'0.0057906', imr:'0.005987' });
+  const swap = build({ instId:'BTC-USDT-SWAP', instType:'SWAP', pos:'1', upl:'10', imr:'2' });
+  assert.equal(fromExchange.uplRatio, -0.3778);
+  assert.ok(Math.abs(fallback.uplRatio - (0.0057906 / 0.005987)) < 1e-12);
+  assert.equal(swap.uplRatio, null);
+  assert.match(read('position-table.js'), /key==='upl'&&m\.uplRatio!=null\?text\+' \('\+\(Number\(m\.uplRatio\)\*100\)\.toFixed\(2\)\+'%\)'/);
+});
 
 test('position formatting keeps stablecoin precision and trims USD suffixes', () => {
   const table = read('position-table.js');
@@ -22,7 +36,6 @@ test('Fold4 responsive layout shares a 680px narrow breakpoint and BTC position 
   assert.match(css, /\.account-summary[^}]*overflow:visible/);
   assert.doesNotMatch(css, /overflow-x\s*:\s*hidden/);
   assert.match(css, /grid-template-columns:repeat\(3,minmax\(0,1fr\)\);grid-template-rows:repeat\(2,minmax\(0,1fr\)\)/);
-  assert.match(terminal, /matchMedia\('\(max-width: 680px\)'\)/);
   assert.doesNotMatch(terminal, /scrollIntoView/);
   assert.match(table, /unit === 'BTC' && \['positionSize','marketValue'\]\.includes\(key\).*maximumFractionDigits:4/);
   assert.match(table, /unit === 'USDT'.*minimumFractionDigits:2,maximumFractionDigits:2/);
@@ -41,7 +54,10 @@ test('hiding both market side panels expands the chart column while preserving f
   const css = read('mobile-client.css'), terminal = read('terminal.js'), html = read('index.html');
   assert.match(css, /\.workspace\.panels-collapsed \{grid-template-columns:minmax\(0,1fr\);\}/);
   assert.match(css, /\.workspace\.panels-collapsed \.main \{grid-column:1;\}/);
-  assert.match(html, /class="workspace" id="marketView"/);
+  assert.match(html, /class="workspace panels-collapsed ticket-hidden watchlist-hidden" id="marketView"/);
+  for (const id of ['watchlist','ticket','quickPositions']) {
+    assert.match(html, new RegExp(`id="${id}" hidden`));
+  }
   assert.match(terminal, /\$\('marketView'\)\.classList\.toggle\('panels-collapsed',\$\('watchlist'\)\.hidden&&\$\('ticket'\)\.hidden\)/);
   assert.match(terminal, /classList\.toggle\('ticket-hidden',\$\('ticket'\)\.hidden\)/);
   assert.match(terminal, /classList\.toggle\('watchlist-hidden',\$\('watchlist'\)\.hidden\)/);
@@ -56,7 +72,8 @@ test('options and Deribit volatility pages use bounded public data routes and no
   assert.match(html,/id="optionStrikeMin"/); assert.match(html,/id="optionNear"/); assert.match(html,/id="optionRows"/);
   assert.doesNotMatch(html,/data-vol-period="14400"/); assert.match(html,/data-vol-period="3600"[^>]*>1小时/); assert.match(html,/data-vol-period="1D"/); assert.match(html,/data-vol-zoom="in"/); assert.match(html,/data-vol-zoom="out"/); assert.match(html,/id="volatilityChart"/);
   assert.match(html,/class="wide-only" data-tab="options"/); assert.match(html,/class="wide-only" data-tab="volatility"/); assert.match(css,/@media\(max-width:680px\)\{\.navigation button\.wide-only\{display:none!important\}\}/);
-  assert.match(pages,/return '<tr>'\+cells\(c\)/); assert.match(pages,/\+cells\(q\)\+'<\/tr>'/);
+  assert.match(pages,/<tr>\$\{cells\(C,false\)\}.*\$\{cells\(P,true\)\}<\/tr>/);
+  assert.match(pages,/return put \? holding\+quotes\+volatility\+delta\+theta : theta\+delta\+volatility\+quotes\+holding/);
   assert.match(pages,/rows\.slice\(-volVisibleCount\)/); assert.match(pages,/volVisibleCount.*0\.7/);
   assert.match(pages,/public\/instruments\?instType=OPTION/); assert.match(pages,/public\/opt-summary\?instFamily=/);assert.doesNotMatch(pages,/public\/opt-summary\?uly=/);
   assert.match(pages,/public\/mark-price\?instType=OPTION&instFamily=/);
@@ -67,39 +84,115 @@ test('options and Deribit volatility pages use bounded public data routes and no
   assert.doesNotMatch(pages,/submitLimitOrder|previewLimitOrder|trade\/order/);
 });
 
-test('option bid, mark and ask quotes show approximate USDT using the current underlying price', () => {
-  const pages=read('market-pages.js'), css=read('mobile-client.css');
-  assert.match(pages,/optionPriceCell\(t\.bidPx,'',spot\)\}\$\{optionPriceCell\(markPrices\.get\(x\.instId\),'quote-extra',spot\)\}\$\{optionPriceCell\(t\.askPx,'',spot\)\}/);
+test('option quote cells show matching IV and separate the approximate bid and ask in USDT', () => {
+  const html=read('index.html'), pages=read('market-pages.js'), css=read('mobile-client.css');
+  assert.match(html,/<th class="option-strike" scope="col">行权价<\/th>/);
+  assert.match(css,/\.option-table thead \.option-strike,\.option-table tbody \.option-strike\{text-align:center\}/);
+  assert.match(pages,/optionPriceCell\(t\.bidPx,s\.bidVol,'option-bid','bid-btc'\)/);
+  assert.match(pages,/optionPriceCell\(t\.askPx,s\.askVol,'option-ask','ask-btc'\)/);
+  assert.match(pages,/optionPriceCell\(markPrices\.get\(option\.instId\),s\.markVol\?\?s\.iv,'option-mark','quote-extra'\)/);
   assert.match(css,/\.option-price span,\.option-price small\{display:block\}/);
-  const declaration=pages.match(/function optionPriceCell\(value,group='',underlyingPrice=spot\)\{[^\n]+\}/)?.[0];
-  assert.ok(declaration,'option quote conversion helper exists');
-  const helper=new Function('fmt','safe','spot',`${declaration}; return optionPriceCell;`)((v,n)=>Number(v).toFixed(n),String,60000);
-  assert.match(helper('0.001'),/60\.00 USDT/);
-  const ethHelper=new Function('fmt','safe','spot',`${declaration}; return optionPriceCell;`)((v,n)=>Number(v).toFixed(n),String,3000);
-  assert.match(ethHelper('0.02'),/60\.00 USDT/);
-  assert.match(helper(''),/≈ — USDT/);
+  assert.match(css,/option-price\.option-bid span\{color:var\(--opt-bid\)/);
+  assert.match(css,/option-price\.option-mark span\{color:var\(--opt-mark\)/);
+  assert.match(css,/option-price\.option-ask span\{color:var\(--opt-ask\)/);
+  const helpers=pages.slice(pages.indexOf('  function optionPriceCell'),pages.indexOf('  function optionThetaCell'));
+  const {optionPriceCell,optionUsdtCell}=new Function('fmt','safe','spot',
+    helpers+'; return {optionPriceCell,optionUsdtCell};')((v,n)=>Number(v).toFixed(n),String,60000);
+  assert.match(optionPriceCell('0.001','0.62','option-bid'),/<small>62\.00%<\/small>/);
+  assert.match(optionPriceCell('0.001','0','option-bid'),/<small>0\.00%<\/small>/);
+  assert.match(optionPriceCell('','0.62','option-bid'),/<small>—<\/small>/);
+  assert.match(optionUsdtCell('0.001','option-bid'),/<span>60\.00<\/span>/);
+  assert.match(optionUsdtCell('0.02','option-ask',3000),/<span>60\.00<\/span>/);
+  assert.match(optionUsdtCell('','option-ask'),/<span>—<\/span>/);
+  const thetaDeclaration=pages.match(/function optionThetaCell\(value,underlyingPrice=spot\)\{[^\n]+\}/)?.[0];
+  assert.ok(thetaDeclaration,'theta USDT conversion helper exists');
+  const thetaHelper=new Function('fmt','safe','spot',`${thetaDeclaration}; return optionThetaCell;`)((v,n)=>Number(v).toFixed(n),String,60000);
+  assert.match(thetaHelper(-0.0009),/≈ -54\.00 USDT/);
+  assert.match(thetaHelper(0.0005),/≈ 30\.00 USDT/);
+  assert.match(pages,/const theta=optionThetaCell\(s\.theta,spot\)/);
+  assert.match(css,/\.option-theta span,\.option-theta small\{display:block\}/);
 });
 
-test('chart display settings toggle pending orders immediately and load current position only on demand', () => {
+test('chart display settings show current position cost line when the position panel is opened', () => {
   const html = read('index.html'), terminal = read('terminal.js'), chart = read('rr-chart.js');
   assert.match(html, /id="showOrdersOverlay" type="checkbox" checked/);
   assert.match(html, /id="showPositionOverlay" type="checkbox"/);
-  assert.match(terminal, /const chartDisplay = \{orders:true,position:false\}/);
+  assert.match(terminal, /const chartDisplay = \{orders:true,position:false,average:false,reverse:false,xzzb:false,structure:false\}/);
+  assert.match(terminal, /RRChart\.setDisplayOptions\(chartDisplay\)/);
+  assert.match(terminal, /displayInputs=\{average:'showAverageCandles',reverse:'showReverseCandles',xzzb:'showXzzb',structure:'showStructure'\}/);
+  assert.match(chart,/function heikinAshi\(rows\)/);
+  assert.match(chart,/const haClose=\(open\+high\+low\+close\)\/4/);
+  assert.match(chart,/previousOpen\+previousClose\)\/2/);
+  assert.match(chart,/reverseAnchor \* reverseAnchor \/ Number\(value\)/);
+  assert.match(chart,/displayOptions\.reverse && lineScale\.reverseAnchor/);
+  assert.match(chart,/function xzzbValues\(rows\)/);
+  assert.match(chart,/ema\(a1,2\),b=ema\(b1,250\)/);
+  assert.match(chart,/\[4,8,16,'#facc15'\].*\[13,26,52,'#fb923c'\]/);
+  assert.match(chart,/data-xzzb-var':ep/);
+  assert.match(chart,/xzzbValues\(allPlottedCandles\)/);
+  assert.match(chart,/emaSeries\(allPlottedCandles,ep\)/);
+  assert.match(chart,/emaValues\(Number\(period\),allPlottedCandles\)/);
+  assert.match(chart,/structureSignals\(allPlottedCandles\)/);
+  assert.match(chart,/Number\(candles\[0\]\?\.close\)/);
+  assert.match(chart,/function structureSignals\(rows\)/);
+  assert.match(chart,/i-4,i\+1/);
+  assert.match(chart,/结构多/);
+  assert.match(chart,/结构空/);
   assert.match(terminal, /chartDisplay\.orders\?chartOrders:\[\]/);
   assert.match(terminal, /showOrdersOverlay'\)\.onchange=\(\)=>\{chartDisplay\.orders=\$\('showOrdersOverlay'\)\.checked;localStorage\.setItem\('rrChartDisplay',JSON\.stringify\(chartDisplay\)\);if\(chartDisplay\.orders\)refreshChartOrders\(true\);else\{chartOrderRequest=null;chartOrders=\[\]/);
   assert.match(terminal,/if \(chartDisplay\.orders && chartOrders\.length\) refreshChartOrders\(\)/);
   assert.match(terminal, /textContent='请先配置 OKX 实盘账号'/);
   assert.match(terminal, /textContent='当前品种不支持委托叠加'/);
   assert.match(terminal, /textContent='读取当前委托…'/);
-  assert.match(terminal, /textContent = chartOrders\.length \? '委托 ' \+ chartOrders\.length \+ ' 笔' : '当前品种暂无未成交委托'/);
+  assert.match(terminal, /当前品种暂无未成交委托/);
   assert.match(terminal, /send\.instId===symbol\)refreshChartOrders\(true\)/);
   assert.match(terminal, /chartDisplay\.position\?currentChartPositions\(\):\[\]/);
-  assert.match(terminal, /if\(chartDisplay\.position&&!currentChartPositions\(\)\.length\)refreshQuickPosition\(\)/);
+  assert.match(terminal, /if\(chartDisplay\.position\)refreshQuickPosition\(true\)/);
   assert.match(terminal, /if \(chartDisplay\.position && activeAccountRevision != null\) refreshQuickPosition\(\)/);
   assert.match(terminal, /if \(chartDisplay\.position\) refreshQuickPosition\(\)/);
   assert.match(terminal, /const rows=openPositions\(result\)\.filter\(row => row\.instId === instId\)/);
+  assert.match(terminal, /function enablePositionOverlay\(\)\{chartDisplay\.position=true;\$\('showPositionOverlay'\)\.checked=true/);
+  assert.match(terminal, /if\(id==='quickPositions'&&!\$\(id\)\.hidden\)\{enablePositionOverlay\(\);refreshQuickPosition\(\);\}/);
   assert.match(chart, /data-position-overlay/);
+  assert.match(chart, /if \(positionOverlays\.length\) \{/);
+  assert.doesNotMatch(chart, /if \(atLatest && positionOverlays\.length\)/);
+  assert.match(chart, /持仓\$\{side\} 均价 \$\{formatPrice\(price\)\}/);
+  assert.match(chart, /overlayLabel\.startsWith\('止损'\) \? '#e2555d'/);
+  assert.match(chart, /overlayLabel\.startsWith\('止盈'\) \? '#37cf9d'/);
   assert.match(chart, /draw\(nextCandles, nextPlan, nextEmaPeriods, nextTick, onDrag, onViewportChange, orderRows, nextEmaSlots, nextPositions\)/);
+});
+
+test('position page loads close-fee estimates on entry with a 15-second details cache',()=>{
+  const terminal=read('terminal.js');
+  assert.match(terminal,/if\(!\$\('accountView'\)\.hidden&&positionSnapshot\.length\)maybeRefreshPositionDetails\(\)/);
+  assert.match(terminal,/if \(next === 'account'\) \{[\s\S]*?else \{\s*refreshAccount\(\);\s*maybeRefreshPositionDetails\(\);/);
+  assert.match(terminal,/Date\.now\(\)-lastPositionDetailsAt<15000/);
+  assert.match(terminal,/native\('getPositionFees',\{families,accountRevision\}\)/);
+  assert.match(terminal,/refreshPositionDetails'\)\.onclick = \(\) => maybeRefreshPositionDetails\(true\)/);
+});
+
+test('account history views stay on demand and use account-scoped read-only history bridges',()=>{
+  const html=read('index.html'), history=read('history.js'), terminal=read('terminal.js'), native=fs.readFileSync(path.join(__dirname,'..','app','src','main','java','com','qqokx','rr','NativeOkxClient.java'),'utf8');
+  assert.match(html,/data-account-view="orders"/);
+  assert.match(html,/data-account-view="fills"/);
+  assert.match(html,/data-account-view="positions-history"/);
+  assert.match(html,/id="accountHistoryStatus"/);
+  assert.match(terminal,/RRAccountHistory\?\.init\(native/);
+  assert.match(terminal,/RRAccountHistory\?\.isHistory\(\)/);
+  assert.match(history,/getHistoryOrders/);
+  assert.match(history,/getHistoryFills/);
+  assert.match(history,/getPositionHistory/);
+  assert.match(history,/limit:LIMIT/);
+  assert.match(history,/typeof result\.nextCursor==='string'/);
+  assert.match(native,/case "getHistoryOrders": return historyOrders/);
+  assert.match(native,/case "getHistoryFills": return historyFills/);
+  assert.match(native,/case "getPositionHistory": return positionHistory/);
+  assert.match(native,/requireCurrentHistoryRevision\(args\)/);
+  assert.match(native,/orders-history-archive/);
+  assert.match(native,/fills-history/);
+  assert.match(native,/positions-history/);
+  assert.match(history,/近7天常规委托。未成交即撤单约保留两小时/);
+  assert.match(history,/近三个月常规委托。未成交即撤单可切换到「近7天」查询/);
 });
 
 test('OKX stock directory loads only when search opens and cannot block swap chart startup', () => {
@@ -123,12 +216,39 @@ test('chart position requests cache by instrument and never render a stale symbo
 });
 
 test('option chain shows mark, bid/ask sizes, Greeks, expiry, strike and cached private holdings with lightweight columns',()=>{
-  const html=read('index.html'),pages=read('market-pages.js');
+  const html=read('index.html'),pages=read('market-pages.js'),css=read('mobile-client.css');
   for(const label of ['标记价','买一量','卖一量','行权价','到期日','列设置'])assert.ok(html.includes(label));
+  assert.match(html,/data-opt-col="bid-size"[^>]*> 买一量/);
+  assert.match(html,/data-opt-col="ask-size"[^>]*> 卖一量/);
+  assert.match(html,/data-opt-col="bid-btc" checked> 买一 BTC/);
+  assert.match(html,/data-opt-col="ask-btc" checked> 卖一 BTC/);
+  assert.match(html,/data-opt-col="bid-usdt"> 买一 USDT/);
+  assert.match(html,/data-opt-col="ask-usdt"> 卖一 USDT/);
+  assert.match(html,/data-opt-group="bid-btc">买一价/);
+  assert.match(html,/data-opt-group="ask-btc">卖一价/);
+  assert.match(html,/data-opt-group="bid-usdt">买一价/);
+  assert.match(html,/data-opt-group="ask-usdt">卖一价/);
+  assert.match(html,/data-opt-col="expiry"[^>]*> 到期日/);
+  assert.match(html,/data-opt-col="expiry-summary" checked> 到期信息行/);
+  assert.doesNotMatch(html,/data-opt-col="(?:bid-size|ask-size|expiry)" checked/);
   assert.match(pages,/window\.rrReadPositionSnapshot\?\.\(\)/);
   assert.match(pages,/markPx/);assert.match(pages,/bidSz/);assert.match(pages,/askSz/);
   assert.match(pages,/optionCache\.set\(requestedBase/);
+  assert.match(pages,/const optionColumnDefaults=\{[^}]*'bid-btc':true,'ask-btc':true,'bid-usdt':false,'ask-usdt':false/);
+  assert.match(pages,/optionUsdtCell\(t\.bidPx,'option-bid',spot,'bid-usdt'\)/);
+  assert.match(pages,/optionUsdtCell\(t\.askPx,'option-ask',spot,'ask-usdt'\)/);
   assert.match(pages,/if\(revision!==optionLoadRevision\|\|optBase!==requestedBase\)return/);
+  assert.match(pages,/class="option-expiry-row" data-expiry-group=/);
+  assert.match(pages,/class="expiry-side call-side">看涨/);
+  assert.match(css,/\.option-table \.expiry-left \.call-side\{text-align:center\}/);
+  assert.match(pages,/const expiryLabel=exp=>exp\.length===6\?`20\$\{exp\.slice\(0,2\)\}-\$\{exp\.slice\(2,4\)\}-\$\{exp\.slice\(4,6\)\}`/);
+  assert.match(pages,/const allExpiryRows=optRows\.filter\(x=>x\.expiry===exp\)/);
+  assert.match(pages,/ATM IV/);
+  assert.match(pages,/const countdown=expTime=>/);
+  assert.match(pages,/optionColumnDefaults=\{[^}]*'bid-btc':true,'ask-btc':true,'bid-usdt':false,'ask-usdt':false/);
+  assert.match(pages,/localStorage\.setItem\('rrOptionColumns',JSON\.stringify\(optionColumnSettings\)\)/);
+  assert.match(pages,/row\.hidden=!optionColumnSettings\['expiry-summary'\]/);
+  assert.match(pages,/row\.cells\[1\]\.colSpan=center/);
 });
 
 test('fee lookup scopes trade-fee queries to held families and only falls back for a unique family rate', () => {

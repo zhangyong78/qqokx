@@ -480,6 +480,8 @@ from okx_quant.ui_shell import (
     _format_optional_usdt_precise,
     _format_position_avg_price,
     _format_position_avg_price_usdt,
+    _format_position_open_value_approx_usdt,
+    _format_position_option_open_premium,
     _format_position_market_value,
     _format_position_note_summary,
     _format_position_option_component_usdt,
@@ -535,8 +537,7 @@ from okx_quant.ui_shell import (
     _position_note_current_key,
     _position_contract_value_snapshot,
     _position_realized_pnl_usdt,
-    _position_signed_display_amount,
-    _position_signed_open_value_approx_usdt,
+    _load_option_opening_fills,
     _position_theta_usdt,
     _position_tree_row_id,
     _position_unrealized_pnl_usdt,
@@ -870,6 +871,10 @@ _COMPACT_USDT_COLUMN_IDS = {
     "avg_usdt", "upl_usdt", "realized_usdt", "theta_usdt",
 }
 _APPROX_USDT_COLUMN_IDS = _COMPACT_USDT_COLUMN_IDS | {"open_value_usdt"}
+_POSITION_OPEN_VALUE_TOOLTIPS = {
+    "open_value_usdt": "期权开仓成交的原始权利金，按成交时价格近似折合 USDT，部分平仓后保留。成交记录不足时显示 —。",
+    "option_premium": "本轮期权持仓的累计开仓权利金，不含手续费；卖方显示收，买方显示付。成交记录不足时显示 —。",
+}
 _OPTION_ONLY_COLUMN_IDS = {
     "option_premium", "bid_size", "bid_usdt", "ask_price", "ask_usdt",
 }
@@ -4640,6 +4645,8 @@ class AccountPositionsHomeWidget(QWidget):
         for index, (column_id, heading, _width, _alignment) in enumerate(POSITION_COLUMNS, start=1):
             if column_id in _COMPACT_USDT_COLUMN_IDS:
                 header_item.setToolTip(index, heading.replace("\n", "") + "；数值单位为 USDT")
+            if column_id in _POSITION_OPEN_VALUE_TOOLTIPS:
+                header_item.setToolTip(index, _POSITION_OPEN_VALUE_TOOLTIPS[column_id])
             if column_id in {"delta", "gamma", "vega", "theta", "theta_usdt"}:
                 header_item.setToolTip(index, "明细行显示该持仓的风险值；分组行显示该分组持仓的合计。")
             if column_id in _APPROX_USDT_COLUMN_IDS:
@@ -4941,6 +4948,8 @@ class AccountPositionsHomeWidget(QWidget):
             return "short_break_even_fee"
         if normalized == "futures_r_target":
             return "futures_r_target"
+        if normalized == "custom_limit":
+            return "custom_limit"
         return "best_quote" if normalized == "best_quote" else "market"
 
     @staticmethod
@@ -4949,7 +4958,7 @@ class AccountPositionsHomeWidget(QWidget):
             value = Decimal(str(raw).strip())
         except Exception as exc:
             raise ValueError(f"{field_name} 不是有效数字") from exc
-        if value <= 0:
+        if not value.is_finite() or value <= 0:
             raise ValueError(f"{field_name} 必须大于 0")
         return value
 
@@ -4973,6 +4982,8 @@ class AccountPositionsHomeWidget(QWidget):
         if normalized == "futures_r_target":
             multiple = fee_multiple if isinstance(fee_multiple, Decimal) else Decimal("1")
             return f"按{format_decimal(multiple)}R挂单"
+        if normalized == "custom_limit":
+            return "自定义价格挂单平仓"
         return "挂买一/卖一平仓" if normalized == "best_quote" else "市价平仓"
 
     def _build_selected_position_manual_flatten_config(self, position: OkxPosition) -> StrategyConfig:
@@ -5373,6 +5384,8 @@ class AccountPositionsHomeWidget(QWidget):
         profit_percent: Decimal | None = None,
         reference_stop_price: Decimal | None = None,
         instrument: Instrument | None = None,
+        custom_price: Decimal | None = None,
+        expected_runtime: object | None = None,
     ) -> tuple[OkxOrderResult, Decimal | None, str]:
         prepare_kwargs: dict[str, object] = {"close_size": close_size}
         if instrument is not None:
@@ -5380,6 +5393,37 @@ class AccountPositionsHomeWidget(QWidget):
         credentials, config, instrument, closeable_size, close_side, pos_side, _direction, normalized_mode = (
             self._prepare_selected_position_manual_flatten(position, flatten_mode, **prepare_kwargs)
         )
+        if normalized_mode == "custom_limit":
+            if expected_runtime is None or self._runtime is not expected_runtime:
+                raise ValueError("账户已切换，请重新选择持仓后提交。")
+            if instrument.inst_type != "OPTION":
+                raise ValueError("自定义价格挂单仅适用于期权持仓。")
+            if not isinstance(custom_price, Decimal) or not custom_price.is_finite() or custom_price <= 0:
+                raise ValueError("自定义挂单价格必须是大于 0 的有效数字。")
+            snapped = self._snap_selected_position_flatten_price(instrument, custom_price, rounding="down")
+            if snapped != custom_price:
+                raise ValueError(f"价格 {format_decimal(custom_price)} 不符合期权最小价格变动单位，请重新输入。")
+            self._validate_selected_position_limit_not_marketable(position.inst_id, side=close_side, price=custom_price)
+            try:
+                mark_price, mark_time = self._shared_client.get_mark_price_snapshot(position.inst_id)
+            except Exception as exc:
+                raise ValueError("获取最新标记价失败，订单未提交，请检查网络后重试。") from exc
+            age_ms = int(time.time() * 1000) - mark_time
+            if not mark_price.is_finite() or mark_price <= 0 or age_ms < -5000 or age_ms > 30000:
+                raise ValueError("无法取得有效的最新标记价，请刷新后重试。")
+            if (close_side == "sell" and custom_price <= mark_price) or (close_side == "buy" and custom_price >= mark_price):
+                requirement = "高于" if close_side == "sell" else "低于"
+                raise ValueError(
+                    f"已拦截：当前标记价 {format_decimal(mark_price)}，挂单价 {format_decimal(custom_price)}。"
+                    f"{'买方卖出' if close_side == 'sell' else '卖方买入'}平仓价格必须{requirement}标记价。"
+                )
+            if self._runtime is not expected_runtime:
+                raise ValueError("账户已切换，请重新选择持仓后提交。")
+            result = self._shared_client.place_simple_order(
+                credentials, config, inst_id=position.inst_id, side=close_side, size=closeable_size,
+                ord_type="limit", pos_side=pos_side, price=custom_price, reduce_only=True, instrument=instrument,
+            )
+            return result, custom_price, normalized_mode
         if normalized_mode == "market" and instrument.inst_type == "OPTION":
             result = self._shared_client.place_aggressive_limit_order(
                 credentials,
@@ -5787,6 +5831,7 @@ class AccountPositionsHomeWidget(QWidget):
         )
         market_button = dialog.addButton("市价平仓", QMessageBox.ButtonRole.AcceptRole)
         best_quote_button = dialog.addButton("挂买一/卖一", QMessageBox.ButtonRole.ActionRole)
+        custom_button = dialog.addButton("自定义价格挂单", QMessageBox.ButtonRole.ActionRole) if is_option_position else None
         fee_one_button = None
         fee_n_button = None
         break_even_button = None
@@ -5794,6 +5839,8 @@ class AccountPositionsHomeWidget(QWidget):
         short_profit_n_button = None
         short_break_even_button = None
         action_buttons = {market_button, best_quote_button}
+        if custom_button is not None:
+            action_buttons.add(custom_button)
         if is_long_position:
             break_even_button = dialog.addButton("保本+双向手续费", QMessageBox.ButtonRole.ActionRole)
             fee_one_button = dialog.addButton(
@@ -5818,6 +5865,8 @@ class AccountPositionsHomeWidget(QWidget):
             action_buttons.update({short_break_even_button, short_profit_50_button, short_profit_n_button})
         dialog.addButton(QMessageBox.StandardButton.Cancel)
         button_widths = [(market_button, 100), (best_quote_button, 125)]
+        if custom_button is not None:
+            button_widths.append((custom_button, 140))
         if is_long_position:
             button_widths.extend([(break_even_button, 180), (fee_one_button, 180), (fee_n_button, 180)])
         else:
@@ -5833,8 +5882,30 @@ class AccountPositionsHomeWidget(QWidget):
         fee_multiple = Decimal("0")
         profit_percent = Decimal("0")
         reference_stop_price: Decimal | None = None
+        custom_price: Decimal | None = None
+        expected_runtime = self._runtime
         if clicked is best_quote_button:
             flatten_mode = "best_quote"
+        elif custom_button is not None and clicked is custom_button:
+            requirement = "高于" if is_long_position else "低于"
+            value, ok = QInputDialog.getText(
+                self, "自定义价格挂单",
+                f"输入 {position.inst_id} 平仓挂单价。{'买方卖出' if is_long_position else '卖方买入'}价格必须{requirement}最新标记价。",
+            )
+            if not ok:
+                return
+            try:
+                custom_price = self._parse_positive_decimal(value, "自定义挂单价")
+            except ValueError as exc:
+                QMessageBox.warning(self, "挂单价无效", str(exc))
+                return
+            if QMessageBox.question(
+                self, "确认自定义价格挂单",
+                f"合约：{position.inst_id}\n方向：{close_side_label}\n数量：{submit_amount_text}（{order_size_text}）\n"
+                f"限价：{format_decimal(custom_price)}\n\n提交前将核对最新标记价和盘口，确认提交？",
+            ) != QMessageBox.StandardButton.Yes:
+                return
+            flatten_mode = "custom_limit"
         elif is_long_position and clicked is break_even_button:
             flatten_mode = "break_even_fee"
         elif is_long_position and clicked is fee_one_button:
@@ -5987,6 +6058,10 @@ class AccountPositionsHomeWidget(QWidget):
                     f"profitMultiple={format_decimal(fee_multiple)} | profitPercent={format_decimal(profit_percent)} | "
                     f"submit={submit_amount_text} | orderSize={order_size_text}"
                 )
+                custom_kwargs = (
+                    {"custom_price": custom_price, "expected_runtime": expected_runtime}
+                    if flatten_mode == "custom_limit" else {}
+                )
                 result, price, normalized_mode = self._submit_selected_position_manual_flatten(
                     position,
                     flatten_mode,
@@ -5995,6 +6070,7 @@ class AccountPositionsHomeWidget(QWidget):
                     profit_percent=profit_percent,
                     reference_stop_price=reference_stop_price,
                     instrument=instrument,
+                    **custom_kwargs,
                 )
                 self._log_selected_position_manual_flatten(
                     f"交易所返回 | instId={position.inst_id} | mode={normalized_mode} | ordId={result.ord_id or '-'} | "
@@ -6443,6 +6519,7 @@ class AccountPositionsHomeWidget(QWidget):
         self._position_tree.clear()
         self._position_row_payloads.clear()
         groups = _group_positions_for_tree(self._visible_positions)
+        option_fills = _load_option_opening_fills(self._last_profile_name, self._note_environment())
         bold_font = QFont(self._position_tree.font())
         bold_font.setBold(True)
         current_profile = self._profile_snapshots.get(self._last_profile_name, {})
@@ -6454,7 +6531,9 @@ class AccountPositionsHomeWidget(QWidget):
             asset_id = _asset_group_row_id(asset_label)
             asset_positions = [item for bucket in buckets.values() for item in bucket]
             selected_asset_positions = self._checked_positions(asset_positions)
-            asset_metrics = _aggregate_position_metrics(selected_asset_positions, self._upl_usdt_prices, self._position_instruments)
+            asset_metrics = _aggregate_position_metrics(
+                selected_asset_positions, self._upl_usdt_prices, self._position_instruments, option_fills=option_fills,
+            )
             if not any(_position_delta_is_displayable(item) for item in selected_asset_positions):
                 asset_metrics["delta"] = None
             asset_metrics["estimated_close_fee"] = _format_group_estimated_close_fee(
@@ -6481,7 +6560,7 @@ class AccountPositionsHomeWidget(QWidget):
             for bucket_label, bucket_positions in buckets.items():
                 if bucket_label == "__DIRECT__":
                     for position in bucket_positions:
-                        asset_item.addChild(self._build_position_item(position))
+                        asset_item.addChild(self._build_position_item(position, option_fills=option_fills))
                     continue
                 bucket_id = _bucket_group_row_id(asset_label, bucket_label)
                 selected_bucket_positions = self._checked_positions(bucket_positions)
@@ -6489,6 +6568,7 @@ class AccountPositionsHomeWidget(QWidget):
                     selected_bucket_positions,
                     self._upl_usdt_prices,
                     self._position_instruments,
+                    option_fills=option_fills,
                 )
                 if not any(_position_delta_is_displayable(item) for item in selected_bucket_positions):
                     bucket_metrics["delta"] = None
@@ -6514,7 +6594,7 @@ class AccountPositionsHomeWidget(QWidget):
                 asset_item.addChild(bucket_item)
                 bucket_item.setExpanded(bucket_id in self._expanded_row_keys)
                 for position in bucket_positions:
-                    bucket_item.addChild(self._build_position_item(position))
+                    bucket_item.addChild(self._build_position_item(position, option_fills=option_fills))
 
         self._position_tree.blockSignals(tree_signals_were_blocked)
         self._position_tree_building = False
@@ -6574,22 +6654,21 @@ class AccountPositionsHomeWidget(QWidget):
                 item.setForeground(index, QColor(_POSITION_APPROX_USDT_COLOR))
         return item
 
-    def _build_position_item(self, position: OkxPosition) -> QTreeWidgetItem:
+    def _build_position_item(
+        self, position: OkxPosition, *, option_fills: dict[str, tuple[OkxFillHistoryItem, ...]] | None = None,
+    ) -> QTreeWidgetItem:
         row_key = _position_tree_row_id(position)
         label = position.inst_id
         if position.pos_side and position.pos_side.lower() != "net":
             pos_side_label = {"long": "多头", "short": "空头"}.get(position.pos_side.lower(), position.pos_side)
             label = f"{label} [{pos_side_label}]"
-        open_value_text = _format_optional_approx_usdt(
-            _position_signed_open_value_approx_usdt(position, self._position_instruments, self._upl_usdt_prices)
+        open_value_text = _format_position_open_value_approx_usdt(
+            position, self._position_instruments, self._upl_usdt_prices, option_fills=option_fills,
         )
         has_order_book = position.inst_type in {"OPTION", "SWAP", "FUTURES"}
-        option_premium_text = "-"
-        if position.inst_type == "OPTION" and position.avg_price is not None:
-            option_amount, option_currency = _position_signed_display_amount(position, self._position_instruments)
-            if option_amount is not None and option_currency:
-                premium_total = option_amount * position.avg_price
-                option_premium_text = f"{format_decimal_fixed(premium_total, 5)} {option_currency}"
+        option_premium_text = _format_position_option_open_premium(
+            position, self._position_instruments, option_fills=option_fills,
+        )
         break_even_price = _position_break_even_price(
             position,
             self._upl_usdt_prices,
@@ -7059,8 +7138,11 @@ class AccountPositionsHomeWidget(QWidget):
     def _build_account_overview_summary_text(self) -> str:
         raw_positions = list(self._raw_positions)
         visible_positions = list(self._visible_positions)
+        option_fills = _load_option_opening_fills(self._last_profile_name, self._note_environment())
         format_btc_amount = lambda value: _format_optional_decimal_fixed(value, places=8) if isinstance(value, Decimal) else "-"
-        position_metrics = _aggregate_position_metrics(raw_positions, self._upl_usdt_prices, self._position_instruments)
+        position_metrics = _aggregate_position_metrics(
+            raw_positions, self._upl_usdt_prices, self._position_instruments, option_fills=option_fills,
+        )
         visible_metrics = _aggregate_position_metrics(visible_positions, self._upl_usdt_prices, self._position_instruments)
         type_counts = Counter(str(item.inst_type or "-").upper() or "-" for item in raw_positions)
         visible_type_counts = Counter(str(item.inst_type or "-").upper() or "-" for item in visible_positions)
@@ -10014,6 +10096,9 @@ class AccountPositionsHomeWidget(QWidget):
         next_items = list(items) if isinstance(items, list) else []
         next_instruments = dict(instruments) if isinstance(instruments, dict) else {}
         next_prices = dict(prices) if isinstance(prices, dict) else {}
+        if any(item.inst_type == "OPTION" for item in self._visible_positions):
+            # Sync may have added opening fills older than the history table's display limit.
+            self._schedule_positions_tree_render()
         if (
             next_items == self._fill_history_items
             and next_instruments == self._fill_history_instruments

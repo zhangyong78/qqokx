@@ -93,7 +93,8 @@ public final class NativeOkxClient {
             .put("configured",credentials.read()!=null).put("revision",accountRevision);
         if ("previewLimitOrder".equals(method) || "submitLimitOrder".equals(method) || "getPositionFees".equals(method)
                 || method.startsWith("previewOrder") || "confirmOrderAction".equals(method)
-                || "getInstrumentOrders".equals(method) || "getTodayOrders".equals(method)) {
+                || "getInstrumentOrders".equals(method) || "getAlgoOrders".equals(method) || "getTodayOrders".equals(method)
+                || method.startsWith("getHistory") || "getPositionHistory".equals(method)) {
             if (!args.has("accountRevision") || args.optLong("accountRevision",-1)!=accountRevision)
                 throw new IllegalStateException("账户状态已变化，请刷新后重试");
         }
@@ -115,7 +116,28 @@ public final class NativeOkxClient {
             case "getPositionFees": return positionFees(args, key);
             case "getRecentOrders": return get("/api/v5/trade/orders-pending?instType=SWAP",key);
             case "getInstrumentOrders": return get("/api/v5/trade/orders-pending?instType=SWAP&instId="+encode(swapInst(args.getString("instId"))),key);
+            case "getAlgoOrders": {
+                String inst=args.optString("instId", "");
+                String filter=inst.isEmpty()?"":"&instId="+encode(swapInst(inst));
+                JSONArray rows=new JSONArray();
+                for(String type:new String[]{"conditional,oco","trigger"}) {
+                    String after="";
+                    for(int page=0;page<20;page++) {
+                        JSONArray data=get("/api/v5/trade/orders-algo-pending?ordType="+encode(type)+"&instType=SWAP"+filter+"&limit=100"+(after.isEmpty()?"":"&after="+encode(after)),key).getJSONArray("data");
+                        for(int i=0;i<data.length();i++)rows.put(data.getJSONObject(i));
+                        if(data.length()<100)break;
+                        String next=data.getJSONObject(data.length()-1).optString("algoId");
+                        if(next.isEmpty()||next.equals(after))throw new IllegalStateException("算法委托分页失败");
+                        after=next;
+                        if(page==19)throw new IllegalStateException("算法委托数量过多，请在 OKX 查看完整列表");
+                    }
+                }
+                return ok().put("data",rows);
+            }
             case "getTodayOrders": return todayOrders(args,key);
+            case "getHistoryOrders": return historyOrders(args,key);
+            case "getHistoryFills": return historyFills(args,key);
+            case "getPositionHistory": return positionHistory(args,key);
             case "getLastOrder": return ok().put("order",journal.contains(account) ? readRecord(account) : JSONObject.NULL);
             case "previewLimitOrder": return prepare(args,key,account);
             case "submitLimitOrder": return confirm(args,key,account);
@@ -189,6 +211,70 @@ public final class NativeOkxClient {
             }
         } catch(Exception e){partial=true;}
         return ok().put("data",rows).put("partial",partial);
+    }
+
+    private JSONObject historyOrders(JSONObject args, JSONObject key) throws Exception {
+        requireCurrentHistoryRevision(args);
+        String instType=historyInstType(args.optString("instType","SWAP"),true);
+        String range=args.optString("range","3m");
+        if(!"3m".equals(range)&&!"7d".equals(range))throw new IllegalArgumentException("委托历史范围无效");
+        String after=historyCursor(args.optString("after",""),32);
+        int limit=historyLimit(args.optInt("limit",30));
+        String path="/api/v5/trade/"+("7d".equals(range)?"orders-history":"orders-history-archive")+
+            "?instType="+instType+"&limit="+limit+(after.isEmpty()?"":"&after="+encode(after));
+        JSONArray raw=get(path,key).optJSONArray("data"),rows=new JSONArray();
+        if(raw==null)raw=new JSONArray();
+        String next="";
+        for(int i=0;i<raw.length();i++){
+            JSONObject row=raw.optJSONObject(i);if(row==null)continue;
+            next=row.optString("ordId",next);
+            rows.put(row);
+        }
+        requireCurrentHistoryRevision(args);
+        return historyPage(rows,raw.length(),limit,next);
+    }
+
+    private JSONObject historyFills(JSONObject args, JSONObject key) throws Exception {
+        requireCurrentHistoryRevision(args);
+        String instType=historyInstType(args.optString("instType","SWAP"),true);
+        String after=historyCursor(args.optString("after",""),32);
+        int limit=historyLimit(args.optInt("limit",30));
+        String instId=args.optString("instId","");
+        if(!instId.isEmpty()&&(!"OPTION".equals(instType)||!instId.matches("[A-Z0-9]+-[A-Z0-9]+-[0-9]{6}-[0-9]+(?:\\.[0-9]+)?-[CP]")))
+            throw new IllegalArgumentException("期权合约无效");
+        String path="/api/v5/trade/fills-history?instType="+instType+"&limit="+limit+(instId.isEmpty()?"":"&instId="+encode(instId))+(after.isEmpty()?"":"&after="+encode(after));
+        JSONArray rows=get(path,key).optJSONArray("data");if(rows==null)rows=new JSONArray();
+        requireCurrentHistoryRevision(args);
+        String next=rows.length()==0?"":rows.optJSONObject(rows.length()-1).optString("billId","");
+        return historyPage(rows,rows.length(),limit,next);
+    }
+
+    private JSONObject positionHistory(JSONObject args, JSONObject key) throws Exception {
+        requireCurrentHistoryRevision(args);
+        String instType=historyInstType(args.optString("instType","SWAP"),false);
+        String after=historyCursor(args.optString("after",""),20);
+        int limit=historyLimit(args.optInt("limit",30));
+        String path="/api/v5/account/positions-history?instType="+instType+"&limit="+limit+(after.isEmpty()?"":"&after="+encode(after));
+        JSONArray rows=get(path,key).optJSONArray("data");if(rows==null)rows=new JSONArray();
+        requireCurrentHistoryRevision(args);
+        // OKX may return more than limit when a timestamp is shared. Keep the entire response
+        // together and advance only by uTime; never use posId as a cursor.
+        String next=rows.length()==0?"":rows.optJSONObject(rows.length()-1).optString("uTime","");
+        return historyPage(rows,rows.length(),limit,next);
+    }
+
+    private static JSONObject historyPage(JSONArray rows,int rawCount,int limit,String next) throws Exception {
+        boolean more=rawCount>=limit&&!next.isEmpty();
+        return ok().put("items",rows).put("nextCursor",more?next:JSONObject.NULL).put("hasMore",more);
+    }
+    private void requireCurrentHistoryRevision(JSONObject args) throws Exception {
+        if(args.optLong("accountRevision",-1)!=accountRevision)throw new IllegalStateException("账户状态已变化，历史请求已丢弃");
+    }
+    private static int historyLimit(int limit){if(limit<1||limit>100)throw new IllegalArgumentException("历史记录分页大小无效");return limit;}
+    private static String historyCursor(String value,int max){if(value==null||value.isEmpty())return "";if(value.length()>max||!value.matches("[0-9]+"))throw new IllegalArgumentException("历史记录游标无效");return value;}
+    private static String historyInstType(String value,boolean allowSpot){
+        if("SWAP".equals(value)||"FUTURES".equals(value)||"OPTION".equals(value)||"MARGIN".equals(value)||(allowSpot&&"SPOT".equals(value)))return value;
+        throw new IllegalArgumentException("历史记录产品类型无效");
     }
 
     private JSONObject previewOrderAction(JSONObject args,JSONObject key,String account) throws Exception {

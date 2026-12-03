@@ -3477,6 +3477,10 @@ class UiPositionsMixin:
                 self._log_api_switch_refresh_event("fills", "环境切换", note, dedupe_key=f"fills:note:{note}")
             self._positions_zoom_fills_summary_text.set(fill_summary)
             self._render_positions_zoom_fills_view()
+            if active_profile == self._current_credential_profile() and any(
+                position.inst_type == "OPTION" for position in self._latest_positions
+            ):
+                self._render_positions_view()
         except Exception as exc:
             self._apply_fill_history_error(str(exc))
             return
@@ -5052,10 +5056,14 @@ class UiPositionsMixin:
 
     def _populate_positions_tree_from_groups(self, tree, visible_positions: list[OkxPosition]) -> None:
         groups = _group_positions_for_tree(visible_positions)
+        environment = self._positions_effective_environment or ENV_OPTIONS[self.environment_label.get()]
+        option_fills = _load_option_opening_fills(self._current_credential_profile(), environment)
         for asset_label, buckets in groups.items():
             asset_id = _asset_group_row_id(asset_label)
             asset_positions = [item for bucket in buckets.values() for item in bucket]
-            asset_metrics = _aggregate_position_metrics(asset_positions, self._upl_usdt_prices, self._position_instruments)
+            asset_metrics = _aggregate_position_metrics(
+                asset_positions, self._upl_usdt_prices, self._position_instruments, option_fills=option_fills,
+            )
             asset_label_text = f"{asset_label} 风险单元"
             tree.insert(
                 "",
@@ -5076,7 +5084,7 @@ class UiPositionsMixin:
             for bucket_label, bucket_positions in buckets.items():
                 if bucket_label == "__DIRECT__":
                     for position in bucket_positions:
-                        self._insert_position_row(tree, asset_id, position, _position_tree_row_id(position))
+                        self._insert_position_row(tree, asset_id, position, _position_tree_row_id(position), option_fills=option_fills)
                     continue
 
                 bucket_id = _bucket_group_row_id(asset_label, bucket_label)
@@ -5084,6 +5092,7 @@ class UiPositionsMixin:
                     bucket_positions,
                     self._upl_usdt_prices,
                     self._position_instruments,
+                    option_fills=option_fills,
                 )
                 tree.insert(
                     asset_id,
@@ -5101,7 +5110,7 @@ class UiPositionsMixin:
                     "metrics": bucket_metrics,
                 }
                 for position in bucket_positions:
-                    self._insert_position_row(tree, bucket_id, position, _position_tree_row_id(position))
+                    self._insert_position_row(tree, bucket_id, position, _position_tree_row_id(position), option_fills=option_fills)
 
     def _render_positions_view(self) -> None:
         selected_before = self.position_tree.selection()[0] if self.position_tree.selection() else None
@@ -5138,7 +5147,10 @@ class UiPositionsMixin:
         self._sync_positions_zoom_window()
         self._refresh_protection_window_view()
 
-    def _insert_position_row(self, tree, parent_id: str, position: OkxPosition, row_id: str) -> None:
+    def _insert_position_row(
+        self, tree, parent_id: str, position: OkxPosition, row_id: str, *,
+        option_fills: dict[str, tuple[OkxFillHistoryItem, ...]] | None = None,
+    ) -> None:
         label = position.inst_id
         if position.pos_side and position.pos_side.lower() != "net":
             label = f"{label} [{position.pos_side}]"
@@ -5183,8 +5195,8 @@ class UiPositionsMixin:
                 _format_position_mark_price_usdt(position, self._upl_usdt_prices),
                 _format_position_avg_price(position, self._position_instruments),
                 _format_position_avg_price_usdt(position, self._upl_usdt_prices),
-                _format_optional_approx_usdt(
-                    _position_signed_open_value_approx_usdt(position, self._position_instruments, self._upl_usdt_prices)
+                _format_position_open_value_approx_usdt(
+                    position, self._position_instruments, self._upl_usdt_prices, option_fills=option_fills,
                 ),
                 _format_position_size(position, self._position_instruments),
                 _format_option_trade_side_display(position),

@@ -26,10 +26,11 @@
   let marketQuoteUsable = false;
   let chartOrders = [];
   let chartOrderRequest = null;
-  const chartDisplay = {orders:true,position:false};
+  const chartDisplay = {orders:true,position:false,average:false,reverse:false,xzzb:false,structure:false};
   try {Object.assign(chartDisplay,JSON.parse(localStorage.getItem('rrChartDisplay')||'{}'));} catch {}
   chartDisplay.orders=chartDisplay.orders!==false;
   chartDisplay.position=chartDisplay.position===true;
+  for (const key of ['average','reverse','xzzb','structure']) chartDisplay[key]=chartDisplay[key]===true;
   let quickPositionRows=[]; const quickPositionCache=new Map();
   const prices = ['entry','stop','target'];
   const item = () => catalog.find(row => row.instId === symbol);
@@ -130,9 +131,10 @@
     $('createLong').disabled=$('createShort').disabled=!marketQuoteUsable||!data?.candles.length||!item()?.tradable||marketLoading;
     $('ticketSide').textContent=plan?(plan.side==='buy'?'买入开多':'卖出开空'):'RR 计划';
     $('rrValue').textContent=plan?(valid?'预期收益 / 风险  '+(Math.abs(plan.target-plan.entry)/Math.abs(plan.entry-plan.stop)).toFixed(2)+' R':'请核对风险金额和三个价格的位置。'):'点击 RR 多或 RR 空生成计划。';
+    RRChart.setDisplayOptions(chartDisplay);
     RRChart.draw(data?.candles || [], valid?plan:null,settings.ema,tick(),adjust,chartViewChanged,chartDisplay.orders?chartOrders:[],settings.ema.map(period=>settings.emaPeriods.indexOf(period)),chartDisplay.position?currentChartPositions():[]);
   }
-  function currentChartPositions(){const accountRows=positionSnapshot.filter(row=>row.instId===symbol&&Number(row.avgPx)>0&&Number(row.pos)!==0);const cached=quickPositionCache.get(String(activeAccountRevision)+'/'+symbol)?.rows||[];return accountRows.length?accountRows:cached.filter(row=>Number(row.avgPx)>0&&Number(row.pos)!==0);}
+  function currentChartPositions(){const cache=quickPositionCache.get(String(activeAccountRevision)+'/'+symbol);const rows=cache?cache.rows:positionSnapshot;return rows.filter(row=>row.instId===symbol&&Number(row.avgPx)>0&&Number(row.pos)!==0);}
   function validPlan() {
     if (!plan || !data || !marketQuoteUsable || !item()?.tradable || !(+$('risk').value>0) || prices.some(k=>!Number.isFinite(plan[k])||plan[k]<=0)) return false;
     return plan.side==='buy' ? plan.stop<plan.entry && plan.entry<plan.target : plan.target<plan.entry && plan.entry<plan.stop;
@@ -325,14 +327,16 @@
     settings.ema=[...f.querySelectorAll('[name=ema]')].flatMap((c,i)=>c.checked?[settings.emaPeriods[i]]:[]); localStorage.setItem('rrClientParams',JSON.stringify(settings));summary();$('params').close();paintQuote();renderPlan();warmHistory();};
   const panelMap={toggleLeft:'watchlist',toggleRight:'ticket',toggleBottom:'quickPositions'};
   function syncPanels(){ for(const [btn,id] of Object.entries(panelMap)) $(btn).setAttribute('aria-pressed',String(!$(id).hidden)); $('marketView').classList.toggle('panels-collapsed',$('watchlist').hidden&&$('ticket').hidden); $('marketView').classList.toggle('ticket-hidden',$('ticket').hidden); $('marketView').classList.toggle('watchlist-hidden',$('watchlist').hidden); }
-  const narrowWorkspace=window.matchMedia('(max-width: 680px)');
-  function applyPanelDefaults(){ $('ticket').hidden=narrowWorkspace.matches; $('watchlist').hidden=narrowWorkspace.matches; syncPanels(); }
-  applyPanelDefaults(); narrowWorkspace.addEventListener('change',applyPanelDefaults);
-  for(const [btn,id] of Object.entries(panelMap)) $(btn).onclick=()=>{$(id).hidden=!$(id).hidden;syncPanels();};
+  syncPanels();
+  function enablePositionOverlay(){chartDisplay.position=true;$('showPositionOverlay').checked=true;localStorage.setItem('rrChartDisplay',JSON.stringify(chartDisplay));}
+  for(const [btn,id] of Object.entries(panelMap)) $(btn).onclick=()=>{$(id).hidden=!$(id).hidden;syncPanels();if(id==='quickPositions'&&!$(id).hidden){enablePositionOverlay();refreshQuickPosition();}};
   $('showOrdersOverlay').checked=chartDisplay.orders;
   $('showPositionOverlay').checked=chartDisplay.position;
+  const displayInputs={average:'showAverageCandles',reverse:'showReverseCandles',xzzb:'showXzzb',structure:'showStructure'};
+  for(const [key,id] of Object.entries(displayInputs)){const input=$(id);input.checked=chartDisplay[key];input.onchange=()=>{chartDisplay[key]=input.checked;localStorage.setItem('rrChartDisplay',JSON.stringify(chartDisplay));RRChart.setDisplayOptions(chartDisplay);};}
+  RRChart.setDisplayOptions(chartDisplay);
   $('showOrdersOverlay').onchange=()=>{chartDisplay.orders=$('showOrdersOverlay').checked;localStorage.setItem('rrChartDisplay',JSON.stringify(chartDisplay));if(chartDisplay.orders)refreshChartOrders(true);else{chartOrderRequest=null;chartOrders=[];$('chartOrdersStatus').textContent='';renderPlan();}};
-  $('showPositionOverlay').onchange=()=>{chartDisplay.position=$('showPositionOverlay').checked;localStorage.setItem('rrChartDisplay',JSON.stringify(chartDisplay));if(chartDisplay.position&&!currentChartPositions().length)refreshQuickPosition();else renderPlan();};
+  $('showPositionOverlay').onchange=()=>{chartDisplay.position=$('showPositionOverlay').checked;localStorage.setItem('rrChartDisplay',JSON.stringify(chartDisplay));renderPlan();if(chartDisplay.position)refreshQuickPosition(true);};
   $('expandChart').onclick=()=>{const full=$('app').classList.toggle('full');$('expandChart').setAttribute('aria-pressed',String(full));$('expandChart').textContent=full?'退出全屏':'⛶ 全屏';};
   $('zoomOut').onclick = () => RRChart.zoom(0.8);
   $('zoomIn').onclick = () => RRChart.zoom(1.25);
@@ -391,11 +395,16 @@
   let positionSnapshot = [];
   let positionDetailsRequest = null;
   let positionSpecsRequest = null;
+  let lastPositionDetailsKey = '';
+  let lastPositionDetailsAt = 0;
+  let optionOpeningCache = null;
   let activeAccountName = '';
   let activeAccountRevision = null;
   function showActiveAccount(name, status, revision = null) {
+    const accountChanged=activeAccountRevision!=null&&revision!=null&&activeAccountRevision!==revision;
     activeAccountName = name;
     activeAccountRevision = revision;
+    if(accountChanged)window.RRAccountHistory?.reset();
     $('activeAccountBadge').textContent = name || '账号';
     $('activeAccountName').textContent = name ? '当前账号 · ' + name : status;
     $('switchAccount').setAttribute('aria-label', name ? '切换 OKX 实盘账号，当前 ' + name : '切换 OKX 实盘账号');
@@ -419,7 +428,38 @@
   const numeric=(value)=>{const n=Number(value);return value!==''&&value!=null&&Number.isFinite(n)?n:null;};
   const numberText=(value,digits=4)=>{const n=numeric(value);return n===null?'—':n.toLocaleString('en-US',{maximumFractionDigits:digits});};
   const openPositions = response => (response.data || []).filter(row => row.instId && Math.abs(numeric(row.pos)) > 0);
+  function positionDetailsKey(rows=positionSnapshot){return [credentialsRevision,activeAccountRevision,...rows.map(row=>`${row.instId}:${row.posSide}:${row.mgnMode}:${row.pos}:${row.avgPx}:${row.cTime}:${row.uTime}`).sort()].join('/');}
   window.rrReadPositionSnapshot=()=>positionSnapshot;
+
+  async function loadOptionOpeningFills(rows, accountRevision, signal) {
+    const byInstrument=new Map();
+    for(const row of rows.filter(row=>row.instType==='OPTION'&&Number(row.cTime)>0)){
+      const prior=byInstrument.get(row.instId);
+      if(!prior||Number(row.cTime)<Number(prior.cTime))byInstrument.set(row.instId,row);
+    }
+    const options=[...byInstrument.values()];
+    const key=[credentialsRevision,accountRevision,...options.map(row=>`${row.instId}:${row.cTime}:${row.uTime}:${row.pos}`).sort()].join('/');
+    if(optionOpeningCache?.key===key&&Date.now()-optionOpeningCache.at<60000)return optionOpeningCache.fills;
+    const fills=new Map();
+    await Promise.all(options.map(async row=>{
+      let after=''; const items=[];
+      try {
+        for(let page=0;page<10&&!signal.aborted;page++){
+          const result=await native('getHistoryFills',{accountRevision,instType:'OPTION',instId:row.instId,limit:100,...(after?{after}: {})});
+          if(signal.aborted||accountRevision!==activeAccountRevision)return;
+          const batch=Array.isArray(result.items)?result.items:[];
+          items.push(...batch);
+          if(!result.hasMore||batch.some(fill=>Number(fill.fillTime)<Number(row.cTime)))break;
+          if(!result.nextCursor||result.nextCursor===after)break;
+          after=result.nextCursor;
+        }
+        if(!signal.aborted)fills.set(row.instId,items);
+      } catch { /* Missing history leaves the original-value cells empty. */ }
+    }));
+    if(!signal.aborted&&accountRevision===activeAccountRevision&&fills.size===options.length)
+      optionOpeningCache={key,at:Date.now(),fills};
+    return fills;
+  }
 
   function resetQuickPosition() {
     quickPositionRows = [];
@@ -529,6 +569,8 @@
 
     const rows = positions.status === 'fulfilled' ? openPositions(positions.value) : [];
     positionSnapshot = rows.filter(row => ['OPTION', 'SWAP', 'FUTURES'].includes(row.instType));
+    lastPositionDetailsKey='';
+    lastPositionDetailsAt=0;
     RRPositionTable.setDetails({});
     RRPositionTable.render(positionSnapshot);
     $('positionTableStatus').textContent = positionSnapshot.length ? '盘口与扩展估值按需刷新。' : '';
@@ -548,18 +590,32 @@
       : '部分账户数据读取失败，请点击刷新重试。';
     accountLoading = false;
     $('reloadAccount').disabled = false;
+    if(!$('accountView').hidden&&positionSnapshot.length)maybeRefreshPositionDetails();
   }
 
-  async function refreshPositionDetails() {
+  function maybeRefreshPositionDetails(force=false){
+    if(accountLoading||!positionSnapshot.length||$('accountView').hidden||document.hidden)return;
+    const key=positionDetailsKey();
+    if(!force&&key===lastPositionDetailsKey&&Date.now()-lastPositionDetailsAt<15000)return;
+    refreshPositionDetails(force);
+  }
+  async function refreshPositionDetails(force=false) {
     if (positionDetailsRequest || accountLoading || !positionSnapshot.length || $('accountView').hidden || document.hidden) return;
     const controller = new AbortController(), revision = credentialsRevision, accountRevision = activeAccountRevision, snapshot = positionSnapshot;
+    const detailsKey=positionDetailsKey(snapshot);
     positionDetailsRequest = controller;
     $('refreshPositionDetails').disabled = true;
     $('positionTableStatus').textContent = '按需读取盘口与合约估值…';
     try {
+      const fillsPromise=loadOptionOpeningFills(snapshot,accountRevision,controller.signal);
       const details = await RRMarket.positionDetails(snapshot, controller.signal, async families => (await native('getPositionFees',{families,accountRevision})).fees);
       if (positionDetailsRequest !== controller || revision !== credentialsRevision || accountRevision !== activeAccountRevision || document.hidden || $('accountView').hidden || positionSnapshot !== snapshot) return;
       RRPositionTable.setDetails(details);
+      const optionFills=await fillsPromise;
+      if (positionDetailsRequest !== controller || revision !== credentialsRevision || accountRevision !== activeAccountRevision || document.hidden || $('accountView').hidden || positionSnapshot !== snapshot) return;
+      RRPositionTable.setDetails({...details,optionFills});
+      lastPositionDetailsKey=detailsKey;
+      lastPositionDetailsAt=Date.now();
       const partial = details.partial;
       $('positionTableStatus').textContent = (details.feeStatus?.length ? details.feeStatus.slice(0,3).join('；')+'。' : '') + (partial ? '盘口或估值部分缺失，已显示可用数据。' : '盘口与估值已更新 · '+new Date().toLocaleTimeString());
     } catch (error) {
@@ -589,10 +645,13 @@
     chartOrderRequest = request;
     $('chartOrdersStatus').textContent='读取当前委托…';
     try {
-      const result = await native('getInstrumentOrders', {instId, accountRevision:activeAccountRevision});
+      const [result,algo] = await Promise.allSettled([native('getInstrumentOrders', {instId, accountRevision:activeAccountRevision}),native('getAlgoOrders', {instId, accountRevision:activeAccountRevision})]);
       if (chartOrderRequest !== request) return;
-      chartOrders = (result.data || []).filter(row => row.instId === instId && ['live','partially_filled'].includes(row.state) && Number(row.px) > 0);
-      $('chartOrdersStatus').textContent = chartOrders.length ? '委托 ' + chartOrders.length + ' 笔' : '当前品种暂无未成交委托';
+      if(result.status==='rejected'&&algo.status==='rejected')throw new Error('读取失败');
+      const regular=result.status==='fulfilled'?(result.value.data||[]).filter(row => row.instId === instId && ['live','partially_filled'].includes(row.state) && Number(row.px) > 0):[];
+      const algos=algo.status==='fulfilled'?(algo.value.data||[]).filter(row=>row.instId===instId&&row.state==='live').flatMap(row=>[['tpTriggerPx','止盈','tpTriggerPxType'],['slTriggerPx','止损','slTriggerPxType'],['triggerPx','触发','triggerPxType']].filter(([field])=>Number(row[field])>0).map(([field,label,priceType])=>({...row,ordId:row.algoId+':'+field,px:row[field],overlayLabel:label+' '+(row[priceType]||'last'),accFillSz:'0',sz:row.sz||''}))):[];
+      chartOrders=regular.concat(algos);
+      $('chartOrdersStatus').textContent = (chartOrders.length ? '委托线 ' + chartOrders.length + ' 条' : '当前品种暂无未成交委托')+(result.status==='rejected'||algo.status==='rejected'?' · 部分读取失败':'');
       renderPlan();
     } catch (error) {
       if (chartOrderRequest !== request) return;
@@ -608,7 +667,7 @@
   }
 
   async function refreshOrders(force = false) {
-    if (document.hidden || $('accountView').hidden || activeAccountRevision == null || !activeAccountName) return;
+    if (document.hidden || $('accountView').hidden || window.RRAccountHistory?.isHistory() || activeAccountRevision == null || !activeAccountName) return;
     if (ordersRequest) {
       if (force) ordersRequest.refreshAgain = true;
       return;
@@ -619,10 +678,11 @@
     $('ordersStatus').textContent = '读取 OKX 委托…';
     try {
       const begin = new Date().setHours(0, 0, 0, 0);
-      const result = await native('getTodayOrders', {begin, accountRevision:activeAccountRevision});
+      const [result,algo] = await Promise.allSettled([native('getTodayOrders', {begin, accountRevision:activeAccountRevision}),native('getAlgoOrders', {accountRevision:activeAccountRevision})]);
       if (ordersRequest !== request) return;
-      RROrders.render(result.data || []);
-      $('ordersStatus').textContent = result.partial ? '部分委托未取回，点刷新可重试。' : '';
+      if(result.status==='rejected'&&algo.status==='rejected')throw new Error('委托读取失败');
+      RROrders.render([...(result.status==='fulfilled'?result.value.data||[]:[]),...(algo.status==='fulfilled'?(algo.value.data||[]).map(row=>({...row,isAlgo:true})):[])]);
+      $('ordersStatus').textContent = result.status==='rejected'||algo.status==='rejected'||result.value?.partial ? '部分委托未取回，点刷新可重试。' : '';
     } catch (error) {
       if (ordersRequest === request) $('ordersStatus').textContent = error.message;
     } finally {
@@ -635,8 +695,8 @@
   }
   $('queryLast').onclick = () => refreshLast(true);
   $('reloadAccount').onclick = () => refreshAccount(true);
-  $('refreshPositionDetails').onclick = refreshPositionDetails;
-  $('quickRefresh').onclick = refreshQuickPosition;
+  $('refreshPositionDetails').onclick = () => maybeRefreshPositionDetails(true);
+  $('quickRefresh').onclick = () => {enablePositionOverlay();refreshQuickPosition(true);};
   $('reloadOrders').onclick = () => refreshOrders(true);
   function refreshOrderViews() {
     refreshChartOrders(true);
@@ -644,6 +704,9 @@
     if (!$('accountView').hidden) RROrders.refreshFollow();
   }
   RROrders.init({native, changed:refreshOrderViews, context:() => ({accountRevision:activeAccountRevision, accountName:activeAccountName})});
+  window.RRAccountHistory?.init(native,()=>({accountRevision:activeAccountRevision,credentialsRevision,accountName:activeAccountName}),()=>{
+    if(!$('accountView').hidden){refreshAccount();maybeRefreshPositionDetails();refreshLast(false);refreshOrders();RROrders.refreshFollow();}
+  });
   window.onTradingStateChanged = () => {
     lastAccountRefreshAt = 0;
     refreshLast(false);
@@ -660,6 +723,7 @@
     resetChartOrders();
     cancelPositionDetails();
     cancelPositionSpecs();
+    optionOpeningCache = null;
     positionSnapshot = [];
     accountSeq++;
     accountLoading = false;
@@ -684,11 +748,12 @@
     $('reloadAccount').disabled = false;
     ordersRequest = null;
     RROrders.reset();
+    window.RRAccountHistory?.reset();
     $('ordersStatus').textContent = '';
     $('reloadOrders').disabled = false;
     renderPlan();
     refreshActiveAccount();
-    if (!$('accountView').hidden) {
+    if (!$('accountView').hidden && !window.RRAccountHistory?.isHistory()) {
       refreshAccount();
       refreshLast(false);
     }
@@ -717,10 +782,15 @@
     if (next !== 'market') stopHistory();
     else warmHistory();
     if (next === 'account') {
-      refreshAccount();
-      refreshLast(false);
-      refreshOrders();
-      RROrders.refreshFollow();
+      if(window.RRAccountHistory?.isHistory()){
+        // History records are loaded only when their subview is opened or manually refreshed.
+      } else {
+        refreshAccount();
+        maybeRefreshPositionDetails();
+        refreshLast(false);
+        refreshOrders();
+        RROrders.refreshFollow();
+      }
     } else {
       cancelPositionDetails();
       cancelPositionSpecs();

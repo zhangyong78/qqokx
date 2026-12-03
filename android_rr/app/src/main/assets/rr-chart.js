@@ -26,6 +26,7 @@
   let lastViewportKey = '';
   let emaSource = null;
   let emaCache = new Map();
+  let displayOptions = { average: false, reverse: false, xzzb: false, structure: false };
   let pendingCandles = null;
   const MIN_VISIBLE = 20, MAX_VISIBLE = 240;
 
@@ -51,13 +52,13 @@
     return Number(value).toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits });
   }
 
-  function emaValues(period) {
-    if (emaSource !== candles) { emaSource = candles; emaCache = new Map(); }
+  function emaValues(period, source = candles) {
+    if (emaSource !== source) { emaSource = source; emaCache = new Map(); }
     if (emaCache.has(period)) return emaCache.get(period);
     const result = [];
     const alpha = 2 / (period + 1);
     let average = null;
-    candles.forEach((bar, index) => {
+    source.forEach((bar, index) => {
       const close = Number(bar.close);
       if (!Number.isFinite(close)) { result.push(null); return; }
       average = average === null ? close : (close - average) * alpha + average;
@@ -123,36 +124,50 @@
 
     clampViewport();
     const visibleCandles = candles.slice(viewStart, viewStart + visibleCount);
+    const allPlottedCandles = displayOptions.average ? heikinAshi(candles) : candles;
+    const plottedCandles = allPlottedCandles.slice(viewStart, viewStart + visibleCount);
+    const reverseAnchor = Number(candles[0]?.close) || 0;
+    const displayPrice = value => displayOptions.reverse && reverseAnchor > 0 && Number(value) > 0 ? reverseAnchor * reverseAnchor / Number(value) : Number(value);
     const values = [];
-    for (const bar of visibleCandles) values.push(Number(bar.low), Number(bar.high));
-    if (plan) for (const value of [plan.entry, plan.stop, plan.target]) if (Number.isFinite(Number(value))) values.push(Number(value));
+    for (const bar of plottedCandles) values.push(displayPrice(bar.low), displayPrice(bar.high));
+    if (plan) for (const value of [plan.entry, plan.stop, plan.target]) if (Number.isFinite(Number(value))) values.push(displayPrice(value));
     let low = Math.min(...values), high = Math.max(...values);
     if (!(high > low)) { const padding = Math.abs(high || 1) * .01; low -= padding; high += padding; }
     const pad = (high - low) * .07;
     low -= pad; high += pad;
-    const y = value => plot.y + (high - value) / (high - low) * plot.h;
+    const y = value => plot.y + (high - displayPrice(value)) / (high - low) * plot.h;
     const x = index => plot.x + (index + .5) / visibleCandles.length * plot.w;
-    bounds = { plot, low, high, y, width, height };
+    bounds = { plot, low, high, y, width, height, reverseAnchor };
     bounds.viewStart = viewStart; bounds.visibleCount = visibleCandles.length;
 
     for (let i = 0; i <= 4; i++) {
-      const price = high - (high - low) * i / 4;
-      const py = y(price);
+      const axisPrice = high - (high - low) * i / 4;
+      const py = plot.y + i / 4 * plot.h;
+      const price = displayOptions.reverse && reverseAnchor > 0 ? reverseAnchor * reverseAnchor / axisPrice : axisPrice;
       chart.appendChild(node('line', { x1: plot.x, y1: py, x2: plot.x + plot.w, y2: py, stroke: colors.grid, 'stroke-width': 1 }));
       addText(chart, width - right + 7, py + 3, formatPrice(price));
     }
 
+    const xzzbFormula = displayOptions.xzzb ? xzzbValues(allPlottedCandles) : null;
     for (let i = 0; i < visibleCandles.length; i++) {
-      const bar = visibleCandles[i];
+      const bar = plottedCandles[i];
       const open = Number(bar.open), close = Number(bar.close), highPrice = Number(bar.high), lowPrice = Number(bar.low);
       if (![open, close, highPrice, lowPrice].every(Number.isFinite)) continue;
       const cx = x(i);
       const candleWidth = Math.max(2, Math.min(11, plot.w / visibleCandles.length * .62));
-      const color = close >= open ? colors.up : colors.down;
+      const color = xzzbFormula ? (xzzbFormula.colors[viewStart + i] ? '#ff0000' : '#00ff00') : close >= open ? colors.up : colors.down;
       chart.appendChild(node('line', { x1: cx, y1: y(highPrice), x2: cx, y2: y(lowPrice), stroke: color, 'stroke-width': 1.2 }));
       const topBody = Math.min(y(open), y(close));
       const bodyHeight = Math.max(1, Math.abs(y(open) - y(close)));
       chart.appendChild(node('rect', { x: cx - candleWidth / 2, y: topBody, width: candleWidth, height: bodyHeight, rx: .7, fill: color, 'data-candle-ts': bar.ts }));
+    }
+
+    if (displayOptions.xzzb) {
+      const specs=[[4,8,16,'#facc15'],[6,12,24,'#38bdf8'],[9,18,36,'#c084fc'],[13,26,52,'#fb923c']];
+      for(const [ep,p1,p2,color] of specs){const e=emaSeries(allPlottedCandles,ep),a=smaSeries(allPlottedCandles,p1),b=smaSeries(allPlottedCandles,p2);let path='';for(let i=viewStart;i<Math.min(allPlottedCandles.length,viewStart+visibleCount);i++){if(a[i]==null||b[i]==null)continue;const value=(e[i]+a[i]+b[i])/3;path+=`${path?' L':'M'}${x(i-viewStart).toFixed(2)},${y(value).toFixed(2)}`;}if(path)chart.appendChild(node('path',{d:path,fill:'none',stroke:color,'stroke-width':1.4,opacity:.9,'data-xzzb-var':ep}));}
+    }
+    if (displayOptions.structure) {
+      const signals=structureSignals(allPlottedCandles);for(const s of signals){if(s.index<viewStart||s.index>=viewStart+visibleCount)continue;const cx=x(s.index-viewStart),cy=y(s.price);chart.appendChild(node('circle',{cx,cy,r:4,fill:s.up?'#facc15':'#22d3ee',stroke:'#101820','stroke-width':1}));addText(chart,cx,cy+(s.up?-8:15),s.up?'结构多':'结构空','middle',{fill:s.up?'#facc15':'#22d3ee','font-size':9,'font-weight':700});}
     }
 
     const emaStyles = [
@@ -165,7 +180,7 @@
       const slot = emaSlots[seriesIndex] ?? seriesIndex;
       const style = emaStyles[slot];
       if (!style) return;
-      const valuesForEma = emaValues(Number(period));
+      const valuesForEma = emaValues(Number(period),allPlottedCandles);
       let path = '';
       valuesForEma.slice(viewStart, viewStart + visibleCandles.length).forEach((value, index) => {
         if (value === null) return;
@@ -198,7 +213,7 @@
     if (atLatest && pendingOrders.length) {
       const orders = pendingOrders.map(order => {
         const price = Number(order.px);
-        const size = Number(order.sz);
+        const size = order.sz==null||order.sz==='' ? NaN : Number(order.sz);
         const filled = Number(order.accFillSz) || 0;
         const remaining = Number.isFinite(size) ? Math.max(0, size - filled) : null;
         return { order, price, remaining };
@@ -209,9 +224,12 @@
         const { order, price, remaining, rawY } = item;
         const clippedY = Math.max(plot.y + 5, Math.min(plot.y + plot.h - 5, rawY));
         const side = String(order.side || '').toLowerCase();
-        const color = side === 'buy' ? '#36b7a0' : '#e98758';
+        const overlayLabel = String(order.overlayLabel || '');
+        const color = overlayLabel.startsWith('止损') ? '#e2555d'
+          : overlayLabel.startsWith('止盈') ? '#37cf9d'
+          : side === 'buy' ? '#36b7a0' : '#e98758';
         const roundedRemaining = remaining == null ? null : Number(remaining.toPrecision(8));
-        const label = `${side === 'buy' ? '买' : side === 'sell' ? '卖' : '挂单'}${roundedRemaining == null ? '' : ` ${roundedRemaining}`}`;
+        const label = order.overlayLabel || `${side === 'buy' ? '买' : side === 'sell' ? '卖' : '挂单'}${roundedRemaining == null ? '' : ` ${roundedRemaining}`}`;
         const candidates = [0, ...Array.from({ length: 12 }, (_, i) => (i + 1) * 18).flatMap(offset => [-offset, offset])];
         const labelY = candidates.map(offset => clippedY + offset).find(candidate =>
           candidate >= plot.y + 9 && candidate <= plot.y + plot.h - 9 && !labelSlots.some(slot => Math.abs(slot - candidate) < 18)
@@ -240,18 +258,29 @@
       }
     }
 
-    if (atLatest && positionOverlays.length) {
+    // Position levels are static entry prices and remain useful while reviewing
+    // older candles. Unlike live orders, do not hide them when the viewport is
+    // panned away from the latest candle.
+    if (positionOverlays.length) {
       for (const position of positionOverlays) {
         const price = Number(position.avgPx), size = Number(position.pos);
         if (!(price > 0) || !Number.isFinite(size) || size === 0) continue;
         const direction = String(position.posSide || '').toLowerCase();
         const side = direction === 'short' || (direction !== 'long' && size < 0) ? '空' : '多';
         const rawY = y(price), clippedY = Math.max(plot.y + 5, Math.min(plot.y + plot.h - 5, rawY));
-        const color = side === '多' ? '#42c59b' : '#ec7880';
+        const color = '#36b7a0';
         const group = node('g', { 'pointer-events': 'none', 'data-position-overlay': position.instId || '' });
-        if (rawY >= plot.y && rawY <= plot.y + plot.h) group.appendChild(node('line', { x1:plot.x, y1:clippedY, x2:plot.x+plot.w, y2:clippedY, stroke:color, 'stroke-width':1.6, 'stroke-dasharray':'3 5' }));
+        // Keep the position price visible even when its average entry is outside
+        // the candle-derived scale. Drawing only the label made the overlay look
+        // like it had disappeared on fast moves or after zooming in.
+        group.appendChild(node('line', { x1:plot.x, y1:clippedY, x2:plot.x+plot.w, y2:clippedY, stroke:color, 'stroke-width':1.6, 'stroke-dasharray':'3 5', opacity:rawY >= plot.y && rawY <= plot.y + plot.h ? 1 : .8 }));
+        if (rawY < plot.y || rawY > plot.y + plot.h) {
+          const edgeX=plot.x+5, direction=rawY < plot.y ? -1 : 1;
+          const points=direction < 0 ? `${edgeX-4},${clippedY+4} ${edgeX+4},${clippedY+4} ${edgeX},${clippedY-3}` : `${edgeX-4},${clippedY-4} ${edgeX+4},${clippedY-4} ${edgeX},${clippedY+3}`;
+          group.appendChild(node('polygon',{points,fill:color}));
+        }
         group.appendChild(node('rect', { x:width-right+3, y:clippedY-9, width:right-7, height:18, rx:4, fill:color }));
-        addText(group, width-right+6, clippedY+3, `持仓${side} ${formatPrice(price)}`, 'start', { fill:'#101820', 'font-size':8, 'font-weight':700 });
+        addText(group, width-right+6, clippedY+3, `持仓${side} 均价 ${formatPrice(price)}`, 'start', { fill:'#101820', 'font-size':8, 'font-weight':700 });
         chart.appendChild(group);
       }
     }
@@ -276,6 +305,21 @@
     });
     emitViewport();
   }
+
+  function heikinAshi(rows) {
+    let previousOpen = null, previousClose = null;
+    return rows.map(bar => {
+      const open=Number(bar.open),high=Number(bar.high),low=Number(bar.low),close=Number(bar.close);
+      const haClose=(open+high+low+close)/4;
+      const haOpen=previousOpen==null?(open+close)/2:(previousOpen+previousClose)/2;
+      const result={...bar,open:haOpen,close:haClose,high:Math.max(high,haOpen,haClose),low:Math.min(low,haOpen,haClose)};
+      previousOpen=haOpen;previousClose=haClose;return result;
+    });
+  }
+  function emaSeries(rows,period){const alpha=2/(period+1),out=[];let v=null;for(const row of rows){const c=Number(row.close);v=v==null?c:v+(c-v)*alpha;out.push(v);}return out;}
+  function smaSeries(rows,period){const out=[];for(let i=0;i<rows.length;i++){if(i+1<period){out.push(null);continue;}let sum=0;for(let j=i-period+1;j<=i;j++)sum+=Number(rows[j].close);out.push(sum/period);}return out;}
+  function xzzbValues(rows){const lows=[],highs=[],a1=[],b1=[];for(let i=0;i<rows.length;i++){let lo=Infinity,hi=-Infinity;for(let j=Math.max(0,i-29);j<=i;j++){lo=Math.min(lo,Number(rows[j].low));hi=Math.max(hi,Number(rows[j].high));}lows.push(lo);highs.push(hi);const span=hi-lo,c=Number(rows[i].close);a1.push(span>0?(c-lo)/span*10000:0);b1.push(span>0?(hi-c)/span*10000:0);}const ema=(values,p)=>{let v=null;return values.map(n=>(v=v==null?n:v+(n-v)*2/(p+1)));};const a=ema(a1,2),b=ema(b1,250),e50=emaSeries(rows,50);return {colors:rows.map((r,i)=>a[i]>=b[i]&&Number(r.close)>=e50[i])};}
+  function structureSignals(rows){const signals=[];let swingH=null,swingL=null,state=0;for(let i=4;i<rows.length;i++){const pi=i-2,w=rows.slice(i-4,i+1),ph=Number(rows[pi].high),pl=Number(rows[pi].low);if(w.filter(r=>Number(r.high)===ph).length===1&&w.every(r=>ph>=Number(r.high)))swingH=ph;if(w.filter(r=>Number(r.low)===pl).length===1&&w.every(r=>pl<=Number(r.low)))swingL=pl;const c=Number(rows[i].close),up=swingH!=null&&c>swingH,down=swingL!=null&&c<swingL;if(up!==down&&((up?1:-1)!==state)){state=up?1:-1;signals.push({index:i,price:up?Number(rows[i].low):Number(rows[i].high),up});}}return signals;}
 
   chart.addEventListener('pointerdown', event => {
     if (activeLine || !bounds || event.button !== 0) return;
@@ -329,7 +373,8 @@
     if (!activeLine || activeLinePointerId !== event.pointerId || !lineScale || typeof dragCallback !== 'function') return;
     const ratio = (event.clientY - lineScale.rect.top) / Math.max(1, lineScale.rect.height);
     const localY = ratio * lineScale.height;
-    const value = lineScale.high - (localY - lineScale.plot.y) / lineScale.plot.h * (lineScale.high - lineScale.low);
+    const displayValue = lineScale.high - (localY - lineScale.plot.y) / lineScale.plot.h * (lineScale.high - lineScale.low);
+    const value = displayOptions.reverse && lineScale.reverseAnchor > 0 ? lineScale.reverseAnchor * lineScale.reverseAnchor / displayValue : displayValue;
     if (!Number.isFinite(value)) return;
     const step = Number(tickSize);
     const snapped = step > 0 ? Math.round(value / step) * step : value;
@@ -341,6 +386,7 @@
   window.addEventListener('qqokx-theme-change', queueRender);
 
   window.RRChart = {
+    setDisplayOptions(options) { displayOptions = { ...displayOptions, ...(options || {}) }; queueRender(); },
     draw(nextCandles, nextPlan, nextEmaPeriods, nextTick, onDrag, onViewportChange, orderRows, nextEmaSlots, nextPositions) {
       const next = Array.isArray(nextCandles) ? nextCandles : [];
       if (pointerGesture && candles.length && candles !== next) pendingCandles = next;

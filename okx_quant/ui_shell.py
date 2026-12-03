@@ -16,6 +16,7 @@ import uuid
 from dataclasses import MISSING, asdict, dataclass, field, fields as dataclass_fields, replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from functools import lru_cache
 from pathlib import Path
 from types import FunctionType
 import tkinter.font as tkfont
@@ -136,6 +137,7 @@ from okx_quant.persistence import (
     credentials_file_path,
     DEFAULT_CREDENTIAL_PROFILE_NAME,
     load_account_equity_curve_records,
+    history_cache_file_path,
     load_history_cache_records,
     load_position_history_view_prefs,
     load_recoverable_strategy_sessions_snapshot,
@@ -12102,6 +12104,8 @@ def _aggregate_position_metrics(
     positions: list[OkxPosition],
     upl_usdt_prices: dict[str, Decimal],
     position_instruments: dict[str, Instrument],
+    *,
+    option_fills: dict[str, tuple[OkxFillHistoryItem, ...]] | None = None,
 ) -> dict[str, Decimal | int | None]:
     def _sum_decimal(values: list[Decimal | None]) -> Decimal | None:
         decimals = [value for value in values if value is not None]
@@ -12145,6 +12149,10 @@ def _aggregate_position_metrics(
         )
         else None
     )
+    open_values = [
+        _position_open_value_approx_usdt(item, position_instruments, upl_usdt_prices, option_fills=option_fills)
+        for item in positions
+    ]
     return {
         "count": len(positions),
         "size_display": _format_group_position_size(positions, position_instruments),
@@ -12172,9 +12180,9 @@ def _aggregate_position_metrics(
         "vega": _sum_decimal([item.vega for item in positions]),
         "theta": _sum_decimal([item.theta for item in positions]),
         "theta_usdt": _sum_decimal([_position_theta_usdt(item, upl_usdt_prices) for item in positions]),
-        "open_value_usdt": _sum_decimal(
-            [_position_signed_open_value_approx_usdt(item, position_instruments, upl_usdt_prices) for item in positions]
-        ),
+        "open_value_usdt": None if any(
+            item.inst_type == "OPTION" and value is None for item, value in zip(positions, open_values)
+        ) else _sum_decimal(open_values),
     }
 
 
@@ -12841,39 +12849,159 @@ def _position_market_value_native(
     return amount * mark_price, quote_currency
 
 
-def _position_signed_open_value_approx_usdt(
+def _format_position_option_open_premium(
+    position: OkxPosition,
+    position_instruments: dict[str, Instrument],
+    *,
+    option_fills: dict[str, tuple[OkxFillHistoryItem, ...]] | None = None,
+) -> str:
+    fills = (option_fills or {}).get(position.inst_id, ())
+    premium, _ = _position_original_option_values(position, position_instruments, fills)
+    if premium is None:
+        return "-"
+    currency = _infer_upl_currency(position)
+    places = _pnl_display_places(currency)
+    value = format_decimal_fixed(premium, places)
+    if places > 2:
+        value = value.rstrip("0").rstrip(".")
+    side = _format_pos_side(position.pos_side, position.position)
+    cash_flow = "收" if side == "short" else "付"
+    return f"{cash_flow} {value} {currency}"
+
+
+def _load_option_opening_fills(profile: str, environment: str) -> dict[str, tuple[OkxFillHistoryItem, ...]]:
+    if not profile or not environment:
+        return {}
+    path = history_cache_file_path("fills", profile, environment)
+    try:
+        stat = path.stat()
+    except OSError:
+        return {}
+    return _option_fills_from_cache(profile, environment, path, stat.st_mtime_ns, stat.st_size)
+
+
+@lru_cache(maxsize=8)
+def _option_fills_from_cache(
+    profile: str, environment: str, _path: Path, _mtime_ns: int, _size: int,
+) -> dict[str, tuple[OkxFillHistoryItem, ...]]:
+    """Reuse the parsed history until the background sync replaces its file."""
+    by_instrument: dict[str, list[OkxFillHistoryItem]] = {}
+    for record in load_history_cache_records("fills", profile, environment):
+        if record.get("inst_type") != "OPTION":
+            continue
+        item = _fill_item_from_cache(record)
+        if item is not None and item.fill_time and item.side in {"buy", "sell"}:
+            by_instrument.setdefault(item.inst_id, []).append(item)
+    return {
+        inst_id: tuple(sorted(items, key=lambda item: (
+            item.fill_time or 0, _parse_int_or_none(item.raw.get("billId")) or _parse_int_or_none(item.trade_id) or 0,
+        )))
+        for inst_id, items in by_instrument.items()
+    }
+
+
+def _position_original_option_values(
+    position: OkxPosition,
+    position_instruments: dict[str, Instrument],
+    fills: tuple[OkxFillHistoryItem, ...],
+) -> tuple[Decimal | None, Decimal | None]:
+    """Return opening premiums in settlement currency and historical USD."""
+    opened_at = _parse_int_or_none(position.raw.get("cTime"))
+    updated_at = _parse_int_or_none(position.raw.get("uTime"))
+    amount, _ = _position_contract_amount(position, position_instruments)
+    if not opened_at or not updated_at or not position.position or amount is None:
+        return None, None
+    pos_side = (position.pos_side or "net").lower()
+    currency = _infer_upl_currency(position)
+    quantity = Decimal("0")
+    total_native_per_unit: Decimal | None = Decimal("0")
+    total_usd_per_unit: Decimal | None = Decimal("0")
+    found_open = False
+    for fill in fills:
+        if (fill.pos_side or "net").lower() != pos_side or not fill.fill_time:
+            continue
+        fill_margin_mode = fill.raw.get("mgnMode")
+        if fill_margin_mode and fill_margin_mode != position.mgn_mode:
+            continue
+        if not opened_at <= fill.fill_time <= updated_at:
+            continue
+        if not found_open:
+            # A matching final quantity alone cannot prove the opening orders are present.
+            if fill.fill_time != opened_at:
+                return None, None
+            found_open = True
+        if fill.fill_size is None or not fill.fill_size.is_finite() or fill.fill_size <= 0:
+            return None, None
+        change = fill.fill_size if fill.side == "buy" else -fill.fill_size
+        next_quantity = quantity + change
+        if not next_quantity or quantity * next_quantity < 0:
+            # A close or reversal ends the previous position cycle.
+            total_usd_per_unit = Decimal("0")
+            total_native_per_unit = Decimal("0")
+        opened_size = abs(next_quantity) if quantity * next_quantity <= 0 else max(
+            Decimal("0"), abs(next_quantity) - abs(quantity),
+        )
+        quantity = next_quantity
+        if not opened_size:
+            continue
+        if fill.fill_price is None or not fill.fill_price.is_finite() or fill.fill_price <= 0:
+            total_native_per_unit = None
+        elif total_native_per_unit is not None:
+            total_native_per_unit += opened_size * fill.fill_price
+        unit_usd = _parse_decimal_or_none(fill.raw.get("fillPxUsd"))
+        if (unit_usd is None or not unit_usd.is_finite() or unit_usd <= 0) and fill.fill_price is not None:
+            rate = Decimal("1") if currency in {"USD", "USDT", "USDC"} else _parse_decimal_or_none(fill.raw.get("fillIdxPx"))
+            unit_usd = fill.fill_price * rate if rate is not None and rate.is_finite() and rate > 0 else None
+        if unit_usd is None or not unit_usd.is_finite() or unit_usd <= 0:
+            total_usd_per_unit = None
+        elif total_usd_per_unit is not None:
+            total_usd_per_unit += opened_size * unit_usd
+    expected_quantity = -abs(position.position) if pos_side == "short" else position.position
+    if not found_open or quantity != expected_quantity:
+        return None, None
+    multiplier = amount / abs(position.position)
+    native = total_native_per_unit * multiplier if total_native_per_unit is not None else None
+    usd = total_usd_per_unit * multiplier if total_usd_per_unit is not None else None
+    return native, usd
+
+
+def _position_open_value_approx_usdt(
     position: OkxPosition,
     position_instruments: dict[str, Instrument],
     upl_usdt_prices: dict[str, Decimal],
+    *,
+    option_fills: dict[str, tuple[OkxFillHistoryItem, ...]] | None = None,
 ) -> Decimal | None:
-    """期权、永续/期货：开仓价 × 持仓量（与持仓列同源的 signed 数量，空为负）；折 USDT 供 ≈USDT 列展示。"""
-    if position.position == 0:
-        return None
-    if position.inst_type not in {"OPTION", "SWAP", "FUTURES"}:
-        return None
-    if position.avg_price is None:
+    """期权按开仓成交折算原始权利金，永续和交割仍按当前持仓计算。"""
+    if position.inst_type == "OPTION":
+        fills = (option_fills or {}).get(position.inst_id, ())
+        return _position_original_option_values(position, position_instruments, fills)[1] if fills else None
+
+    if position.inst_type not in {"SWAP", "FUTURES"} or position.position == 0 or position.avg_price is None:
         return None
     signed_amt, _ = _position_signed_display_amount(position, position_instruments)
     if signed_amt is None:
         return None
     raw = position.avg_price * signed_amt
 
-    if position.inst_type in {"SWAP", "FUTURES"}:
-        quote = (_extract_quote_key(position.inst_id) or "").upper()
-        if quote in {"USDT", "USD", "USDC"}:
-            return raw
-        px = upl_usdt_prices.get(quote)
-        if px is None:
-            return None
-        return raw * px
-
-    ccy = _infer_upl_currency(position)
-    if ccy in {"USDT", "USD", "USDC"}:
+    quote = (_extract_quote_key(position.inst_id) or "").upper()
+    if quote in {"USDT", "USD", "USDC"}:
         return raw
-    px = upl_usdt_prices.get(ccy)
-    if px is None:
-        return None
-    return raw * px
+    price = upl_usdt_prices.get(quote)
+    return raw * price if price is not None else None
+
+
+def _format_position_open_value_approx_usdt(
+    position: OkxPosition,
+    position_instruments: dict[str, Instrument],
+    upl_usdt_prices: dict[str, Decimal],
+    *,
+    option_fills: dict[str, tuple[OkxFillHistoryItem, ...]] | None = None,
+) -> str:
+    value = _position_open_value_approx_usdt(position, position_instruments, upl_usdt_prices, option_fills=option_fills)
+    if position.inst_type == "OPTION" and value is not None:
+        return f"≈{format_decimal_fixed(value, 2)} USDT"
+    return _format_optional_approx_usdt(value)
 
 
 def _position_market_value_usdt(
