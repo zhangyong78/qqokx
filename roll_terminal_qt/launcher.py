@@ -713,6 +713,7 @@ class LauncherWindow(QMainWindow):
             page = AccountPositionsHomeWidget(self)
             page.chase_context_provider = self._account_order_chase_context
             page.orderbook_requested.connect(self.open_orderbook_for_instrument)
+            page.orderbook_position_requested.connect(self.open_orderbook_for_position)
             set_workspace_managed = getattr(page, "set_workspace_managed", None)
             if callable(set_workspace_managed):
                 set_workspace_managed(True)
@@ -785,6 +786,16 @@ class LauncherWindow(QMainWindow):
         page = self._pages.get("orderbook")
         if existing is page and isinstance(page, OrderBookTradingPage):
             page.open_instrument(self._orderbook_initial_inst_id)
+
+    def open_orderbook_for_position(self, position) -> None:
+        inst_id = str(getattr(position, "inst_id", "") or "").strip().upper()
+        if not inst_id:
+            return
+        self._orderbook_initial_inst_id = inst_id
+        self.show_page("orderbook")
+        page = self._pages.get("orderbook")
+        if isinstance(page, OrderBookTradingPage):
+            page.open_position(position)
 
     def show_page(self, page_key: str) -> None:
         normalized = page_key.strip().lower()

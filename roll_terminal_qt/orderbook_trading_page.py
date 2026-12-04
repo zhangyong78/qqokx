@@ -15,8 +15,42 @@ from PySide6.QtWidgets import (
 )
 
 from okx_quant.okx_client import OkxApiError, OkxRestClient
+from okx_quant.pricing import format_decimal
 from roll_terminal_qt.runtime import load_runtime
 from roll_terminal_qt.smart_order_window import _shared_manager
+
+
+def _coin_per_contract(instrument, reference_price: Decimal | None = None) -> tuple[Decimal, str]:
+    """Return base-coin amount represented by one exchange order unit."""
+    parts = instrument.inst_id.upper().split("-")
+    base = parts[0]
+    if instrument.inst_type == "SPOT":
+        return Decimal("1"), base
+    value, currency = instrument.ct_val, str(instrument.ct_val_ccy or "").upper()
+    multiplier = instrument.ct_mult if instrument.ct_mult is not None else Decimal("1")
+    if value is None or not value.is_finite() or value <= 0 or not multiplier.is_finite() or multiplier <= 0:
+        raise ValueError("缺少有效合约面值，无法按币数换算。")
+    if currency == base:
+        return value * multiplier, base
+    if instrument.inst_type in {"FUTURES", "SWAP"} and currency in {"USD", "USDT", "USDC"}:
+        if reference_price is None or not reference_price.is_finite() or reference_price <= 0:
+            raise ValueError("缺少有效参考价格，无法按币数换算。")
+        return value * multiplier / reference_price, base
+    raise ValueError("无法确认合约面值币种，不能按币数换算。")
+
+
+def _coin_to_order_size(instrument, amount: Decimal, reference_price: Decimal | None = None) -> tuple[Decimal, str]:
+    if not amount.is_finite() or amount <= 0:
+        raise ValueError("数量必须是大于 0 的有效数字。")
+    unit_amount, currency = _coin_per_contract(instrument, reference_price)
+    size = amount / unit_amount
+    lot, minimum = instrument.lot_size, instrument.min_size
+    if not lot or not minimum or not lot.is_finite() or not minimum.is_finite() or lot <= 0 or minimum <= 0:
+        raise ValueError("缺少有效的合约最小下单量或步长。")
+    if size < minimum or size % lot != 0:
+        raise ValueError(f"{format_decimal(amount)} {currency} 对应 {format_decimal(size)} 张，"
+                         f"交易所要求最少 {format_decimal(minimum)} 张，步长 {format_decimal(lot)} 张。")
+    return size, currency
 
 
 class _RefreshWorker(QThread):
@@ -53,7 +87,7 @@ class _PrivateRefreshWorker(QThread):
             )
             orders = client.get_pending_orders(
                 self.runtime.credentials, environment=self.runtime.environment,
-                inst_types=(kind,), inst_id=self.instrument.inst_id, limit=100, include_algo=False,
+                inst_types=(kind,), limit=100, include_algo=False,
             )
             self.ready.emit((positions, orders))
         except Exception as exc:  # noqa: BLE001
@@ -160,6 +194,7 @@ class OrderBookTradingPage(QWidget):
         self._submit_pending = False
         self._instrument_retry_after = 0.0
         self._positions = []
+        self._pending_position = None
         self._orders = []
         self.setObjectName("OrderBookTradingPage")
         root = QVBoxLayout(self)
@@ -194,13 +229,21 @@ class OrderBookTradingPage(QWidget):
         self.side = QComboBox(); self.side.addItem("买入", "buy"); self.side.addItem("卖出", "sell")
         self.size = QLineEdit(); self.price = QLineEdit()
         form.addRow("方向", self.side)
-        form.addRow("数量（交易所单位）", self.size); form.addRow("限价", self.price)
-        self._submit_button = QPushButton("确认并提交普通限价单")
+        self.size_label = QLabel("数量（币）")
+        self.size_note = QLabel("张数：—")
+        size_layout = QVBoxLayout()
+        size_layout.addWidget(self.size)
+        size_layout.addWidget(self.size_note)
+        form.addRow(self.size_label, size_layout); form.addRow("限价", self.price)
+        self.size.textChanged.connect(self._update_size_note)
+        self.price.textChanged.connect(self._update_size_note)
+        self._submit_button = QPushButton("确认并提交普通限价开仓单")
         self._submit_button.clicked.connect(self._confirm_submit)
         form.addRow(self._submit_button)
         self.account_status = QLabel("账户数据等待刷新")
         self.positions_table = QTableWidget(0, 4)
         self.positions_table.setHorizontalHeaderLabels(["持仓方向", "数量", "均价", "未实现盈亏"])
+        self.positions_table.cellDoubleClicked.connect(self._position_quantity_double_clicked)
         self.orders_table = QTableWidget(0, 4)
         self.orders_table.setHorizontalHeaderLabels(["方向", "类型", "价格", "数量/状态"])
         for table in (self.positions_table, self.orders_table):
@@ -220,6 +263,7 @@ class OrderBookTradingPage(QWidget):
         new_profile = str(profile_name or "").strip()
         if new_profile != self._profile_name:
             self._positions, self._orders = [], []
+            self._pending_position = None
             self._private_retry_after = 0.0
             self._refresh_serial += 1
             self.book.setRowCount(0)
@@ -262,6 +306,8 @@ class OrderBookTradingPage(QWidget):
             self._instrument = None
             self.size.clear()
             self.price.clear()
+            self.size_label.setText("数量（币）")
+            self.size_note.setText("张数：—")
             self._private_retry_after = 0.0
             self.book.setRowCount(0)
             self.spread_status.setText("买卖价差：等待数据")
@@ -284,9 +330,26 @@ class OrderBookTradingPage(QWidget):
         self._instrument_worker.start()
 
     def open_instrument(self, inst_id: str) -> None:
+        self._pending_position = None
         self.inst.setText(str(inst_id or "").strip().upper())
         self._instrument_retry_after = 0.0
         self._load_instrument()
+
+    def open_position(self, position) -> None:
+        inst_id = str(getattr(position, "inst_id", "") or "").strip().upper()
+        if not inst_id:
+            return
+        self.inst.setText(inst_id)
+        self._instrument_retry_after = 0.0
+        self._load_instrument()
+        if getattr(self._instrument, "inst_id", "") == inst_id:
+            self._positions = [position]
+            self._render_account_status()
+            self.account_status.setText(f"{inst_id} · 已带入选中持仓，正在核对账户数据")
+            self._private_retry_after = 0.0
+            self.refresh()
+        else:
+            self._pending_position = position
 
     def _instrument_worker_finished(self) -> None:
         self._instrument_worker = None
@@ -301,6 +364,15 @@ class OrderBookTradingPage(QWidget):
             return
         self._instrument = instrument
         self.inst.setText(instrument.inst_id)
+        self.size_label.setText(f"数量（{instrument.inst_id.split('-')[0]}）")
+        self._update_size_note()
+        position = self._pending_position
+        self._pending_position = None
+        if position is not None and getattr(position, "inst_id", "") == instrument.inst_id:
+            self._positions = [position]
+            self._render_account_status()
+            self.account_status.setText(f"{instrument.inst_id} · 已带入选中持仓，正在核对账户数据")
+            self._private_retry_after = 0.0
         self.refresh()
 
     def _instrument_load_failed(self, serial: int, message: str) -> None:
@@ -414,8 +486,22 @@ class OrderBookTradingPage(QWidget):
         orders = [x for x in self._orders if getattr(x, "inst_id", "") == inst_id]
         self.positions_table.setRowCount(len(positions))
         for row, position in enumerate(positions):
-            for col, value in enumerate((position.pos_side, position.position, position.avg_price, position.unrealized_pnl)):
-                self.positions_table.setItem(row, col, QTableWidgetItem(str(value or "-")))
+            side = str(position.pos_side or "").lower()
+            direction = "多" if side == "long" or (side == "net" and position.position > 0) else "空" if side == "short" or (side == "net" and position.position < 0) else position.pos_side
+            try:
+                unit_amount, currency = _coin_per_contract(self._instrument, position.mark_price or position.last_price)
+                coin_amount = abs(position.position) * unit_amount
+                signed_amount = -coin_amount if direction == "空" else coin_amount
+                quantity = f"{format_decimal(signed_amount)} {currency}（{format_decimal(abs(position.position))} 张）"
+            except ValueError:
+                coin_amount = None
+                quantity = f"{format_decimal(position.position)} 张（币数待合约资料）"
+            for col, value in enumerate((direction, quantity, position.avg_price, position.unrealized_pnl)):
+                item = QTableWidgetItem(str(value if value is not None else "-"))
+                if col == 1 and coin_amount is not None:
+                    item.setData(Qt.ItemDataRole.UserRole, format_decimal(coin_amount))
+                    item.setToolTip("双击带入币数到上方数量框")
+                self.positions_table.setItem(row, col, item)
         self.orders_table.setRowCount(len(orders))
         for row, order in enumerate(orders):
             for col, value in enumerate((order.side, order.ord_type, order.price, f"{order.size} / {order.state}")):
@@ -426,21 +512,38 @@ class OrderBookTradingPage(QWidget):
         if col == 1 and self.book.item(row, col):
             self.price.setText(self.book.item(row, col).text())
 
+    def _position_quantity_double_clicked(self, row: int, col: int) -> None:
+        if col != 1:
+            return
+        item = self.positions_table.item(row, col)
+        amount = item.data(Qt.ItemDataRole.UserRole) if item is not None else None
+        if amount:
+            self.size.setText(str(amount))
+
+    def _update_size_note(self, *_args) -> None:
+        if self._instrument is None:
+            self.size_note.setText("张数：—")
+            return
+        try:
+            amount = Decimal(self.size.text().strip())
+            price = Decimal(self.price.text().strip()) if self.price.text().strip() else None
+            size, _ = _coin_to_order_size(self._instrument, amount, price)
+            inverse = self._instrument.inst_type in {"FUTURES", "SWAP"} and str(self._instrument.ct_val_ccy or "").upper() in {"USD", "USDT", "USDC"}
+            self.size_note.setText((f"折合 {format_decimal(size)} 张" + ("（按限价换算）" if inverse else ""))
+                                   if self._instrument.inst_type != "SPOT" else "现货数量")
+        except (InvalidOperation, ValueError):
+            self.size_note.setText("张数：—")
+
     def _confirm_submit(self) -> None:
         if self._submit_pending:
             return
         if self._runtime is None or self._instrument is None or self.inst.text().strip().upper()!=self._instrument.inst_id:
             QMessageBox.warning(self, "无法下单", "请先加载账户和合约。"); return
         try:
-            size = Decimal(self.size.text().strip()); price = Decimal(self.price.text().strip())
-            if not size.is_finite() or size <= 0 or not price.is_finite() or price <= 0:
+            coin_size = Decimal(self.size.text().strip()); price = Decimal(self.price.text().strip())
+            if not coin_size.is_finite() or coin_size <= 0 or not price.is_finite() or price <= 0:
                 raise ValueError("数量和价格必须是正数。")
-            lot = self._instrument.lot_size
-            minimum = self._instrument.min_size
-            if minimum and size < minimum:
-                raise ValueError(f"数量小于该合约最小下单量 {minimum}。")
-            if lot and size % lot != 0:
-                raise ValueError(f"数量必须是 lot 大小 {lot} 的整数倍。")
+            size, currency = _coin_to_order_size(self._instrument, coin_size, price)
             side = str(self.side.currentData())
             if self._instrument.tick_size and price % self._instrument.tick_size != 0:
                 raise ValueError(f"价格必须符合 tick 大小 {self._instrument.tick_size}。")
@@ -454,7 +557,9 @@ class OrderBookTradingPage(QWidget):
             self._submit_button.setEnabled(False)
             derivative_mode = "双向持仓：positionSide 按买卖方向设置" if runtime.position_mode == "long_short" else "净持仓：若该方向会减少现有仓位，系统将在提交前拒绝"
             message = (f"账户：{profile}\n环境：{environment}\n合约：{instrument.inst_id}\n"
-                       f"买卖：{side}\n数量：{size}\n限价：{price}\n{derivative_mode}\n\n仅提交普通限价单，reduceOnly=false，不修改止盈止损。")
+                       f"买卖：{side}\n数量：{format_decimal(coin_size)} {currency}\n"
+                       f"实际委托：{format_decimal(size)} {'张' if instrument.inst_type != 'SPOT' else currency}\n"
+                       f"限价：{price}\n{derivative_mode}\n\n仅提交普通限价开仓单，不修改止盈止损。")
             if QMessageBox.question(self, "确认提交限价单", message, QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
                 self._submit_pending = False
                 self._submit_button.setEnabled(True)
@@ -466,7 +571,7 @@ class OrderBookTradingPage(QWidget):
             if latest_runtime is None or latest_runtime.credentials != runtime.credentials or str(latest_runtime.environment) != environment:
                 raise ValueError("账户凭据或环境已变化，已取消提交。请重新确认订单。")
             current_side, current_size, current_price = str(self.side.currentData()), Decimal(self.size.text().strip()), Decimal(self.price.text().strip())
-            if current_side != side or current_size != size or current_price != price:
+            if current_side != side or current_size != coin_size or current_price != price:
                 raise ValueError("订单参数已变化，已取消提交。请重新确认订单。")
             self._submit = _SubmitWorker(runtime, instrument, side, size, price)
             self._submit.done.connect(self._submit_result)

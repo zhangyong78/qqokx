@@ -12,21 +12,54 @@
 </head>
 <body>
 <div class="app" id="app">
-<header class="topbar"><div class="brand"><span class="brand-mark">Q</span><strong class="brand-name">QQOKX</strong><span class="brand-sub">交易终端</span><span class="version" id="appVersion">Web</span></div><nav class="navigation" aria-label="主导航"><button data-tab="market" aria-current="page">行情</button><button data-tab="orderbook">交易</button><button class="wide-only" data-tab="options">期权</button><button class="wide-only" data-tab="volatility">波动率</button><button data-tab="account">持仓</button><button data-tab="settings">设置</button></nav><button class="environment" id="switchAccount" aria-label="切换 OKX 实盘账号" aria-haspopup="dialog"><span class="account-environment" aria-hidden="true">实盘</span><span id="activeAccountBadge">账号</span><span aria-hidden="true">▾</span></button></header>
+<header class="topbar"><div class="brand"><span class="brand-mark">Q</span><strong class="brand-name">QQOKX</strong><span class="brand-sub">交易终端</span><span class="version" id="appVersion">Web</span></div><nav class="navigation" aria-label="主导航"><button data-tab="market" aria-current="page">行情</button><button data-tab="orderbook">盘口</button><button class="wide-only" data-tab="options">期权</button><button class="wide-only" data-tab="volatility">波动率</button><button data-tab="account">持仓</button><button data-tab="settings">设置</button></nav><button class="environment" id="switchAccount" aria-label="切换 OKX 实盘账号" aria-haspopup="dialog"><span class="account-environment" aria-hidden="true">实盘</span><span id="activeAccountBadge">账号</span><span aria-hidden="true">▾</span></button></header>
 <div class="workspace panels-collapsed ticket-hidden watchlist-hidden" id="marketView">
 <aside class="sidebar" id="watchlist" hidden><div class="pair-heading"><strong class="side-heading">USDT 永续</strong><button class="pair-search-toggle" id="searchToggle" aria-label="搜索合约" aria-expanded="false"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="10" cy="10" r="6.2"/><path d="m15 15 5 5"/></svg></button></div><input id="search" type="search" placeholder="合约代码 / 中文名" aria-label="搜索合约代码或中文名" hidden><div id="pairs"></div><button id="morePairs" class="pair-expand" aria-expanded="false">展开其余 7 个 ▾</button></aside>
 <main class="main"><div class="market-head"><div><div class="symbol-title"><span id="symbol">BTC / USDT</span><small id="product">永续合约</small></div><div class="market-price"><strong id="price">—</strong><span id="change">—</span></div></div><div class="market-meta">标记价格 <b id="mark">—</b><button id="refresh" aria-label="刷新行情">↻ 刷新</button></div></div>
 <section class="card chart-card" aria-label="K线和RR计划"><div class="chart-top"><div class="timeframes" aria-label="K线周期"><button data-tf="5m">5m</button><button data-tf="15m">15m</button><button data-tf="1H" class="active">1H</button><button data-tf="4H">4H</button><button data-tf="1D">1D</button></div><button id="expandChart" aria-pressed="false">⛶ 全屏</button></div><div class="chart-wrap"><div class="chart-legend" id="legend"></div><svg id="chart" role="img" aria-label="K 线图，横拖回看，双指捏合缩放，可拖动 RR 价格线"></svg></div><div class="chart-navigation" aria-label="K 线浏览"><div class="chart-zoom"><button id="zoomOut" aria-label="缩小 K 线">−</button><button id="zoomIn" aria-label="放大 K 线">+</button><button id="latestCandles">回到最新</button></div><span id="historyStatus" role="status">等待行情</span><span id="chartOrdersStatus" class="status"></span><button id="olderCandles" disabled>更多历史</button><details class="chart-display-settings"><summary>显示设置</summary><div class="chart-display-options"><label><input id="showOrdersOverlay" type="checkbox" checked>当前委托</label><label><input id="showPositionOverlay" type="checkbox">当前持仓</label><label><input id="showAverageCandles" type="checkbox">平均K线</label><label><input id="showReverseCandles" type="checkbox">反向K线</label><label><input id="showXzzb" type="checkbox">XZZB</label><label><input id="showStructure" type="checkbox">结构多/空</label></div></details></div><div class="chart-foot"><span>入场 <strong id="footEntry">—</strong></span><span>止损 <strong id="footStop">—</strong></span><span>止盈 <strong id="footTarget">—</strong></span></div></section>
 <div class="trade-strip"><button id="createLong">RR 多</button><button id="createShort">RR 空</button><button id="chartSubmit" disabled>预览限价单</button></div>
-<section class="card book live-book" id="liveBook"><div class="section-top"><h2>五档盘口 <small id="bookSymbol"></small></h2><div><select id="bookProduct" aria-label="盘口产品"><option value="SWAP">USDT 永续</option><option value="SPOT">现货</option><option value="OPTION">期权</option></select><button id="bookRefresh" type="button">刷新盘口</button></div></div><div class="book-columns"><span>买价</span><span>买量</span><span>卖价</span><span>卖量</span></div><div id="bookRows" class="book-rows" role="group" aria-label="可点击盘口价下单"></div><p class="status" id="bookStatus" role="status">等待盘口数据…</p></section>
-<section class="card book"><div class="section-top"><h2>本合约当前委托</h2><button id="bookOrdersRefresh" type="button">刷新委托</button></div><div id="bookOrders" class="empty">选择实盘账号后按需读取。</div></section>
-<section class="card book"><div class="section-top"><h2>本品种持仓</h2><button id="bookPositionRefresh" type="button">刷新持仓</button></div><div id="bookPositions" class="empty">选择实盘账号后按需读取。</div></section>
-<section class="card book plain-ticket"><div class="section-top"><h2>普通限价委托</h2><span id="plainInstrument"></span></div><div class="fields"><label>方向<select id="plainSide"><option value="buy">买入</option><option value="sell">卖出</option></select></label><label>委托价<input id="plainPrice" inputmode="decimal" type="number" min="0" step="any"></label><label>数量<input id="plainSize" inputmode="decimal" type="number" min="0" step="any"></label><label>交易模式<select id="plainMode"><option value="cash">现货</option><option value="cross">全仓</option><option value="isolated">逐仓</option></select></label><label id="plainPositionModeWrap" hidden>持仓动作<select id="plainPositionMode"><option value="open">开仓</option><option value="close">平仓</option></select></label></div><p id="plainStatus" class="status">盘口价可点击填入；委托需预览并确认。</p><button id="plainPreview" class="submit" type="button">预览限价委托</button></section>
 <div class="panel-bar" aria-label="面板显示"><button id="toggleLeft" aria-controls="watchlist" aria-pressed="false">品种</button><button id="toggleRight" aria-controls="ticket" aria-pressed="false">报单面板</button><button id="toggleBottom" aria-controls="quickPositions" aria-pressed="false">本品种持仓</button></div>
 <p class="status" id="marketStatus" role="status">正在获取行情…</p><section class="card mini-book" id="quickPositions" hidden><div class="section-top"><h2>本品种持仓</h2><button id="quickRefresh">刷新</button></div><div id="quickRows" class="empty">点刷新查看当前合约。</div></section>
 </main>
 <aside class="ticket" id="ticket" hidden><div class="section-top"><h2>限价委托</h2><span id="ticketSide">RR 计划</span></div><div class="fields"><label>委托入场价<input id="entry" inputmode="decimal" type="number"></label><label>止损触发价<input id="stop" inputmode="decimal" type="number"></label><label>止盈触发价<input id="target" inputmode="decimal" type="number"></label><label>风险金额 · USDT<input id="risk" inputmode="decimal" type="number" min="0.01" value="10"></label><label>保证金模式<select id="mode"><option value="cross">全仓</option><option value="isolated">逐仓</option></select></label></div><p class="status" id="rrValue">点击 RR 多或 RR 空生成计划。</p><button class="submit" id="preview" disabled>预览限价单</button></aside>
 </div>
+<section class="page" id="orderbookView" aria-label="盘口交易" hidden>
+  <div class="card trade-workspace">
+    <div class="trade-header fields">
+      <label>合约<input id="plainInstId" aria-label="交易合约代码" autocomplete="off" spellcheck="false" value="BTC-USDT-SWAP"></label>
+      <label>产品<select id="bookProduct" aria-label="盘口产品"><option value="SWAP">USDT 永续</option><option value="FUTURES">交割</option><option value="SPOT">现货</option><option value="OPTION">期权</option></select></label>
+    </div>
+    <p id="bookPositionContext" class="trade-position-context" hidden></p>
+    <div id="orderbookContent">
+      <section class="trade-pane live-book" aria-labelledby="bookHeading">
+        <div class="section-top"><h2 id="bookHeading">五档盘口</h2><button id="bookRefresh" type="button">刷新</button></div>
+        <div class="book-columns"><span>买价</span><span id="bookBidSize">买量（张）</span><span>卖价</span><span id="bookAskSize">卖量（张）</span></div>
+        <div id="bookRows" class="book-rows" role="group" aria-label="点击盘口价填入限价"></div>
+        <div class="book-footer"><span id="bookSpread">买卖价差 —</span><span id="bookStatus" role="status">等待盘口数据…</span></div>
+      </section>
+      <section class="trade-pane plain-ticket" aria-labelledby="plainHeading">
+        <div class="section-top"><h2 id="plainHeading">限价委托</h2></div>
+        <fieldset class="plain-direction" aria-label="委托方向">
+          <label><input id="plainBuy" name="plainSide" type="radio" value="buy" checked><span>买入</span></label>
+          <label><input id="plainSell" name="plainSide" type="radio" value="sell"><span>卖出</span></label>
+        </fieldset>
+        <div class="fields">
+          <label><span id="plainPriceLabel">委托价 · USDT</span><input id="plainPrice" inputmode="decimal" type="number" min="0" step="any"></label>
+          <label><span id="plainSizeLabel">数量 · 张</span><input id="plainSize" inputmode="decimal" type="number" min="0" step="any"></label>
+          <label>交易模式<select id="plainMode"><option value="cash" disabled>现货</option><option value="cross" selected>全仓</option><option value="isolated">逐仓</option></select></label>
+          <label id="plainPositionModeWrap">持仓动作<select id="plainPositionMode"><option value="open">开仓</option><option value="close">平仓</option></select></label>
+        </div>
+        <p id="plainStatus" class="status" role="status">点击盘口可填入限价。</p>
+        <button id="plainPreview" class="submit" type="button">预览限价委托</button>
+      </section>
+    </div>
+  </div>
+  <div class="card trade-account">
+    <section class="trade-pane"><div class="section-top"><h2>当前委托</h2><button id="bookOrdersRefresh" type="button">刷新</button></div><div id="bookOrders" class="empty">选择实盘账号后读取。</div></section>
+    <section class="trade-pane"><div class="section-top"><h2>本合约持仓</h2><button id="bookPositionRefresh" type="button">刷新</button></div><div id="bookPositions" class="empty">选择实盘账号后读取。</div></section>
+    <details class="trade-recent"><summary>本机最近普通委托</summary><div id="plainOrderRecord" class="empty">等待读取。</div><button type="button" id="plainOrderRefresh">查单</button></details>
+  </div>
+</section>
 <section class="page" id="accountView" hidden><div class="page-head"><h1>持仓</h1><button id="reloadAccount">刷新持仓与权益</button></div><p id="accountStatus" role="status"></p><nav id="accountViewTabs" aria-label="持仓页面"><button type="button" data-account-view="current" aria-selected="true">当前持仓</button><button type="button" data-account-view="orders" aria-selected="false">历史委托</button><button type="button" data-account-view="fills" aria-selected="false">历史成交</button><button type="button" data-account-view="positions-history" aria-selected="false">历史仓位</button></nav><div id="currentAccountContent"><section class="card book"><div class="section-top"><h2>账户权益</h2><span id="balanceTime"></span></div><div id="accountSummary" class="account-summary empty">等待读取</div></section><section class="card book positions-book">
   <div class="section-top">
     <h2>当前持仓</h2>

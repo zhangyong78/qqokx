@@ -541,10 +541,11 @@ public final class NativeOkxClient {
         return get("/api/v5/account/config",key).getJSONArray("data").getJSONObject(0);
     }
 
-    private static String plainInstrumentType(String type){if(!("SPOT".equals(type)||"SWAP".equals(type)||"OPTION".equals(type)))throw new IllegalArgumentException("不支持的产品类型");return type;}
+    private static String plainInstrumentType(String type){if(!("SPOT".equals(type)||"SWAP".equals(type)||"FUTURES".equals(type)||"OPTION".equals(type)))throw new IllegalArgumentException("不支持的产品类型");return type;}
     private static void validatePlainInstrument(String type,String inst){
         if("SPOT".equals(type)&&inst.matches("(?:BTC|ETH)-USDT"))return;
         if("SWAP".equals(type)&&inst.matches("[A-Za-z0-9._-]{1,45}-USDT-SWAP"))return;
+        if("FUTURES".equals(type)&&inst.matches("(?:BTC|ETH)-(?:USD|USDT)-[0-9]{6}"))return;
         if("OPTION".equals(type)&&inst.matches("(?:BTC|ETH)-USD-[0-9]{6}-[0-9]+(?:\\.[0-9]+)?-[CP]"))return;
         throw new IllegalArgumentException("该品种不在普通委托允许范围");
     }

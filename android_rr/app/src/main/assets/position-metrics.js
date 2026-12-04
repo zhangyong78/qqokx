@@ -26,9 +26,9 @@
     if (!created || !updated || !contracts || !ctVal || !instrument?.ctValCcy || !Array.isArray(fills)) return null;
     const posSide = String(row.posSide || 'net').toLowerCase();
     const selected = fills.filter(fill => fill.instId === row.instId && String(fill.posSide || 'net').toLowerCase() === posSide &&
-      (!fill.mgnMode || fill.mgnMode === row.mgnMode) && Number(fill.fillTime) >= created && Number(fill.fillTime) <= updated)
+      (!fill.mgnMode || fill.mgnMode === row.mgnMode) && Number(fill.fillTime) >= created-1 && Number(fill.fillTime) <= updated)
       .sort((a,b) => Number(a.fillTime)-Number(b.fillTime) || String(a.billId||a.tradeId||'').length-String(b.billId||b.tradeId||'').length || String(a.billId||a.tradeId||'').localeCompare(String(b.billId||b.tradeId||'')));
-    if (!selected.length || Number(selected[0].fillTime) !== created) return null;
+    if (!selected.length || ![created-1,created].includes(Number(selected[0].fillTime))) return null;
     let quantity=0, native=0, usd=0;
     for (const fill of selected) {
       const size=positive(fill.fillSz);

@@ -11,6 +11,7 @@ from roll_terminal_qt.option_pair_close import (
     paired_fill_qty,
     remaining_capacity,
     require_confirmed_account,
+    _validate_option_order_quantity,
 )
 
 
@@ -22,6 +23,21 @@ def _leg(direction: str, *, bid: str = "9", ask: str = "11", mark: str = "10") -
 def test_long_close_sells_ask_only_above_mark():
     plan = build_close_order(_leg("long"), qty=Decimal("1"))
     assert (plan.side, plan.price, plan.qty) == ("sell", Decimal("11"), Decimal("1"))
+
+
+def test_exchange_quantity_spec_rejects_fractional_btc_option_and_accepts_valid_fraction():
+    btc = {"state": "live", "minSz": "1", "lotSz": "1", "maxLmtSz": "1000000"}
+    with pytest.raises(ValueError, match="不少于"):
+        _validate_option_order_quantity(Decimal("0.01"), btc, "BTC")
+    _validate_option_order_quantity(Decimal("1"), btc, "BTC")
+    fractional = {"state": "live", "minSz": "0.01", "lotSz": "0.01", "maxLmtSz": "10"}
+    _validate_option_order_quantity(Decimal("0.01"), fractional, "TEST")
+    with pytest.raises(ValueError):
+        _validate_option_order_quantity(Decimal("0.015"), fractional, "TEST")
+    with pytest.raises(ValueError):
+        _validate_option_order_quantity(Decimal("10.01"), fractional, "TEST")
+    with pytest.raises(ValueError):
+        _validate_option_order_quantity(Decimal("1"), None, "TEST")
 
 
 def test_short_close_buys_bid_only_below_mark():

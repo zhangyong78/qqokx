@@ -8,6 +8,21 @@ const context = {window:{}};
 vm.runInNewContext(fs.readFileSync(path.join(__dirname,'../app/src/main/assets/position-metrics.js'),'utf8'),context);
 const build = context.window.RRPositionMetrics.build;
 
+test('accepts an opening fill one millisecond before position creation', () => {
+  const instId='BTC-USD-261206-40000-P';
+  const row={instId,instType:'OPTION',pos:'200',posSide:'net',cTime:'1001',uTime:'1001',ccy:'BTC'};
+  const instrument={ctVal:'1',ctMult:'0.01',ctValCcy:'BTC',settleCcy:'BTC'};
+  const fill={instId,posSide:'net',side:'buy',fillTime:'1000',fillSz:'200',fillPx:'0.0026',fillPxUsd:'135.56296'};
+  const details={instruments:new Map([[instId,instrument]]),optionFills:new Map([[instId,[fill]]])};
+  const result=build(row,details);
+  assert.ok(Math.abs(result.optionPremium-0.0052)<1e-12);
+  assert.ok(Math.abs(result.openValueUsdt-271.12592)<1e-9);
+  details.optionFills.set(instId,[{...fill,fillTime:'999'}]);
+  assert.equal(build(row,details).optionPremium,null);
+  details.optionFills.set(instId,[{...fill,fillSz:'199'}]);
+  assert.equal(build(row,details).optionPremium,null);
+});
+
 test('option opening value survives partial close for buyer and seller', () => {
   for (const [side,position,price,usd,expected,expectedUsd] of [
     ['buy',25,'0.0105','588.19635',0.00525,294.098175],

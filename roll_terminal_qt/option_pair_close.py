@@ -57,13 +57,28 @@ class _QuoteNotReady(Exception):
     """Wait for an acceptable quote without cancelling the existing orders."""
 
 
+def _validate_option_order_quantity(qty: Decimal, spec: dict | None, inst_id: str) -> None:
+    try:
+        if not isinstance(spec, dict) or str(spec.get("state", "")).lower() != "live":
+            raise ValueError("合约规格未取得或合约不可交易")
+        minimum = Decimal(str(spec["minSz"]))
+        step = Decimal(str(spec["lotSz"]))
+        maximum = Decimal(str(spec["maxLmtSz"]))
+        if any(not value.is_finite() or value <= 0 for value in (qty, minimum, step, maximum)):
+            raise ValueError("数量或合约规格无效")
+        if qty < minimum or qty > maximum or qty % step != 0:
+            raise ValueError(f"数量须不少于 {minimum} 张、不超过 {maximum} 张，且是 {step} 张的整数倍")
+    except (KeyError, ArithmeticError, ValueError) as exc:
+        raise ValueError(f"{inst_id}：{exc}") from exc
+
+
 def build_close_order(leg: CloseLeg, *, qty: Decimal) -> CloseOrderPlan:
     """Build a passive close order and reject unsafe or malformed snapshots."""
     side_pos = leg.position_side.strip().lower()
     if side_pos not in {"long", "short"}:
         raise ValueError("期权持仓方向必须明确为 long 或 short")
-    if not leg.inst_id or qty <= 0 or qty != qty.to_integral_value():
-        raise ValueError("合约编号及平仓张数无效；张数必须为正整数")
+    if not leg.inst_id or not qty.is_finite() or qty <= 0:
+        raise ValueError("合约编号及平仓张数无效；张数必须大于 0")
     if leg.available_qty < qty or leg.position_qty < qty:
         raise ValueError(f"{leg.inst_id} 当前可平持仓不足 {qty} 张")
     if leg.best_bid <= 0 or leg.best_ask <= 0 or leg.best_bid > leg.best_ask:
@@ -144,6 +159,7 @@ class _Refresh:
     positions: tuple[OkxPosition, ...]
     instruments: dict[str, Instrument]
     tickers: dict[str, OkxTicker]
+    order_specs: dict[str, dict[str, str]]
 
 
 class _RefreshThread(QThread):
@@ -162,11 +178,15 @@ class _RefreshThread(QThread):
             families = {parse_option_contract(p.inst_id).inst_family for p in positions}
             instruments: dict[str, Instrument] = {}
             tickers: dict[str, OkxTicker] = {}
+            order_specs: dict[str, dict[str, str]] = {}
             for family in families:
                 instruments.update({i.inst_id: i for i in self.client.get_option_instruments(inst_family=family)
                                     if str(i.state).lower() == "live"})
                 tickers.update({t.inst_id: t for t in self.client.get_tickers("OPTION", inst_family=family)})
-            self.done.emit(_Refresh(positions, instruments, tickers))
+                payload = self.client._request("GET", "/api/v5/public/instruments",
+                                               params={"instType": "OPTION", "instFamily": family})
+                order_specs.update({item["instId"]: item for item in payload.get("data", []) if item.get("instId")})
+            self.done.emit(_Refresh(positions, instruments, tickers, order_specs))
         except Exception as exc:
             self.failed.emit(str(exc))
 
@@ -220,8 +240,8 @@ class _PairCloseThread(QThread):
         self.instruments, self.directions = instruments, directions
         self.batch_qty, self.max_deviation, self.max_unpaired = batch_qty, max_deviation, max_unpaired
         self.total_qty = total_qty
-        if total_qty <= 0 or total_qty != total_qty.to_integral_value():
-            raise ValueError("目标平仓总张数必须为正整数")
+        if not total_qty.is_finite() or total_qty <= 0 or not batch_qty.is_finite() or batch_qty <= 0:
+            raise ValueError("目标平仓总张数和每批张数必须大于 0")
         self.stop_event = threading.Event()
         self.journal = _journal_path(runtime)
         self.account = runtime.credential_profile_name or runtime.credentials.profile_name or "未命名账户"
@@ -303,6 +323,12 @@ class _PairCloseThread(QThread):
         if capacity < requested_qty:
             raise RuntimeError(f"{inst_id} 可平余量扣除活动委托后不足 {requested_qty} 张")
         instrument = self.client.get_instrument(inst_id)
+        family = instrument.inst_family or "-".join(inst_id.split("-")[:2])
+        payload = self.client._request("GET", "/api/v5/public/instruments",
+                                       params={"instType": "OPTION", "instFamily": family, "instId": inst_id})
+        rows = payload.get("data", [])
+        spec = next((item for item in rows if item.get("instId") == inst_id), None)
+        _validate_option_order_quantity(requested_qty, spec, inst_id)
         ticker = self.client.get_ticker(inst_id)
         book = self.client.get_order_book(inst_id, depth=5)
         mark, mark_ts = self.client.get_mark_price_snapshot(inst_id)
@@ -326,7 +352,6 @@ class _PairCloseThread(QThread):
         price = snap_to_increment(raw, instrument.tick_size, "nearest")
         if price != raw:
             raise RuntimeError(f"{inst_id} 盘口价不符合合约价格精度，暂停下单")
-        family = instrument.inst_family or "-".join(inst_id.split("-")[:2])
         bands = self.client.get_option_tick_bands(family)
         valid_band = next((band for band in bands if band.min_price <= price
                            and (band.max_price is None or price < band.max_price)), None)
@@ -559,6 +584,7 @@ class OptionPairCloseQtWindow(QDialog):
         self.profile_name = profile_name
         self.client = OkxRestClient()
         self.positions: dict[str, OkxPosition] = {}
+        self.order_specs: dict[str, dict[str, str]] = {}
         self.worker: _PairCloseThread | None = None
         self.refresh_worker: _RefreshThread | None = None
         self.reconcile_worker: _ReconcileThread | None = None
@@ -578,20 +604,36 @@ class OptionPairCloseQtWindow(QDialog):
             panel_layout.addWidget(combo)
             legs.addWidget(panel)
         layout.addLayout(legs)
+        self.settings_dialog = QDialog(self)
+        self.settings_dialog.setWindowTitle("双腿平仓设置")
+        settings_layout = QVBoxLayout(self.settings_dialog)
         form = QFormLayout()
         self.deviation = QLineEdit("5"); self.max_unpaired = QLineEdit("1")
         self.total_qty = QLineEdit("1")
+        self.batch_qty = QLineEdit("1")
         form.addRow("本次每腿平仓总张数", self.total_qty)
+        form.addRow("每批每腿张数", self.batch_qty)
         form.addRow("盘口偏离标记价上限(%)", self.deviation)
         form.addRow("每腿未成交挂单上限(张)", self.max_unpaired)
-        layout.addLayout(form)
+        settings_layout.addLayout(form)
+        settings_buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        settings_buttons.rejected.connect(self.settings_dialog.close)
+        settings_layout.addWidget(settings_buttons)
+        self.spec_label = QLabel("请先刷新并选择两腿持仓")
+        self.spec_label.setWordWrap(True)
+        layout.addWidget(self.spec_label)
+        settings_button = QPushButton("平仓设置")
+        settings_button.clicked.connect(self.settings_dialog.show)
+        layout.addWidget(settings_button)
+        self.left.currentIndexChanged.connect(self._update_order_specs)
+        self.right.currentIndexChanged.connect(self._update_order_specs)
         row = QHBoxLayout(); self.refresh = QPushButton("刷新持仓"); self.refresh.clicked.connect(self.reload)
         row.addWidget(self.refresh)
         self.reconcile = QPushButton("核对遗留委托"); self.reconcile.clicked.connect(self.reconcile_journal)
         row.addWidget(self.reconcile); self.status = QLabel("准备中"); row.addWidget(self.status, 1); layout.addLayout(row)
         self.log = QTextEdit(); self.log.setReadOnly(True); layout.addWidget(self.log, 1)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
-        self.start = buttons.addButton("开始平仓（每批 1 张）", QDialogButtonBox.ButtonRole.ActionRole)
+        self.start = buttons.addButton("开始平仓", QDialogButtonBox.ButtonRole.ActionRole)
         self.stop = buttons.addButton("停止", QDialogButtonBox.ButtonRole.DestructiveRole); self.stop.setEnabled(False)
         self.start.clicked.connect(self.start_close); self.stop.clicked.connect(self.stop_close)
         buttons.rejected.connect(self.close); layout.addWidget(buttons)
@@ -612,6 +654,7 @@ class OptionPairCloseQtWindow(QDialog):
 
     def _apply_refresh(self, result: _Refresh):
         self.positions = {f"{p.inst_id}|{_position_direction(p)}": p for p in result.positions}
+        self.order_specs = result.order_specs
         self.start.setEnabled(bool(self.positions) and not _journal_path(self._runtime_snapshot).exists())
         for combo in (self.left, self.right):
             previous = combo.currentData(); combo.clear()
@@ -625,6 +668,18 @@ class OptionPairCloseQtWindow(QDialog):
             idx = combo.findData(previous)
             if idx >= 0: combo.setCurrentIndex(idx)
         self.status.setText(f"已读取 {len(self.positions)} 个期权持仓")
+        self._update_order_specs()
+
+    def _update_order_specs(self, *_args):
+        lines = []
+        for label, combo in (("左腿", self.left), ("右腿", self.right)):
+            position = self.positions.get(str(combo.currentData()))
+            spec = self.order_specs.get(position.inst_id) if position else None
+            if not spec:
+                lines.append(f"{label}：合约规格未取得")
+                continue
+            lines.append(f"{label} {position.inst_id}：最小 {spec.get('minSz') or '—'} 张，步长 {spec.get('lotSz') or '—'} 张，单笔上限 {spec.get('maxLmtSz') or '—'} 张")
+        self.spec_label.setText("\n".join(lines))
 
     def start_close(self):
         if self.worker and self.worker.isRunning(): return
@@ -637,18 +692,26 @@ class OptionPairCloseQtWindow(QDialog):
         if not a or not b or a.inst_id == b.inst_id:
             QMessageBox.warning(self, "双腿选择", "请选择两个不同合约的期权持仓。"); return
         try:
-            deviation = Decimal(self.deviation.text()); ceiling = Decimal(self.max_unpaired.text()); total = Decimal(self.total_qty.text())
-            if not all(value.is_finite() for value in (deviation, ceiling, total)) or not (deviation > 0 and ceiling >= 1 and ceiling == ceiling.to_integral_value() and total >= 1 and total == total.to_integral_value()):
-                raise ValueError("盘口偏离阈值必须大于0，总张数和未成交上限必须为正整数")
+            deviation = Decimal(self.deviation.text()); ceiling = Decimal(self.max_unpaired.text()); total = Decimal(self.total_qty.text()); batch = Decimal(self.batch_qty.text())
+            if not all(value.is_finite() and value > 0 for value in (deviation, ceiling, total, batch)):
+                raise ValueError("各项参数必须是大于 0 的有效数字")
+            if batch > total or batch > ceiling:
+                raise ValueError("每批张数不能超过总张数或每腿未成交挂单上限")
+            remainder = total % batch
+            for position in (a, b):
+                spec = self.order_specs.get(position.inst_id)
+                _validate_option_order_quantity(batch, spec, position.inst_id)
+                if remainder:
+                    _validate_option_order_quantity(remainder, spec, position.inst_id)
             if any(p.avail_position is None or abs(p.avail_position) < total for p in (a, b)):
                 raise ValueError("本次总张数超过一腿的可平数量，请刷新持仓后重新输入。")
         except Exception as exc:
             QMessageBox.warning(self, "参数错误", str(exc)); return
         if _journal_path(runtime).exists():
             QMessageBox.warning(self, "存在遗留委托", f"请先人工核对遗留记录：\n{_journal_path(runtime)}"); return
-        if QMessageBox.question(self, "确认平仓", f"每腿最多平 {format_decimal(total)} 张，每批 1 张，未成交上限 {format_decimal(ceiling)} 张。\n{a.inst_id}：{'卖出' if _position_direction(a)=='long' else '买入'}\n{b.inst_id}：{'卖出' if _position_direction(b)=='long' else '买入'}\n期权不支持交易所 reduceOnly，外部并发有反向风险。确认？") != QMessageBox.StandardButton.Yes: return
+        if QMessageBox.question(self, "确认平仓", f"每腿最多平 {format_decimal(total)} 张，每批每腿 {format_decimal(batch)} 张，未成交上限 {format_decimal(ceiling)} 张。\n{a.inst_id}：{'卖出' if _position_direction(a)=='long' else '买入'}\n{b.inst_id}：{'卖出' if _position_direction(b)=='long' else '买入'}\n期权不支持交易所 reduceOnly，外部并发有反向风险。确认？") != QMessageBox.StandardButton.Yes: return
         self.worker = _PairCloseThread(runtime, self.client, (a.inst_id, b.inst_id),
-            (_position_direction(a), _position_direction(b)), Decimal(1), deviation, ceiling, self, total_qty=total)
+            (_position_direction(a), _position_direction(b)), batch, deviation, ceiling, self, total_qty=total)
         self.worker.log.connect(self.log.append); self.worker.done.connect(self._finished)
         self.start.setEnabled(False); self.stop.setEnabled(True); self.worker.start()
 

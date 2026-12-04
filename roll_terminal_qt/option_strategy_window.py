@@ -4518,6 +4518,13 @@ class OptionStrategyBigChartDialog(QDialog):
         payoff_layout = QVBoxLayout(payoff_page)
         payoff_layout.addWidget(self._payoff_note)
         payoff_toolbar = QHBoxLayout()
+        payoff_toolbar.addWidget(QLabel("图表币种"))
+        self._payoff_display_ccy_combo = QComboBox()
+        self._payoff_display_ccy_combo.addItem("结算币", "结算币")
+        self._payoff_display_ccy_combo.addItem("USDT", "USDT")
+        payoff_toolbar.addWidget(self._payoff_display_ccy_combo)
+        self._payoff_recalc_button = QPushButton("重新计算")
+        payoff_toolbar.addWidget(self._payoff_recalc_button)
         payoff_toolbar.addStretch(1)
         payoff_screenshot_button = QPushButton("截图到剪贴板")
         payoff_screenshot_button.clicked.connect(
@@ -4525,6 +4532,20 @@ class OptionStrategyBigChartDialog(QDialog):
         )
         payoff_toolbar.addWidget(payoff_screenshot_button)
         payoff_layout.addLayout(payoff_toolbar)
+        payoff_simulation_row = QHBoxLayout()
+        self._payoff_sim_date_label = QLabel("估值日 -")
+        payoff_simulation_row.addWidget(self._payoff_sim_date_label)
+        self._payoff_time_slider = QSlider(Qt.Orientation.Horizontal)
+        self._payoff_time_slider.setRange(0, 100)
+        self._payoff_time_slider.setValue(100)
+        payoff_simulation_row.addWidget(self._payoff_time_slider, 1)
+        self._payoff_vol_shift_label = QLabel("波动率平移 0%")
+        payoff_simulation_row.addWidget(self._payoff_vol_shift_label)
+        self._payoff_vol_slider = QSlider(Qt.Orientation.Horizontal)
+        self._payoff_vol_slider.setRange(-70, 200)
+        self._payoff_vol_slider.setValue(0)
+        payoff_simulation_row.addWidget(self._payoff_vol_slider, 1)
+        payoff_layout.addLayout(payoff_simulation_row)
         payoff_layout.addWidget(self._payoff_chart, 1)
         self._tabs.addTab(payoff_page, "到期盈亏图")
 
@@ -4682,6 +4703,20 @@ class OptionStrategyBigChartDialog(QDialog):
             self._combo_candle_limit_edit.setText(candle_limit)
             self._combo_display_ccy_combo.setCurrentText(display_ccy)
             self._combo_hide_wicks_check.setChecked(hide_wicks)
+        finally:
+            del blockers
+
+    def sync_payoff_controls(self, *, time_value: int, volatility_value: int, display_ccy: str,
+                             valuation_label: str, volatility_label: str) -> None:
+        """Mirror the main payoff simulation controls without feeding signals back."""
+        controls = (self._payoff_time_slider, self._payoff_vol_slider, self._payoff_display_ccy_combo)
+        blockers = [QSignalBlocker(control) for control in controls]
+        try:
+            self._payoff_time_slider.setValue(time_value)
+            self._payoff_vol_slider.setValue(volatility_value)
+            self._payoff_display_ccy_combo.setCurrentText(display_ccy)
+            self._payoff_sim_date_label.setText(valuation_label)
+            self._payoff_vol_shift_label.setText(volatility_label)
         finally:
             del blockers
 
@@ -5107,7 +5142,7 @@ class OptionStrategyQtWindow(QMainWindow):
         self._display_ccy_combo = QComboBox()
         self._display_ccy_combo.addItem("结算币", "结算币")
         self._display_ccy_combo.addItem("USDT", "USDT")
-        self._display_ccy_combo.currentIndexChanged.connect(self._refresh_chart_display)
+        self._display_ccy_combo.currentIndexChanged.connect(lambda _index: self._refresh_chart_display())
         payoff_top.addWidget(self._display_ccy_combo)
         payoff_recalc_button = QPushButton("重新计算")
         payoff_recalc_button.clicked.connect(self.refresh_charts)
@@ -6809,6 +6844,18 @@ class OptionStrategyQtWindow(QMainWindow):
             hide_wicks=self._hide_wicks_check.isChecked(),
         )
 
+    def _sync_big_chart_payoff_controls(self) -> None:
+        dialog = self._big_dialog
+        if dialog is None:
+            return
+        dialog.sync_payoff_controls(
+            time_value=self._payoff_time_slider.value(),
+            volatility_value=self._payoff_vol_slider.value(),
+            display_ccy=str(self._display_ccy_combo.currentData() or self._display_ccy_combo.currentText() or "结算币"),
+            valuation_label=self._payoff_sim_date_label.text(),
+            volatility_label=self._payoff_vol_shift_label.text(),
+        )
+
     @Slot(str)
     def _set_combo_bar_from_big_chart(self, bar: str) -> None:
         if self._bar_combo.currentText() != bar:
@@ -6823,6 +6870,11 @@ class OptionStrategyQtWindow(QMainWindow):
     def _set_combo_display_currency_from_big_chart(self, display_ccy: str) -> None:
         if self._combo_ccy_combo.currentText() != display_ccy:
             self._combo_ccy_combo.setCurrentText(display_ccy)
+
+    @Slot(str)
+    def _set_payoff_display_currency_from_big_chart(self, display_ccy: str) -> None:
+        if self._display_ccy_combo.currentText() != display_ccy:
+            self._display_ccy_combo.setCurrentText(display_ccy)
 
     @Slot(bool)
     def _set_combo_hide_wicks_from_big_chart(self, hide_wicks: bool) -> None:
@@ -6868,6 +6920,7 @@ class OptionStrategyQtWindow(QMainWindow):
     @Slot()
     def _on_payoff_slider_changed(self) -> None:
         self._update_payoff_simulation_labels()
+        self._sync_big_chart_payoff_controls()
         if not self._closing:
             self._payoff_simulation_timer.start()
 
@@ -6879,6 +6932,7 @@ class OptionStrategyQtWindow(QMainWindow):
         else:
             self._payoff_sim_date_label.setText(f"估值日 {valuation_time.strftime('%Y-%m-%d')} | 时间进度 {progress}%")
         self._payoff_vol_shift_label.setText(f"波动率平移 {_format_signed_percent(Decimal(str(self._payoff_vol_slider.value())))}")
+        self._sync_big_chart_payoff_controls()
 
     def _payoff_chart_mode_label(self) -> str:
         progress = self._payoff_time_slider.value()
@@ -7224,6 +7278,10 @@ class OptionStrategyQtWindow(QMainWindow):
         if self._big_dialog is None:
             self._big_dialog = OptionStrategyBigChartDialog(self)
             self._big_dialog.auto_refresh_requested.connect(self._auto_refresh_big_chart_window)
+            self._big_dialog._payoff_time_slider.valueChanged.connect(self._payoff_time_slider.setValue)
+            self._big_dialog._payoff_vol_slider.valueChanged.connect(self._payoff_vol_slider.setValue)
+            self._big_dialog._payoff_display_ccy_combo.currentTextChanged.connect(self._set_payoff_display_currency_from_big_chart)
+            self._big_dialog._payoff_recalc_button.clicked.connect(self.refresh_charts)
             self._big_dialog._combo_bar_combo.currentTextChanged.connect(self._set_combo_bar_from_big_chart)
             self._big_dialog._combo_candle_limit_edit.textChanged.connect(self._set_combo_candle_limit_from_big_chart)
             self._big_dialog._combo_display_ccy_combo.currentTextChanged.connect(self._set_combo_display_currency_from_big_chart)
@@ -7256,6 +7314,7 @@ class OptionStrategyQtWindow(QMainWindow):
         if dialog is None:
             return
         self._sync_big_chart_combo_controls()
+        self._sync_big_chart_payoff_controls()
         dialog._payoff_note.setText(self._payoff_summary_label.text())
         dialog._combo_note.setText(self._combo_summary_label.text())
         if self._latest_payoff_snapshot is not None:

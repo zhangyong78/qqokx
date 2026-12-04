@@ -16,7 +16,7 @@ from okx_quant.option_strategy import (
     StrategyPayoffSnapshot, build_default_formula,
 )
 from roll_terminal_qt.option_strategy_window import (
-    ChainSnapshot, ChartSnapshot, ImportSnapshot, OptionStrategyQtWindow,
+    ChainSnapshot, ChartSnapshot, ImportSnapshot, OptionStrategyBigChartDialog, OptionStrategyQtWindow,
     _detail_coin_amount, _detail_usdt_price,
 )
 from roll_terminal_qt.option_chain_window import OptionChainWindow
@@ -629,6 +629,25 @@ class OptionStrategyOptimizationTest(QtWidgetTestCase):
             self.assertEqual(recalculate.call_count, 0)
             QTest.qWait(150)
             self.assertEqual(recalculate.call_count, 1)
+
+    def test_big_chart_payoff_controls_stay_linked_to_main_window(self):
+        self.window.open_big_chart_window()
+        dialog = self.window._big_dialog
+        self.assertIsInstance(dialog, OptionStrategyBigChartDialog)
+
+        self.window._payoff_time_slider.setValue(65)
+        self.window._payoff_vol_slider.setValue(25)
+        self.assertEqual(dialog._payoff_time_slider.value(), 65)
+        self.assertEqual(dialog._payoff_vol_slider.value(), 25)
+
+        dialog._payoff_time_slider.setValue(40)
+        dialog._payoff_vol_slider.setValue(-15)
+        self.assertEqual(self.window._payoff_time_slider.value(), 40)
+        self.assertEqual(self.window._payoff_vol_slider.value(), -15)
+
+        dialog._payoff_display_ccy_combo.setCurrentText("USDT")
+        self.assertEqual(self.window._display_ccy_combo.currentText(), "USDT")
+        self.assertEqual(dialog._payoff_display_ccy_combo.currentText(), "USDT")
 
 
 class OptionChainWindowRefreshTimeTest(QtWidgetTestCase):

@@ -3447,6 +3447,7 @@ class AccountPositionsHomeWidget(QWidget):
     _ui_callback = Signal(object)
     _selected_position_manual_flatten_callback = Signal(object)
     orderbook_requested = Signal(str)
+    orderbook_position_requested = Signal(object)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -4935,7 +4936,7 @@ class AccountPositionsHomeWidget(QWidget):
         if position is None:
             QMessageBox.information(self, "盘口交易", "请先选择一个持仓合约。")
             return
-        self.orderbook_requested.emit(position.inst_id)
+        self.orderbook_position_requested.emit(position)
 
     def _selected_option_for_shortcut(self) -> OkxPosition | None:
         position = self._selected_position()

@@ -12923,11 +12923,12 @@ def _position_original_option_values(
         fill_margin_mode = fill.raw.get("mgnMode")
         if fill_margin_mode and fill_margin_mode != position.mgn_mode:
             continue
-        if not opened_at <= fill.fill_time <= updated_at:
+        # OKX can timestamp the opening fill one millisecond before pos.cTime.
+        if not opened_at - 1 <= fill.fill_time <= updated_at:
             continue
         if not found_open:
             # A matching final quantity alone cannot prove the opening orders are present.
-            if fill.fill_time != opened_at:
+            if fill.fill_time not in {opened_at - 1, opened_at}:
                 return None, None
             found_open = True
         if fill.fill_size is None or not fill.fill_size.is_finite() or fill.fill_size <= 0:

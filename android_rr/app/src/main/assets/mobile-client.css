@@ -188,11 +188,50 @@ dl {display:grid;grid-template-columns:auto 1fr;gap:7px;margin:12px 0;}dt {color
   .order-filter-label select {margin-left:4px;}
   #reloadOrders {flex:0 0 auto;}
 }
-/* Live depth and ordinary order ticket */
-.live-book #bookStatus,.live-book #bookSpread {margin-top:6px}
-#orderbookContent {display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);gap:12px;align-items:start}
-#orderbookContent > .book {min-width:0;margin:0}
-#bookRows .book-size.buy {background:linear-gradient(to left,color-mix(in srgb,var(--mint) 18%,transparent) var(--depth),transparent var(--depth))}
-#bookRows .book-size.sell {background:linear-gradient(to left,color-mix(in srgb,var(--red) 18%,transparent) var(--depth),transparent var(--depth))}
-@media (max-width:680px) {#orderbookContent {grid-template-columns:minmax(0,1fr)}}
-.live-book {margin-top:12px}.live-book .section-top>div{display:flex;gap:6px;align-items:center}.book-columns,.book-rows{display:grid;grid-template-columns:1fr .7fr 1fr .7fr;gap:4px;text-align:right}.book-columns{color:var(--muted,#93a0af);font-size:12px;padding:5px 8px}.book-level,.book-size{padding:7px 8px;border:0;background:transparent;color:inherit;font-variant-numeric:tabular-nums}.book-level{cursor:pointer;text-align:right;border-radius:5px}.book-level.buy{color:#19a974}.book-level.sell{color:#e65e68}.book-level:active{background:rgba(127,140,160,.18)}.plain-ticket{margin-top:12px}.plain-ticket .fields{grid-template-columns:repeat(2,minmax(0,1fr))}
+/* Unified order book and limit order workspace */
+#orderbookView {max-width:1120px;}
+.trade-header {grid-template-columns:minmax(0,1fr) minmax(100px,175px);gap:10px;padding:14px 16px;border-bottom:1px solid var(--line);background:var(--panel-soft);border-radius:inherit;}
+.trade-header label,.plain-ticket .fields label {min-width:0;color:var(--dim);}
+.trade-header #plainInstId {font-weight:700;}
+.trade-position-context {margin:0;padding:8px 16px;border-bottom:1px solid var(--line);color:var(--mint);font-size:12px;}
+#orderbookContent,.trade-account {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));}
+.trade-pane {min-width:0;padding:12px 16px;}
+.trade-pane + .trade-pane {border-left:1px solid var(--line);}
+.trade-pane .section-top {min-height:32px;margin-bottom:6px;}
+.book-columns,.book-rows {display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:2px 4px;text-align:right;}
+.book-columns {color:var(--dim);font-size:11px;}
+.book-columns > span,.book-level,.book-size {padding:5px 4px;}
+.book-level,.book-size {min-width:0;overflow-wrap:anywhere;align-content:center;font-size:12px;}
+.book-level {min-height:32px;border:1px solid transparent;background:transparent;text-align:right;font-weight:650;}
+.book-level.buy {color:var(--mint);}
+.book-level.sell {color:var(--red);}
+.book-level:active {background:var(--panel-soft);border-color:var(--line);}
+.book-size.buy {background:linear-gradient(to left,color-mix(in srgb,var(--mint) 16%,transparent) var(--depth),transparent var(--depth));}
+.book-size.sell {background:linear-gradient(to left,color-mix(in srgb,var(--red) 16%,transparent) var(--depth),transparent var(--depth));}
+.book-footer {display:flex;justify-content:space-between;flex-wrap:wrap;gap:4px 10px;margin-top:7px;padding-top:7px;border-top:1px solid var(--line);color:var(--dim);font-size:11px;}
+.plain-ticket {display:grid;align-content:start;gap:9px;}
+.plain-ticket .section-top {margin-bottom:0;}
+.plain-ticket .fields {grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;}
+.plain-direction {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px;margin:0;padding:3px;background:var(--panel-soft);}
+.plain-direction label {position:relative;cursor:pointer;}
+.plain-direction input {position:absolute;opacity:0;width:100%;height:100%;inset:0;margin:0;cursor:pointer;}
+.plain-direction span {display:grid;place-items:center;min-height:34px;border:1px solid transparent;border-radius:5px;color:var(--dim);font-weight:700;}
+.plain-direction input:focus-visible + span {outline:2px solid var(--mint);}
+#plainBuy:checked + span {color:var(--mint);background:color-mix(in srgb,var(--mint) 13%,var(--surface));border-color:color-mix(in srgb,var(--mint) 30%,var(--line));}
+#plainSell:checked + span {color:var(--red);background:color-mix(in srgb,var(--red) 13%,var(--surface));border-color:color-mix(in srgb,var(--red) 30%,var(--line));}
+.trade-account .account-row {display:flex;align-items:center;flex-wrap:wrap;gap:4px 9px;}
+.trade-account .account-row strong {margin:0;}
+.trade-account .account-row small {color:var(--dim);}
+.trade-recent {grid-column:1/-1;min-width:0;border-top:1px solid var(--line);padding:10px 16px;color:var(--dim);font-size:12px;}
+.trade-recent summary {cursor:pointer;}
+.trade-recent[open] summary {margin-bottom:8px;}
+.trade-recent button {margin-top:8px;}
+.position-contract-link {display:block;padding:0;border:0;background:transparent;color:var(--mint);font-size:12px;font-weight:700;text-align:left;text-decoration:underline;text-underline-offset:2px;}
+.position-contract-link:active {color:var(--paper);}
+@media (max-width:620px) {
+  #orderbookContent,.trade-account {grid-template-columns:minmax(0,1fr);}
+  .trade-header,.trade-pane {padding:9px 11px;}
+  .trade-header {grid-template-columns:minmax(0,1fr) 106px;}
+  .trade-header #plainInstId {font-size:13px;}
+  .trade-pane + .trade-pane {border-left:0;border-top:1px solid var(--line);}
+}
