@@ -126,6 +126,41 @@ class OkxClientOrderRequestTest(TestCase):
         self.assertEqual(result.ord_id, "ord-1")
         client.get_instrument.assert_not_called()
 
+    def test_book_ticket_keeps_confirmed_hedge_close_side(self) -> None:
+        client = OkxRestClient()
+        client._request = MagicMock(return_value={"data": [{"ordId": "ord-1", "sCode": "0"}]})
+        client._enforce_order_size_safety_limit = MagicMock()
+        client._derivative_order_pos_side = MagicMock(return_value="long")
+        client._reduce_only_order_pos_side = MagicMock(return_value="long")
+        inst = Instrument(inst_id="BTC-USDT-SWAP", inst_type="SWAP", tick_size=Decimal("0.1"),
+                          lot_size=Decimal("0.01"), min_size=Decimal("0.01"), state="live")
+        creds = Credentials(api_key="key", secret_key="secret", passphrase="pass")
+        client.place_simple_order(creds, self._strategy_config(inst.inst_id),
+                                  inst_id=inst.inst_id, side="buy", size=Decimal("0.5"),
+                                  ord_type="limit", price=Decimal("59000"), pos_side="short",
+                                  instrument=inst, book_ticket=True)
+        body = client._request.call_args.kwargs["body"]
+        self.assertEqual(body["posSide"], "short")
+        self.assertNotIn("reduceOnly", body)
+        self.assertEqual(body["side"], "buy")
+
+    def test_book_spot_market_uses_cash_and_coin_size_for_both_sides(self) -> None:
+        client = OkxRestClient()
+        client._request = MagicMock(return_value={"data": [{"ordId": "ord-1", "sCode": "0"}]})
+        client._enforce_order_size_safety_limit = MagicMock()
+        client._spot_td_mode_for_account = MagicMock(return_value="cross")
+        inst = Instrument(inst_id="BTC-USDT", inst_type="SPOT", tick_size=Decimal("0.1"),
+                          lot_size=Decimal("0.01"), min_size=Decimal("0.01"), state="live")
+        creds = Credentials(api_key="key", secret_key="secret", passphrase="pass")
+        for side in ("buy", "sell"):
+            with self.subTest(side=side):
+                client.place_simple_order(creds, self._strategy_config(inst.inst_id),
+                                          inst_id=inst.inst_id, side=side, size=Decimal("0.5"),
+                                          ord_type="market", instrument=inst, book_ticket=True)
+                body = client._request.call_args.kwargs["body"]
+                self.assertEqual((body["tdMode"], body["tgtCcy"], body["banAmend"]), ("cash", "base_ccy", True))
+                self.assertNotIn("px", body)
+
     @staticmethod
     def _strategy_config(inst_id: str) -> StrategyConfig:
         return StrategyConfig(

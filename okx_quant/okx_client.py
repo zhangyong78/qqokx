@@ -3511,6 +3511,7 @@ class OkxRestClient:
         cl_ord_id: str | None = None,
         reduce_only: bool = False,
         instrument: Instrument | None = None,
+        book_ticket: bool = False,
     ) -> OkxOrderResult:
         cl_ord_id = cl_ord_id or new_custom_order_id("ord")
         normalized_inst_id = inst_id.strip().upper()
@@ -3531,23 +3532,25 @@ class OkxRestClient:
         }
         resolved_pos = pos_side
         if inst is not None and inst.inst_type == "SPOT":
-            order["tdMode"] = self._spot_td_mode_for_account(credentials, config)
+            order["tdMode"] = "cash" if book_ticket else self._spot_td_mode_for_account(credentials, config)
             if str(ord_type or "").strip().lower() == "post_only":
                 order["ordType"] = "limit"
-            elif str(ord_type or "").strip().lower() == "market" and str(side or "").strip().lower() == "buy":
+            elif str(ord_type or "").strip().lower() == "market" and (book_ticket or str(side or "").strip().lower() == "buy"):
                 # For SPOT market buys we submit base-asset quantity; tell OKX that sz is base_ccy.
                 order["tgtCcy"] = "base_ccy"
+                if book_ticket:
+                    order["banAmend"] = True
         if reduce_only:
             order["reduceOnly"] = True
         reference_price = price
         if price is not None:
-            if inst is not None and inst.tick_size is not None and inst.tick_size > 0:
+            if inst is not None and inst.tick_size is not None and inst.tick_size > 0 and not (book_ticket and inst.inst_type == "OPTION"):
                 px_snapped = snap_to_increment(price, inst.tick_size, "nearest")
                 order["px"] = format_decimal(px_snapped)
                 reference_price = px_snapped
             else:
                 order["px"] = format_decimal(price)
-        if inst is not None and reduce_only:
+        if inst is not None and reduce_only and not book_ticket:
             resolved_pos = self._reduce_only_order_pos_side(
                 credentials,
                 config,
@@ -3562,7 +3565,7 @@ class OkxRestClient:
             reference_price=reference_price,
         )
         if inst is not None:
-            if not reduce_only:
+            if not reduce_only and not book_ticket:
                 resolved_pos = self._derivative_order_pos_side(
                     credentials,
                     config,

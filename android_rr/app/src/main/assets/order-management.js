@@ -23,7 +23,7 @@
       document.body.append(this.dialog); this.dialog.addEventListener('click',e=>{if(e.target===this.dialog)this.dialog.close();});
     }
     accountCurrent(revision){return this.context()?.accountRevision===revision;}
-    setStatus(message,error=false){if(this.status){this.status.textContent=message||'';this.status.classList.toggle('is-error',!!error);}}
+    setStatus(message,error=false){for(const status of [this.status,document.getElementById('bookActionStatus')]){if(status){status.textContent=message||'';status.classList.toggle('is-error',!!error);}}}
     callNative(method,args){return this.native(method,args);}
     refreshFollow(){return this.loadFollows();}
     async loadFollows(){
@@ -107,11 +107,17 @@
       if(action==='chase')return this.startFollow(row,revision);
       if(action==='cancel')return this.preview({action,ordId,instId:text(row,'instId','symbol'),accountRevision:revision},row,revision);
     }
+    beginBookAction(action,row){
+      const revision=this.context()?.accountRevision;
+      if(this.busy||this.dialog?.open||revision==null)return;
+      if(action==='amend')return this.amend(row,revision);
+      if(action==='cancel')return this.preview({action,ordId:row.ordId,instId:row.instId,instType:row.instType,accountRevision:revision},row,revision);
+    }
     show(title,body,buttons){this.ensureDialog();this.dialog.querySelector('.rr-order-dialog-body').innerHTML='<h3>'+esc(title)+'</h3>'+body;const actions=this.dialog.querySelector('.rr-order-dialog-actions');actions.replaceChildren();for(const spec of buttons){const b=document.createElement('button');b.type='button';b.textContent=spec.label;b.className=spec.className||'';b.onclick=spec.onClick;actions.append(b);}this.dialog.showModal();}
     async amend(row,revision){
       const px=text(row,'px','price'); const id=text(row,'ordId','orderId','id');
       this.show('改单（改价格）','<p>'+esc(text(row,'instId','symbol'))+' · 当前委托价 '+esc(fmt(px))+'</p><label>新委托价<input id="rr-amend-price" type="number" step="any" inputmode="decimal" value="'+esc(px)+'"></label>',[
-        {label:'取消',onClick:()=>this.dialog.close()},{label:'预览改单',className:'primary',onClick:async()=>{const price=this.dialog.querySelector('#rr-amend-price').value;if(!(Number(price)>0))return;this.dialog.close();await this.preview({action:'amend',ordId:id,instId:text(row,'instId','symbol'),price,accountRevision:revision},row,revision);}}
+        {label:'取消',onClick:()=>this.dialog.close()},{label:'预览改单',className:'primary',onClick:async()=>{const price=this.dialog.querySelector('#rr-amend-price').value;if(!(Number(price)>0))return;this.dialog.close();await this.preview({action:'amend',ordId:id,instId:text(row,'instId','symbol'),instType:row.instType||'SWAP',price,accountRevision:revision},row,revision);}}
       ]);
     }
     async preview(payload,row,revision){
@@ -121,8 +127,10 @@
         const plan=await this.callNative('previewOrderAction',payload);if(!this.accountCurrent(revision))return;
         if(!plan||plan.ok===false)throw new Error(plan?.message||'预览失败');
         const actionLabel={amend:'改单',cancel:'撤单',chase:row.side==='buy'?'挂买一':'挂卖一'}[payload.action];
-        const detailRows=[text(row,'instId','symbol')+' · '+actionLabel, '账号 '+(plan.accountName||this.context()?.accountName||''), '当前价格 '+fmt(plan.oldPx??row.px)+' · '+fmt(plan.oldSz??row.sz)+' 张'];
-        if(plan.newPx!=null) detailRows.push('新价格 '+fmt(plan.newPx)+' · '+fmt(plan.newSz??row.sz)+' 张');
+        const unit=row.instType==='SPOT'?String(row.instId).split('-')[0]:'张';
+        const detailRows=[text(row,'instId','symbol')+' · '+actionLabel, '账号 '+(plan.accountName||this.context()?.accountName||''), '当前价格 '+fmt(plan.oldPx??row.px)+' · '+fmt(plan.oldSz??row.sz)+' '+unit];
+        if(plan.accFillSz!=null) detailRows.push('已成交 '+fmt(plan.accFillSz)+' '+unit);
+        if(plan.newPx!=null) detailRows.push('新价格 '+fmt(plan.newPx)+' · '+fmt(plan.newSz??row.sz)+' '+unit);
         if(plan.stopPx!=null) detailRows.push('止损 '+fmt(plan.stopPx)+' · 止盈 '+fmt(plan.targetPx));
         if(payload.action==='chase') detailRows.push('应用在前台时跟随盘口。有成交或切到后台即停止。');
         this.show('确认订单操作',detailRows.map(value=>'<p>'+esc(value)+'</p>').join(''),[

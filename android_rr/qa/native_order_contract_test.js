@@ -92,11 +92,11 @@ test('order management submits only operations on the original order', () => {
   assert.match(activity, /trading\.setForeground\(false\)/);
 });
 
-test('positions expose all products and a validated single USDT SWAP instrument lookup', () => {
+test('positions expose all products and validate scoped derivatives lookups', () => {
   assert.match(client, /case "getPositions": return get\("\/api\/v5\/account\/positions",key\)/);
   assert.match(client, /case "getInstrumentPositions": \{/);
   assert.match(client, /inst\.matches\("\[A-Za-z0-9\._-\]\{1,45\}-USDT-SWAP"\)/);
-  assert.match(client, /positions\?instType=SWAP&instId="\+encode\(inst\)/);
+  assert.match(client, /positions\?instType="\+type\+"&instId="\+encode\(inst\)/);
   assert.doesNotMatch(client, /case "getOptionPositions"/);
 });
 

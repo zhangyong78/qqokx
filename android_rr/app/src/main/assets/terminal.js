@@ -24,6 +24,7 @@
   let bookTimer=null, bookSeq=0, bookController=null, bookPrivateTimer=null, bookPrivateBusy=false, bookForeground=true;
   let bookSelection={instId:"BTC-USDT-SWAP",instType:"SWAP"};
   const bookReads=new Map();
+  let selectedBookPosition=null;
   let historyRequest = null;
   let historyExhausted = false;
   let historyFailed = false;
@@ -98,6 +99,25 @@
   }
   const bookIsActive = () => bookForeground && !document.hidden && !$('orderbookView').hidden && !!bookSelection.instId;
   const bookInstrument = () => bookSelection.instId;
+  const bookPositionKey = row => [row.posId,row.instType,row.instId,row.posSide,Math.sign(Number(row.pos)),row.mgnMode||row.marginMode,row.ccy].join('|');
+  const bookDerivative = type => ['SWAP','FUTURES'].includes(type);
+  const bookAvailable = row => {
+    const position=String(row.pos||'').replace(/^-/,'');
+    if(row.availPos==null||row.availPos==='')return position;
+    const available=String(row.availPos).replace(/^-/,'');
+    return Number(available)>Number(position)?position:available;
+  };
+  const bookCanClose = row => !!row&&bookDerivative(row.instType)&&
+    ['isolated','cross'].includes(row.mgnMode||row.marginMode)&&Number(bookAvailable(row))>0;
+  function syncBookPositionAction(){
+    $('bookPositionClose').disabled=!bookCanClose(selectedBookPosition)&&!(selectedBookPosition?.instType==='OPTION'&&Number(bookAvailable(selectedBookPosition))>0);
+    $('bookPositionClose').textContent=bookSelection.instType==='OPTION'?'反向限价':'平仓';
+  }
+  function showBookAccount(panel){
+    document.querySelectorAll('[data-book-account]').forEach(button=>button.setAttribute('aria-selected',String(button.dataset.bookAccount===panel)));
+    document.querySelectorAll('[data-book-panel]').forEach(section=>{section.hidden=section.dataset.bookPanel!==panel;});
+  }
+  document.querySelectorAll('[data-book-account]').forEach(button=>{button.onclick=()=>showBookAccount(button.dataset.bookAccount);});
   const bookInputMatches = () => $('bookProduct').value===bookSelection.instType &&
     $('plainInstId').value.trim().toUpperCase()===bookInstrument();
   const isShortPosition = row => row.posSide==='short'||(row.posSide!=='long'&&Number(row.pos)<0);
@@ -120,6 +140,8 @@
         price.title='点击填入限价';
         price.onclick=()=>{
           if(!bookInputMatches())return;
+          $('plainOrderType').value='limit';
+          syncBookOrderType();
           $('plainPrice').value=level[0];
           $('plainStatus').textContent='已填入盘口价格。';
         };
@@ -132,6 +154,17 @@
     const spread=bids[0]&&asks[0]?Number(asks[0][0])-Number(bids[0][0]):NaN;
     $('bookSpread').textContent=Number.isFinite(spread)?'买卖价差 '+Number(spread.toPrecision(10)):'买卖价差 —';
   }
+  function syncBookOrderType() {
+    const control=$('plainOrderType');
+    const market=control.value==='market';
+    $('plainPriceWrap').hidden=market;
+    $('plainPrice').disabled=market;
+    $('plainPreview').textContent=market?'预览市价委托':'预览限价委托';
+  }
+  $('plainOrderType').onchange=()=>{
+    syncBookOrderType();
+    $('plainStatus').textContent=$('plainOrderType').value==='market'?'按交易所可成交价格执行，成交价可能变动。':'点击盘口可填入限价。';
+  };
   function resetPlainDraft() {
     const {instType,instId}=bookSelection;
     if($('plainReview').open)$('plainReview').close();
@@ -139,11 +172,14 @@
     $('plainBuy').checked=true;
     $('plainMode').options[0].disabled=instType!=='SPOT';
     $('plainMode').value=instType==='SPOT'?'cash':'cross';
-    $('plainMode').disabled=instType!=='SWAP';
-    $('plainPositionModeWrap').hidden=instType!=='SWAP';
+    $('plainMode').disabled=!bookDerivative(instType);
+    $('plainPositionModeWrap').hidden=!bookDerivative(instType);
     $('plainPositionMode').value='open';
-    const base=instId.split('-')[0];
-    const priceUnit=instType==='OPTION'?base:instType==='FUTURES'?instId.split('-')[1]:'USDT';
+    $('plainOrderType').value='limit';
+    $('plainOrderType').options[1].disabled=instType==='OPTION';
+    syncBookOrderType();
+    const [base,quote]=instId.split('-');
+    const priceUnit=instType==='OPTION'?(quote==='USD'?base:quote):quote?.split('_')[0];
     const sizeUnit=instType==='SPOT'?base:'张';
     $('plainPriceLabel').textContent='委托价'+(priceUnit?' · '+priceUnit:'');
     $('plainSizeLabel').textContent='数量 · '+sizeUnit;
@@ -151,18 +187,24 @@
     $('bookAskSize').textContent='卖量（'+sizeUnit+'）';
     $('bookPositionContext').hidden=true;
     $('bookPositionContext').textContent='';
-    $('plainStatus').textContent=instType==='FUTURES'?'交割盘口可查看，当前普通委托入口暂不支持交割合约。':instId?'点击盘口可填入限价。':'输入期权合约代码，或从期权链带入。';
-    $('plainPreview').disabled=instType==='FUTURES';
+    selectedBookPosition=null;
+    syncBookPositionAction();
+    const spot=instType==='SPOT';
+    document.querySelector('[data-book-account=positions]').textContent=spot?'现货资产':'本合约持仓';
+    document.querySelector('[data-book-panel=positions] h2').textContent=spot?'现货资产':'本合约持仓';
+    $('bookPositionClose').hidden=spot;
+    $('plainStatus').textContent=instId?(instType==='OPTION'?'期权支持限价买卖。':'点击盘口可填入限价。'):'请输入合约代码。';
+    $('plainPreview').disabled=!instId;
   }
   function setBookInstrument(instId,instType,{allowEmpty=false,newDraft=false}={}) {
     instId=String(instId||'').trim().toUpperCase();
     const patterns={
-      SPOT:/^(BTC|ETH)-USDT$/,
-      SWAP:/^[A-Z0-9._-]{1,45}-USDT-SWAP$/,
-      FUTURES:/^(BTC|ETH)-(USD|USDT)-[0-9]{6}$/,
-      OPTION:/^(BTC|ETH)-USD-[0-9]{6}-[0-9]+(?:\.[0-9]+)?-[CP]$/
+      SPOT:/^[A-Z0-9]+-[A-Z0-9]+$/,
+      SWAP:/^[A-Z0-9]+-[A-Z0-9_]+-SWAP$/,
+      FUTURES:/^[A-Z0-9]+-[A-Z0-9_]+-(?:[0-9]{6}|XPERP)$/,
+      OPTION:/^[A-Z0-9]+-[A-Z0-9_]+-[0-9]{6}-[0-9]+(?:\.[0-9]+)?-[CP]$/
     };
-    if (!patterns[instType]?.test(instId)&&!(allowEmpty&&['OPTION','FUTURES'].includes(instType)&&!instId)) {
+    if (instId.length>56||(!patterns[instType]?.test(instId)&&!(allowEmpty&&!instId))) {
       $('plainStatus').textContent='请输入与产品匹配的合约代码。';
       return false;
     }
@@ -177,9 +219,9 @@
     bookSelection={instId,instType};
     $('bookRows').replaceChildren();
     $('bookSpread').textContent='买卖价差 —';
-    $('bookStatus').textContent=instId?'等待盘口数据…':'请先选择期权合约。';
-    $('bookOrders').textContent=instId?'等待读取本合约委托。':'请先选择期权合约。';
-    $('bookPositions').textContent=instId?'等待读取本合约持仓。':'请先选择期权合约。';
+    $('bookStatus').textContent=instId?'等待盘口数据…':'请先选择合约。';
+    $('bookOrders').textContent=instId?'等待读取本合约委托。':'请先选择合约。';
+    $('bookPositions').textContent=instId?'等待读取本合约持仓。':'请先选择合约。';
     resetPlainDraft();
     return true;
   }
@@ -192,24 +234,33 @@
     const currentPrice=fillSize&&bookInstrument()===row.instId&&bookInputMatches()?$('plainPrice').value:'';
     if(!setBookInstrument(row.instId,row.instType,{newDraft:true}))return false;
     const short=isShortPosition(row);
+    selectedBookPosition=row;
+    syncBookPositionAction();
     const context=$('bookPositionContext');
     context.textContent='已带入'+(short?'空头':'多头')+'持仓'+(Number(row.avgPx)>0?' · 均价 '+row.avgPx:'');
     context.hidden=false;
     const mode=row.mgnMode||row.marginMode;
-    if(row.instType==='SWAP'&&['isolated','cross'].includes(mode)){
+    if(bookCanClose(row)){
       $('plainPositionMode').value='close';
       $(short?'plainBuy':'plainSell').checked=true;
       $('plainMode').value=mode;
       $('plainPrice').value=currentPrice;
-      const available=String(row.availPos??row.pos).replace(/^-/,'');
+      const available=bookAvailable(row);
       if(fillSize&&Number(available)>0)$('plainSize').value=available;
       $('plainStatus').textContent=$('plainSize').value?'已带入可平数量，请填写限价。':'请填写平仓限价和数量。';
+    } else if(row.instType==='OPTION'){
+      if(fillSize){
+        $(short?'plainBuy':'plainSell').checked=true;
+        $('plainPrice').value=currentPrice;
+        $('plainSize').value=bookAvailable(row);
+      }
+      $('plainStatus').textContent='期权限价买卖可能反向开仓，请核对方向和数量。';
     } else {
-      $('plainStatus').textContent=row.instType==='OPTION'?'期权使用普通限价买卖，请选择方向并填写数量。':'请核对交易模式、方向和数量。';
+      $('plainStatus').textContent='当前持仓没有可带入的平仓数量。';
     }
     return true;
   }
-  window.rrOpenPositionTrade=row=>{if(prepareBookPosition(row))tradeNav.click();};
+  window.rrOpenPositionTrade=row=>{if(prepareBookPosition(row)){showBookAccount('positions');tradeNav.click();}};
   const marketTrade=make('button','盘口交易');
   marketTrade.type='button';
   marketTrade.onclick=()=>window.rrOpenTrade(symbol,item()?.instType||'SWAP');
@@ -253,7 +304,15 @@
       const args=scopeInstrument?{...selection,accountRevision:revision}:{accountRevision:revision};
       const result=await native(method,args);
       if(isCurrent())render(root,result);
-    }catch(error){if(isCurrent())root.textContent='读取失败 · '+error.message;}
+    }catch(error){
+      if(isCurrent()){
+        root.textContent='读取失败 · '+error.message;
+        if(target==='bookPositions'){
+          selectedBookPosition=null;
+          syncBookPositionAction();
+        }
+      }
+    }
     finally{if(bookReads.get(target)===key)bookReads.delete(target);}
   }
   function refreshBookOrders(){
@@ -262,6 +321,23 @@
       root.replaceChildren(...rows.map(row=>{
         const line=make('div',undefined,'account-row');
         line.append(make('strong',row.side==='buy'?'买入':'卖出'),make('span','价 '+(row.px||'—')+' · 量 '+row.sz),make('small',(states[row.state]||row.state)+' · '+row.ordId));
+        if(row.ordId&&row.ordType==='limit'&&['live','partially_filled'].includes(row.state)){
+          const actions=make('div',undefined,'book-order-actions');
+          const order={...row,instType:bookSelection.instType};
+          const hasProtection=!!(row.attachAlgoOrds?.length||row.slTriggerPx||row.tpTriggerPx);
+          const coinPrice=bookSelection.instType!=='OPTION'||!row.pxType||row.pxType==='px';
+          if(coinPrice&&(!hasProtection||(row.state==='live'&&bookSelection.instType==='SWAP'))){
+            const amend=make('button','改单');
+            amend.type='button';
+            amend.onclick=()=>RROrders.beginBookAction('amend',order);
+            actions.append(amend);
+          }
+          const cancel=make('button','撤单','danger');
+          cancel.type='button';
+          cancel.onclick=()=>RROrders.beginBookAction('cancel',order);
+          actions.append(cancel);
+          line.append(actions);
+        }
         return line;
       }));
       if(!rows.length)root.textContent='当前合约没有未成交委托。';
@@ -272,33 +348,65 @@
       const order=result.order;
       if(!order){root.textContent='尚无普通委托记录。';return;}
       const line=make('div',undefined,'account-row');
-      line.append(make('strong',order.instId),make('span',(order.side==='buy'?'买入':'卖出')+' · '+(order.px||'—')+' × '+(order.sz||'—')),
+      line.append(make('strong',order.instId),make('span',(order.side==='buy'?'买入':'卖出')+' · '+(order.ordType==='market'?'市价':order.px||'—')+' × '+(order.sz||'—')),
         make('small',(result.pendingVerification?'结果待核实':states[order.state]||order.state)+' · '+(order.clOrdId||order.ordId||'')));
       root.replaceChildren(line);
     },false);
   }
   function refreshBookPositions(){
-    if(bookSelection.instType==='SPOT'){$('bookPositions').textContent='现货余额请在账户资产中查看。';return;}
-    return readBookAccount('bookPositions','getInstrumentPositions',(root,result)=>{
-      const rows=(result.data||[]).filter(row=>row.instId===bookInstrument()&&Number(row.pos)!==0);
-      root.replaceChildren(...rows.map(row=>{
+    if(bookSelection.instType==='SPOT')return readBookAccount('bookPositions','getSpotBookAssets',(root,result)=>{
+      const details=result.data?.[0]?.details||[];
+      root.replaceChildren(...bookInstrument().split('-').map(currency=>{
+        const balance=details.find(row=>row.ccy===currency);
         const line=make('div',undefined,'account-row');
+        line.append(make('strong',currency),make('span','可用 '+(balance?.availBal||'0')));
+        return line;
+      }));
+    });
+    return readBookAccount('bookPositions','getInstrumentPositions',(root,result)=>{
+      const rows=(result.data||[]).filter(row=>row.instId===bookInstrument()&&Math.abs(Number(row.pos))>0).map(row=>({...row,instType:row.instType||bookSelection.instType}));
+      if(selectedBookPosition){
+        selectedBookPosition=rows.find(row=>bookPositionKey(selectedBookPosition)===bookPositionKey(row))||null;
+        syncBookPositionAction();
+      }
+      root.classList.toggle('empty',!rows.length);
+      root.replaceChildren(...rows.map(row=>{
+        const isSelected=selectedBookPosition&&bookPositionKey(selectedBookPosition)===bookPositionKey(row);
+        const line=make('div',undefined,'account-row book-position-row'+(isSelected?' selected':''));
         const short=isShortPosition(row);
-        line.append(make('strong',(short?'空':'多')+' · '+row.pos+' 张'),make('span','均价 '+(row.avgPx||'—')+' · 标记 '+(row.markPx||'—')));
-        if(row.instType==='SWAP'&&['isolated','cross'].includes(row.mgnMode)){
-          const close=make('button','平仓委托');
-          close.type='button';
-          close.onclick=()=>{
-            if(!prepareBookPosition(row,true))return;
-            $('plainPrice').focus();
-          };
-          line.append(close);
-        }
+        const select=make('button',undefined,'book-position-select');
+        select.type='button';
+        select.setAttribute('aria-pressed',String(!!isSelected));
+        select.append(make('strong',(short?'空':'多')+' · '+String(row.pos).replace(/^-/,'')+' 张'),
+          make('span','均价 '+(row.avgPx||'—')+' · 标记 '+(row.markPx||'—')),
+          make('small','可用 '+bookAvailable(row)+' 张'));
+        select.onclick=()=>{
+          selectedBookPosition=row;
+          syncBookPositionAction();
+          root.querySelectorAll('.book-position-select').forEach(button=>{
+            const active=button===select;
+            button.setAttribute('aria-pressed',String(active));
+            button.closest('.book-position-row').classList.toggle('selected',active);
+          });
+        };
+        line.append(select);
         return line;
       }));
       if(!rows.length)root.textContent='当前合约没有持仓。';
     });
   }
+  $('bookPositionClose').onclick=()=>{
+    if(!selectedBookPosition||$('bookPositionClose').disabled||!bookInputMatches())return;
+    const row=selectedBookPosition;
+    const price=bookInputMatches()?$('plainPrice').value:'';
+    if(!prepareBookPosition(row,true))return;
+    $('plainPrice').value=price;
+    if(bookDerivative(row.instType))$('plainStatus').textContent=price?'已带入平仓参数，沿用委托价。':'已带入平仓参数，请点选或输入限价。';
+    const heading=$('plainHeading');
+    heading.focus({preventScroll:true});
+    const top=heading.getBoundingClientRect().top;
+    if(top<0||top>innerHeight/2)window.scrollTo(0,Math.max(0,window.scrollY+top-60));
+  };
   $('plainOrderRefresh').onclick=refreshPlainOrder;
   $('bookOrdersRefresh').onclick=refreshBookOrders;
   $('bookPositionRefresh').onclick=refreshBookPositions;
@@ -307,15 +415,8 @@
   $('plainInstId').onkeydown=event=>{if(event.key==='Enter')event.target.blur();};
   $('bookProduct').onchange=()=>{
     const type=$('bookProduct').value;
-    if(type==='OPTION'){
+    if(type==='OPTION'||type==='FUTURES'){
       setBookInstrument('',type,{allowEmpty:true});
-      $('plainInstId').focus();
-      return;
-    }
-    if(type==='FUTURES'){
-      setBookInstrument('',type,{allowEmpty:true});
-      $('bookRows').replaceChildren();
-      $('bookStatus').textContent='请输入交割合约代码。';
       $('plainInstId').focus();
       return;
     }
@@ -599,15 +700,18 @@
   $('plainPreview').onclick=async()=>{
     const revision=activeAccountRevision, credentials=credentialsRevision, selection=bookSelection;
     const {instType,instId}=selection, side=$('plainSell').checked?'sell':'buy', tdMode=$('plainMode').value;
-    const px=$('plainPrice').value,sz=$('plainSize').value;
+    const px=$('plainPrice').value,sz=$('plainSize').value,ordType=$('plainOrderType').value,market=ordType==='market';
     if(!bookIsActive()||$('plainPreview').disabled)return;
     if(revision==null||!activeAccountName){$('plainStatus').textContent='请先选择实盘账号。';return;}
     if(!bookInputMatches()){
       $('plainStatus').textContent='请先选定交易合约。';return;
     }
-    if(!(Number(px)>0&&Number(sz)>0)){$('plainStatus').textContent='请输入有效委托价和数量。';return;}
-    const intent=instType==='SWAP'?$('plainPositionMode').value:'open';
-    const args={...selection,side,tdMode,px,sz,intent,accountRevision:revision};
+    if(market&&instType==='OPTION')return;
+    if(!(Number(sz)>0&&(market||Number(px)>0))){$('plainStatus').textContent=market?'请输入有效数量。':'请输入有效委托价和数量。';return;}
+    const derivative=bookDerivative(instType);
+    const intent=derivative?$('plainPositionMode').value:'open';
+    const args={...selection,side,tdMode,ordType,sz,intent,accountRevision:revision};
+    if(!market)args.px=px;
     const current=()=>bookIsActive()&&revision===activeAccountRevision&&credentials===credentialsRevision&&selection===bookSelection&&$('plainReview').open;
     plainPreview=null;
     $('plainPreview').disabled=true;
@@ -616,7 +720,7 @@
     $('plainReviewStatus').textContent='正在核对账户和合约规格…';
     $('plainReview').showModal();
     try{
-      if(instType==='SWAP'){
+      if(derivative){
         const status=await native('getStatus');
         if(!current())return;
         if(!['net_mode','long_short_mode'].includes(status.posMode))throw new Error('未取得账户持仓模式');
@@ -627,13 +731,15 @@
       if(!result.previewId||result.accountRevision!==revision)throw new Error('委托预览与当前账户不匹配');
       plainPreview={id:result.previewId,revision,selection};
       const rows=[['实盘账号',result.accountName||activeAccountName],['合约',instId],['方向',side==='buy'?'买入':'卖出'],
-        ['模式',({cash:'现货',cross:'全仓',isolated:'逐仓'})[tdMode]],['限价',result.px],['数量',result.sz+(instType==='SPOT'?' '+instId.split('-')[0]:' 张')]];
-      if(instType==='SWAP')rows.push(['持仓动作',intent==='close'?'平仓':'开仓']);
+        ['模式',({cash:'现货',cross:'全仓',isolated:'逐仓'})[tdMode]],['委托类型',market?'市价':'限价'],['数量',result.sz+(instType==='SPOT'?' '+instId.split('-')[0]:' 张')]];
+      if(!market)rows.push(['限价',result.px]);
+      if(derivative)rows.push(['持仓动作',intent==='close'?'平仓':'开仓']);
+      if(instType==='OPTION')rows.push(['期权买卖','成交可能改变持仓方向']);
       for(const [label,value] of rows)$('plainReviewRows').append(make('dt',label),make('dd',String(value)));
       $('plainReviewStatus').textContent='请核对订单，下一步打开系统确认。';
       $('plainConfirm').disabled=false;
     }catch(error){if(current())$('plainReviewStatus').textContent=error.message;}
-    finally{$('plainPreview').disabled=false;}
+    finally{if(selection===bookSelection&&credentials===credentialsRevision)$('plainPreview').disabled=!selection.instId;}
   };
   $('plainConfirm').onclick=async()=>{
     if(!plainPreview||!bookIsActive())return;
@@ -1020,7 +1126,10 @@
     if (!document.hidden && !$('accountView').hidden) RROrders.refreshFollow();
   };
   window.onOrderActionResult = (revision, message) => {
-    if (revision === activeAccountRevision) RROrders.setStatus(message);
+    if (revision === activeAccountRevision) {
+      RROrders.setStatus(message);
+      if(bookIsActive())refreshBookOrders();
+    }
   };
   window.onTradingCredentialsChanged = () => {
     credentialsRevision++;
@@ -1028,7 +1137,6 @@
     plainPreview=null;
     resetPlainDraft();
     for(const id of ['bookOrders','bookPositions','plainOrderRecord'])$(id).textContent='账户已变化，等待读取。';
-    $('plainPreview').disabled=false;
     resetChartOrders();
     cancelPositionDetails();
     cancelPositionSpecs();

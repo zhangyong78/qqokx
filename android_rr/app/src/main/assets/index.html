@@ -27,7 +27,7 @@
   <div class="card trade-workspace">
     <div class="trade-header fields">
       <label>合约<input id="plainInstId" aria-label="交易合约代码" autocomplete="off" spellcheck="false" value="BTC-USDT-SWAP"></label>
-      <label>产品<select id="bookProduct" aria-label="盘口产品"><option value="SWAP">USDT 永续</option><option value="FUTURES">交割</option><option value="SPOT">现货</option><option value="OPTION">期权</option></select></label>
+      <label>产品<select id="bookProduct" aria-label="盘口产品"><option value="SWAP">永续</option><option value="FUTURES">交割 / X-Perp</option><option value="SPOT">现货</option><option value="OPTION">期权</option></select></label>
     </div>
     <p id="bookPositionContext" class="trade-position-context" hidden></p>
     <div id="orderbookContent">
@@ -38,13 +38,13 @@
         <div class="book-footer"><span id="bookSpread">买卖价差 —</span><span id="bookStatus" role="status">等待盘口数据…</span></div>
       </section>
       <section class="trade-pane plain-ticket" aria-labelledby="plainHeading">
-        <div class="section-top"><h2 id="plainHeading">限价委托</h2></div>
+        <div class="section-top"><h2 id="plainHeading" tabindex="-1">委托</h2><select id="plainOrderType" aria-label="委托类型"><option value="limit">限价</option><option value="market">市价</option></select></div>
         <fieldset class="plain-direction" aria-label="委托方向">
           <label><input id="plainBuy" name="plainSide" type="radio" value="buy" checked><span>买入</span></label>
           <label><input id="plainSell" name="plainSide" type="radio" value="sell"><span>卖出</span></label>
         </fieldset>
         <div class="fields">
-          <label><span id="plainPriceLabel">委托价 · USDT</span><input id="plainPrice" inputmode="decimal" type="number" min="0" step="any"></label>
+          <label id="plainPriceWrap"><span id="plainPriceLabel">委托价 · USDT</span><input id="plainPrice" inputmode="decimal" type="number" min="0" step="any"></label>
           <label><span id="plainSizeLabel">数量 · 张</span><input id="plainSize" inputmode="decimal" type="number" min="0" step="any"></label>
           <label>交易模式<select id="plainMode"><option value="cash" disabled>现货</option><option value="cross" selected>全仓</option><option value="isolated">逐仓</option></select></label>
           <label id="plainPositionModeWrap">持仓动作<select id="plainPositionMode"><option value="open">开仓</option><option value="close">平仓</option></select></label>
@@ -55,8 +55,9 @@
     </div>
   </div>
   <div class="card trade-account">
-    <section class="trade-pane"><div class="section-top"><h2>当前委托</h2><button id="bookOrdersRefresh" type="button">刷新</button></div><div id="bookOrders" class="empty">选择实盘账号后读取。</div></section>
-    <section class="trade-pane"><div class="section-top"><h2>本合约持仓</h2><button id="bookPositionRefresh" type="button">刷新</button></div><div id="bookPositions" class="empty">选择实盘账号后读取。</div></section>
+    <nav class="trade-account-tabs" aria-label="持仓和当前委托"><button type="button" data-book-account="positions" aria-selected="true">本合约持仓</button><button type="button" data-book-account="orders" aria-selected="false">当前委托</button></nav>
+    <section class="trade-pane" data-book-panel="positions"><div class="section-top"><h2>本合约持仓</h2><div class="trade-position-actions"><button id="bookPositionClose" type="button" disabled>平仓</button><button id="bookPositionRefresh" type="button">刷新</button></div></div><div id="bookPositions" class="empty">选择实盘账号后读取。</div></section>
+    <section class="trade-pane" data-book-panel="orders" hidden><div class="section-top"><h2>当前委托</h2><button id="bookOrdersRefresh" type="button">刷新</button></div><p id="bookActionStatus" class="status" role="status"></p><div id="bookOrders" class="empty">选择实盘账号后读取。</div></section>
     <details class="trade-recent"><summary>本机最近普通委托</summary><div id="plainOrderRecord" class="empty">等待读取。</div><button type="button" id="plainOrderRefresh">查单</button></details>
   </div>
 </section>
