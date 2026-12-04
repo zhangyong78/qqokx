@@ -95,6 +95,12 @@ def launcher_module_specs() -> tuple[LauncherModuleSpec, ...]:
             subtitle="独立的双腿期权限价移仓，按标记价保护、每轮 1 张并支持等待和持仓复核。",
             status="Qt 原生第一版",
         ),
+        LauncherModuleSpec(
+            key="option-pair-close",
+            title="双腿期权平仓",
+            subtitle="对两条现有期权持仓分批挂 post-only 平仓单；不使用市价补腿，异常状态保留核对记录。",
+            status="Qt 原生第一版",
+        ),
     )
 
 

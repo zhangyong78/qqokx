@@ -3446,6 +3446,7 @@ class _OrderInstrumentMetadataThread(QThread):
 class AccountPositionsHomeWidget(QWidget):
     _ui_callback = Signal(object)
     _selected_position_manual_flatten_callback = Signal(object)
+    orderbook_requested = Signal(str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -4614,6 +4615,9 @@ class AccountPositionsHomeWidget(QWidget):
         self._positions_screenshot_button.setToolTip("将当前可见的持仓页面复制到系统剪贴板。")
         self._positions_screenshot_button.clicked.connect(self._copy_current_positions_screenshot_to_clipboard)
         title_row.addWidget(self._positions_screenshot_button)
+        self._orderbook_button = QPushButton("盘口交易所选合约")
+        self._orderbook_button.clicked.connect(self._open_selected_in_orderbook)
+        title_row.addWidget(self._orderbook_button)
         self._expand_toggle_button = QPushButton("展开全部")
         self._expand_toggle_button.clicked.connect(self._toggle_all_positions)
         title_row.addWidget(self._expand_toggle_button)
@@ -4925,6 +4929,13 @@ class AccountPositionsHomeWidget(QWidget):
             return None
         position = payload.get("item")
         return position if isinstance(position, OkxPosition) else None
+
+    def _open_selected_in_orderbook(self) -> None:
+        position = self._selected_position()
+        if position is None:
+            QMessageBox.information(self, "盘口交易", "请先选择一个持仓合约。")
+            return
+        self.orderbook_requested.emit(position.inst_id)
 
     def _selected_option_for_shortcut(self) -> OkxPosition | None:
         position = self._selected_position()

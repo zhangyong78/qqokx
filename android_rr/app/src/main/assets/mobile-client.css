@@ -188,3 +188,11 @@ dl {display:grid;grid-template-columns:auto 1fr;gap:7px;margin:12px 0;}dt {color
   .order-filter-label select {margin-left:4px;}
   #reloadOrders {flex:0 0 auto;}
 }
+/* Live depth and ordinary order ticket */
+.live-book #bookStatus,.live-book #bookSpread {margin-top:6px}
+#orderbookContent {display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);gap:12px;align-items:start}
+#orderbookContent > .book {min-width:0;margin:0}
+#bookRows .book-size.buy {background:linear-gradient(to left,color-mix(in srgb,var(--mint) 18%,transparent) var(--depth),transparent var(--depth))}
+#bookRows .book-size.sell {background:linear-gradient(to left,color-mix(in srgb,var(--red) 18%,transparent) var(--depth),transparent var(--depth))}
+@media (max-width:680px) {#orderbookContent {grid-template-columns:minmax(0,1fr)}}
+.live-book {margin-top:12px}.live-book .section-top>div{display:flex;gap:6px;align-items:center}.book-columns,.book-rows{display:grid;grid-template-columns:1fr .7fr 1fr .7fr;gap:4px;text-align:right}.book-columns{color:var(--muted,#93a0af);font-size:12px;padding:5px 8px}.book-level,.book-size{padding:7px 8px;border:0;background:transparent;color:inherit;font-variant-numeric:tabular-nums}.book-level{cursor:pointer;text-align:right;border-radius:5px}.book-level.buy{color:#19a974}.book-level.sell{color:#e65e68}.book-level:active{background:rgba(127,140,160,.18)}.plain-ticket{margin-top:12px}.plain-ticket .fields{grid-template-columns:repeat(2,minmax(0,1fr))}

@@ -7,7 +7,7 @@ from PySide6.QtCore import QSignalBlocker, Signal
 from PySide6.QtGui import QAction, QActionGroup
 from PySide6.QtWidgets import QComboBox, QFrame, QHBoxLayout, QLabel, QMenu, QSizePolicy, QToolButton
 
-WorkspacePageKey = Literal["kline", "account", "roll", "daily-report", "smart-order"]
+WorkspacePageKey = Literal["kline", "account", "roll", "daily-report", "smart-order", "orderbook"]
 
 
 @dataclass(frozen=True)
@@ -81,10 +81,12 @@ class WorkspaceHeader(QFrame):
         ("page:roll", "专业套利"),
         ("page:daily-report", "交易汇总"),
         ("tool:smart-order", "无限下单"),
+        ("page:orderbook", "盘口交易"),
         ("option:option-chain", "期权 T 形报价"),
         ("option:option-strategy", "期权策略计算器"),
         ("option:deribit-volatility", "Deribit 波动率"),
         ("option:option-roll", "期权移仓"),
+        ("option:option-pair-close", "双腿期权平仓"),
         ("tool:ai-snapshot", "生成 AI 快照"),
         ("tool:ai-snapshot-info", "快照内容说明"),
         ("tool:ai-quick-snapshot", "生成 AI 精简快照"),
@@ -129,14 +131,16 @@ class WorkspaceHeader(QFrame):
             self._page_buttons[page_key] = button
             layout.addWidget(button)
 
-        trading_tools_button = self._menu_button("交易工具", self._ROUTES[4:5])
+        trading_tools = {"tool:smart-order", "page:orderbook"}
+        trading_tools_button = self._menu_button("交易工具", [route for route in self._ROUTES if route[0] in trading_tools])
         trading_tools_button.setCheckable(True)
         trading_tools_button.setAutoExclusive(True)
         trading_tools_button.setObjectName("WorkspacePageButton")
         self._page_buttons["smart-order"] = trading_tools_button
+        self._page_buttons["orderbook"] = trading_tools_button
         layout.addWidget(trading_tools_button)
-        layout.addWidget(self._menu_button("期权工具", self._ROUTES[5:9]))
-        layout.addWidget(self._menu_button("AI", self._ROUTES[9:15]))
+        layout.addWidget(self._menu_button("期权工具", [route for route in self._ROUTES if route[0].startswith("option:")]))
+        layout.addWidget(self._menu_button("AI", [route for route in self._ROUTES if route[0].startswith("tool:") and route[0] not in trading_tools]))
         layout.addStretch(1)
 
         self.connection_label = QLabel("行情连接中", self)
@@ -218,8 +222,9 @@ class WorkspaceHeader(QFrame):
             font_menu.addAction(action)
             self._font_actions[mode] = action
         menu.addSeparator()
-        for route_key, label in self._ROUTES[15:]:
-            menu.addAction(self._register_action(route_key, label))
+        for route_key, label in self._ROUTES:
+            if route_key.startswith("settings:"):
+                menu.addAction(self._register_action(route_key, label))
         button = QToolButton(self)
         button.setText("⚙")
         button.setMenu(menu)

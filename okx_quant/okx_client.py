@@ -2940,6 +2940,7 @@ class OkxRestClient:
         include_algo: bool = True,
         complete_types: set[str] | None = None,
         errors: list[tuple[str, str]] | None = None,
+        inst_id: str | None = None,
     ) -> list[OkxTradeOrderItem]:
         items: list[OkxTradeOrderItem] = []
         normalized_types = tuple(dict.fromkeys(inst_type.upper() for inst_type in inst_types))
@@ -2947,10 +2948,13 @@ class OkxRestClient:
         request_limit = min(100, max(1, per_type_target))
         for inst_type in normalized_types:
             try:
+                params = {"instType": inst_type, "limit": str(request_limit)}
+                if inst_id:
+                    params["instId"] = inst_id.strip().upper()
                 payload = self._request(
                     "GET",
                     "/api/v5/trade/orders-pending",
-                    params={"instType": inst_type, "limit": str(request_limit)},
+                    params=params,
                     auth=True,
                     credentials=credentials,
                     simulated=environment == "demo",
@@ -2979,6 +2983,8 @@ class OkxRestClient:
         items.sort(key=lambda item: item.update_time or item.created_time or 0, reverse=True)
         if complete_types is not None and len(items) > limit:
             complete_types.clear()
+        if inst_id:
+            items = [item for item in items if item.inst_id.upper() == inst_id.strip().upper()]
         return items[:limit]
 
     def get_order_history(

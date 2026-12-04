@@ -72,7 +72,7 @@ test('options and Deribit volatility pages use bounded public data routes and no
   assert.match(html,/id="optionStrikeMin"/); assert.match(html,/id="optionNear"/); assert.match(html,/id="optionRows"/);
   assert.doesNotMatch(html,/data-vol-period="14400"/); assert.match(html,/data-vol-period="3600"[^>]*>1小时/); assert.match(html,/data-vol-period="1D"/); assert.match(html,/data-vol-zoom="in"/); assert.match(html,/data-vol-zoom="out"/); assert.match(html,/id="volatilityChart"/);
   assert.match(html,/class="wide-only" data-tab="options"/); assert.match(html,/class="wide-only" data-tab="volatility"/); assert.match(css,/@media\(max-width:680px\)\{\.navigation button\.wide-only\{display:none!important\}\}/);
-  assert.match(pages,/<tr>\$\{cells\(C,false\)\}.*\$\{cells\(P,true\)\}<\/tr>/);
+  assert.match(pages,/<tr[^>]*>\$\{cells\(C,false\)\}.*\$\{cells\(P,true\)\}<\/tr>/);
   assert.match(pages,/return put \? holding\+quotes\+volatility\+delta\+theta : theta\+delta\+volatility\+quotes\+holding/);
   assert.match(pages,/rows\.slice\(-volVisibleCount\)/); assert.match(pages,/volVisibleCount.*0\.7/);
   assert.match(pages,/public\/instruments\?instType=OPTION/); assert.match(pages,/public\/opt-summary\?instFamily=/);assert.doesNotMatch(pages,/public\/opt-summary\?uly=/);
@@ -240,7 +240,7 @@ test('option chain shows mark, bid/ask sizes, Greeks, expiry, strike and cached 
   assert.match(pages,/if\(revision!==optionLoadRevision\|\|optBase!==requestedBase\)return/);
   assert.match(pages,/class="option-expiry-row" data-expiry-group=/);
   assert.match(pages,/class="expiry-side call-side">看涨/);
-  assert.match(css,/\.option-table \.expiry-left \.call-side\{text-align:center\}/);
+  assert.match(css,/\.option-table \.expiry-left \.call-side,\.option-table \.expiry-right \.put-side\{text-align:center\}/);
   assert.match(pages,/const expiryLabel=exp=>exp\.length===6\?`20\$\{exp\.slice\(0,2\)\}-\$\{exp\.slice\(2,4\)\}-\$\{exp\.slice\(4,6\)\}`/);
   assert.match(pages,/const allExpiryRows=optRows\.filter\(x=>x\.expiry===exp\)/);
   assert.match(pages,/ATM IV/);

@@ -8953,6 +8953,10 @@ class KlineAnalysisWindow(QMainWindow):
         period_toolbar_layout.setContentsMargins(8, 3, 8, 3)
         period_toolbar_layout.setSpacing(7)
         period_toolbar_layout.addWidget(QLabel("周期"))
+        self._orderbook_button = QPushButton("盘口交易")
+        self._orderbook_button.setToolTip("打开当前主图所选合约的盘口与限价委托页")
+        self._orderbook_button.clicked.connect(self._open_selected_in_orderbook)
+        period_toolbar_layout.addWidget(self._orderbook_button)
         for label, period_value in _PRIMARY_PERIOD_OPTIONS:
             button = QPushButton(label)
             button.setCheckable(True)
@@ -12812,6 +12816,17 @@ class KlineAnalysisWindow(QMainWindow):
         self.position_flatten_callback = callback
         if self._account_drawer is not None:
             self._account_drawer.position_flatten_callback = callback
+
+    def set_orderbook_callback(self, callback) -> None:
+        self.orderbook_callback = callback
+
+    def _open_selected_in_orderbook(self) -> None:
+        inst_id = self._selected_symbol()
+        callback = getattr(self, "orderbook_callback", None)
+        if not inst_id or not callable(callback):
+            QMessageBox.information(self, "盘口交易", "当前合约不可用。")
+            return
+        callback(inst_id)
 
     def _schedule_account_drawer_prefetch_after_chart_render(self) -> None:
         if self._account_drawer is None or self._runtime is None:

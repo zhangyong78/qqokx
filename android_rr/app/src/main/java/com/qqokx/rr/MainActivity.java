@@ -81,10 +81,12 @@ public final class MainActivity extends Activity {
     @Override protected void onResume() {
         super.onResume();
         if (trading != null) trading.setForeground(true);
+        evaluateTradingCallback("window.onBookForegroundChanged?.(true)");
     }
 
     @Override protected void onPause() {
         if (trading != null) trading.setForeground(false);
+        evaluateTradingCallback("window.onBookForegroundChanged?.(false)");
         super.onPause();
     }
 

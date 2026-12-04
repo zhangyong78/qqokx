@@ -44,6 +44,7 @@ from roll_terminal_qt.module_overview import ModuleOverview, build_module_overvi
 from roll_terminal_qt.option_strategy_window import OptionStrategyQtWindow
 from roll_terminal_qt.option_chain_window import OptionChainWindow
 from roll_terminal_qt.option_roll_execution_window import OptionRollExecutionQtWindow
+from roll_terminal_qt.option_pair_close import OptionPairCloseQtWindow
 from roll_terminal_qt.kline_analysis_window import (
     KlineAnalysisWindow, _send_queued_trade_notification, _trade_notification_settings,
 )
@@ -55,6 +56,7 @@ from roll_terminal_qt.perf_metrics import measure_ui_step
 from roll_terminal_qt.profile_access import ensure_profile_unlocked, load_profile_snapshots
 from roll_terminal_qt.runtime import load_runtime
 from roll_terminal_qt.smart_order_window import SmartOrderQtWindow
+from roll_terminal_qt.orderbook_trading_page import OrderBookTradingPage
 from okx_quant.shape_signal_monitor import ShapeSignalMonitor
 from okx_quant.area_shape_monitor import AreaShapeMonitor
 from okx_quant.area_shape_execution_monitor import AreaShapeDemoExecutionMonitor
@@ -694,6 +696,9 @@ class LauncherWindow(QMainWindow):
             set_flatten_callback = getattr(page, "set_position_flatten_callback", None)
             if callable(set_flatten_callback):
                 set_flatten_callback(self._flatten_kline_position)
+            set_orderbook_callback = getattr(page, "set_orderbook_callback", None)
+            if callable(set_orderbook_callback):
+                set_orderbook_callback(self.open_orderbook_for_instrument)
             set_monitor = getattr(page, "set_shape_signal_monitor", None)
             if callable(set_monitor):
                 set_monitor(self._shape_signal_monitor)
@@ -707,6 +712,7 @@ class LauncherWindow(QMainWindow):
         if page_key == "account":
             page = AccountPositionsHomeWidget(self)
             page.chase_context_provider = self._account_order_chase_context
+            page.orderbook_requested.connect(self.open_orderbook_for_instrument)
             set_workspace_managed = getattr(page, "set_workspace_managed", None)
             if callable(set_workspace_managed):
                 set_workspace_managed(True)
@@ -721,6 +727,11 @@ class LauncherWindow(QMainWindow):
             page = DailyTradeReportWidget(self, profile_name=self._active_profile_name)
         elif page_key == "smart-order":
             page = SmartOrderQtWindow()
+        elif page_key == "orderbook":
+            page = OrderBookTradingPage(
+                profile_name=self._active_profile_name,
+                initial_inst_id=getattr(self, "_orderbook_initial_inst_id", "BTC-USDT-SWAP"),
+            )
         else:
             raise KeyError(f"unknown page: {page_key}")
         page.setWindowFlags(Qt.WindowType.Widget)
@@ -767,11 +778,19 @@ class LauncherWindow(QMainWindow):
         kline._sync_account_drawer_context(refresh_if_visible=False)
         return kline._current_order_chase_context(item)
 
+    def open_orderbook_for_instrument(self, inst_id: str) -> None:
+        self._orderbook_initial_inst_id = str(inst_id or "BTC-USDT-SWAP").strip().upper()
+        existing = self._pages.get("orderbook")
+        self.show_page("orderbook")
+        page = self._pages.get("orderbook")
+        if existing is page and isinstance(page, OrderBookTradingPage):
+            page.open_instrument(self._orderbook_initial_inst_id)
+
     def show_page(self, page_key: str) -> None:
         normalized = page_key.strip().lower()
         if normalized == "kline-analysis":
             normalized = "kline"
-        if normalized not in {"account", "kline", "roll", "daily-report", "smart-order"}:
+        if normalized not in {"account", "kline", "roll", "daily-report", "smart-order", "orderbook"}:
             raise KeyError(f"unknown page: {page_key}")
         if self._shutdown_in_progress:
             return
@@ -1221,7 +1240,7 @@ class LauncherWindow(QMainWindow):
         if normalized == "smart-order":
             self.show_page(normalized)
             return
-        if normalized in {"option-chain", "option-strategy", "deribit-volatility", "option-roll"}:
+        if normalized in {"option-chain", "option-strategy", "deribit-volatility", "option-roll", "option-pair-close"}:
             self.open_module_window(normalized)
             return
         if normalized == "ai-snapshot":
@@ -1584,6 +1603,10 @@ def create_module_window(module_key: str, *, profile_name: str = "") -> QWidget:
         return window
     if normalized == "option-roll":
         window = OptionRollExecutionQtWindow(profile_name=profile_name)
+        apply_qt_window_icon(window)
+        return window
+    if normalized == "option-pair-close":
+        window = OptionPairCloseQtWindow(profile_name=profile_name)
         apply_qt_window_icon(window)
         return window
     if normalized == "sample-prediction":

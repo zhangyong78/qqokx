@@ -70,11 +70,12 @@
           const holding=`<td data-opt-group="holding">${safe(Number(h.pos)?fmt(h.pos,4)+' 张':'—')}</td>`;
           return put ? holding+quotes+volatility+delta+theta : theta+delta+volatility+quotes+holding;
         };
-        return `<tr>${cells(C,false)}<th class="option-strike">${safe(fmt(C.strike??P.strike,0))}</th><td data-opt-group="expiry">${safe(expiryLabel(exp))}</td>${cells(P,true)}</tr>`;
+        return `<tr data-call-inst="${safe(C.instId||'')}" data-put-inst="${safe(P.instId||'')}">${cells(C,false)}<th class="option-strike">${safe(fmt(C.strike??P.strike,0))}</th><td data-opt-group="expiry">${safe(expiryLabel(exp))}</td>${cells(P,true)}</tr>`;
       }).join('');
       return header+body;
     }).join('');
     $('optionRows').innerHTML=groupHtml;
+    $('optionRows').onclick=e=>{const cell=e.target.closest('.option-price');if(!cell)return;const row=cell.closest('tr[data-call-inst]');if(!row)return;const put=cell.cellIndex>row.querySelector('.option-strike').cellIndex;const instId=put?row.dataset.putInst:row.dataset.callInst;const px=cell.querySelector('span')?.textContent;if(instId)window.rrOpenTrade?.(instId,'OPTION',String(px||'').replace(/,/g,''));};
     applyOptionColumns();
     $('optionStatus').textContent=optRows.length+' 个合约 · 标的 '+fmt(spot,2)+' USDT · '+new Date().toLocaleTimeString();
   } catch(e){if(revision===optionLoadRevision&&optBase===requestedBase)$('optionStatus').textContent='期权链读取失败：'+e.message;} }
