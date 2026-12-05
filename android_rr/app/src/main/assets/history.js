@@ -10,7 +10,7 @@
   const QUANTITIES = new Set(['sz', 'accFillSz', 'fillSz', 'closeTotalPos']);
   const specs = new Map();
   const LIMIT=30;
-  let native=null, context=()=>({}), onCurrent=()=>{}, view='current', rows=[], cursor='', hasMore=false, loading=false, seq=0, lastKey='';
+  let native=null, context=()=>({}), onCurrent=()=>{}, view='current', rows=[], cursor='', hasMore=false, loading=false, seq=0, lastKey='', fxRates=new Map(), fxSnapshotAt=0;
   const safe=(x)=>x==null||x===''?'—':String(x);
   const date=(x)=>{const n=Number(x);return Number.isFinite(n)&&n>0?new Date(n).toLocaleString():'—';};
   const side=(x)=>({buy:'买入',sell:'卖出',long:'多',short:'空',net:'净'}[String(x||'').toLowerCase()]||safe(x));
@@ -31,8 +31,10 @@
   function columns(){
     if(view==='orders')return [['instId','品种'],['side','方向'],['ordType','类型'],['state','状态'],['px','委托价'],['avgPx','均价'],['sz','委托量'],['accFillSz','成交量'],['uTime','更新时间']];
     if(view==='fills')return [['instId','品种'],['side','方向'],['fillPx','成交价'],['fillSz','成交量'],['fee','手续费'],['fillTime','成交时间']];
-    return [['instId','品种'],['posSide','多空'],['type','事件'],['openAvgPx','开仓均价'],['closeAvgPx','平仓均价'],['closeTotalPos','已平数量'],['realizedPnl','已实现盈亏'],['uTime','更新时间']];
+    return [['instId','品种'],['posSide','多空'],['type','事件'],['openAvgPx','开仓均价'],['closeAvgPx','平仓均价'],['closeTotalPos','已平数量'],['realizedPnl','已实现盈亏'],['realizedUsdt','已实现盈亏≈USDT'],['uTime','更新时间']];
   }
+  function pnlCurrency(row){return String(row.ccy||specs.get(row.instId)?.settleCcy||'').toUpperCase();}
+  function convertedPnl(row){const pnl=Number(row.realizedPnl),ccy=pnlCurrency(row);if(!Number.isFinite(pnl)||!ccy)return null;if(ccy==='USDT')return pnl;const rate=fxRates.get(ccy);return Number.isFinite(rate)?pnl*rate:null;}
   function quantity(row,key){
     const value=row[key];
     if(value==null||value==='')return '—';
@@ -85,13 +87,16 @@
       for(const [key,label] of cols){
         const td=document.createElement('td');
         td.dataset.label=label;
-        td.textContent=cellValue(row,key);
+        const converted=key==='realizedUsdt'?convertedPnl(row):null;
+        td.textContent=key==='realizedUsdt'?(converted==null?'未折算':numericText(converted,2)+' USDT'):cellValue(row,key);
         if(key==='instId')td.className='history-instrument';
         if(key==='realizedPnl'&&Number(row[key])!==0&&Number.isFinite(Number(row[key])))td.className=Number(row[key])>0?'positive':'negative';
+        if(key==='realizedUsdt'&&converted!=null)td.className=converted>0?'positive':converted<0?'negative':'';
         tr.append(td);
       }
       body.append(tr);
     }
+    if(view==='positions-history'&&rows.length){const total=rows.reduce((sum,row)=>sum+(convertedPnl(row)??0),0),missing=rows.filter(row=>convertedPnl(row)==null).length;const tr=document.createElement('tr');tr.className='history-total';const td=document.createElement('td');td.colSpan=cols.length;const snapshot=fxSnapshotAt?new Date(fxSnapshotAt).toLocaleTimeString(): '—';td.textContent=`折算时点 ${snapshot} · 已加载 ${rows.length} 条 · 可折算盈亏合计 ${numericText(total,2)} USDT${missing?` · ${missing} 条未折算`:''}`;tr.append(td);body.prepend(tr);}
     table.append(body);root.append(table);root.classList.toggle('empty',rows.length===0);
     if(!rows.length&& !loading)root.textContent='暂无历史记录';
     $('historyMore').hidden=!hasMore;
@@ -99,6 +104,7 @@
   }
   function setView(next){
     const wasHistory=view!=='current';
+    const previousView=view;
     view=VIEWS[next]?next:'current';
     document.querySelectorAll('[data-account-view]').forEach(b=>b.setAttribute('aria-selected',String(b.dataset.accountView===view)));
     const history=view!=='current';
@@ -112,13 +118,13 @@
     const allowSpot=view==='orders'||view==='fills';$('historyProduct').querySelector('option[value="SPOT"]').hidden=!allowSpot;
     if(!allowSpot&&selectedType()==='SPOT')$('historyProduct').value='SWAP';
     notice();
-    if(lastKey!==key()||!rows.length)load(true);
+    if(lastKey!==key()||!rows.length||(view==='positions-history'&&previousView!==view))load(true);
   }
   async function load(reset){
     if(!VIEWS[view]||!native)return;
     if(!reset&&loading)return;
     const request=++seq;
-    if(reset){rows=[];cursor='';hasMore=false;loading=false;}
+    if(reset){rows=[];cursor='';hasMore=false;loading=false;if(view==='positions-history'){fxRates=new Map();fxSnapshotAt=Date.now();}}
     const ctx=accountContext(),requestKey=key();
     if(ctx.accountRevision==null||!ctx.accountName){
       $('historyRefresh').disabled=false;
@@ -155,10 +161,16 @@
       const product=args.instType;
       const missing=[...new Set(items.map(row=>row.instId).filter(id=>id&&!specs.has(id)))];
       if(DERIVATIVES.has(product)&&missing.length&&window.RRMarket?.productSpecs){
-        window.RRMarket.productSpecs(product,missing).then(list=>{
+        try {
+          const list=await window.RRMarket.productSpecs(product,missing);
+          if(request!==seq||requestKey!==key())return;
           for(const spec of list)specs.set(spec.instId,spec);
-          if(request===seq&&requestKey===key())render();
-        }).catch(()=>{});
+        } catch { /* Keep raw history visible; settlement currency stays unknown. */ }
+      }
+      if(view==='positions-history'){
+        const ccys=[...new Set(rows.map(pnlCurrency).filter(ccy=>ccy&&ccy!=='USDT'&&!fxRates.has(ccy)))];
+        await Promise.all(ccys.map(async ccy=>{try{const rate=await window.RRMarket.currencyRate(ccy);if(request===seq&&requestKey===key())fxRates.set(ccy,rate);}catch{if(request===seq&&requestKey===key())fxRates.set(ccy,NaN);}}));
+        if(request===seq&&requestKey===key())render();
       }
     }catch(error){
       if(request===seq){loading=false;$('accountHistoryStatus').textContent='读取失败 · '+error.message;render();}
@@ -166,7 +178,7 @@
       if(request===seq){loading=false;$('historyRefresh').disabled=false;$('historyMore').disabled=false;}
     }
   }
-  function reset(){seq++;rows=[];cursor='';hasMore=false;loading=false;lastKey='';$('historyRefresh').disabled=false;$('accountHistoryStatus').textContent='账号已切换，请重新读取。';render();}
+  function reset(){seq++;rows=[];cursor='';hasMore=false;loading=false;lastKey='';fxRates=new Map();fxSnapshotAt=0;$('historyRefresh').disabled=false;$('accountHistoryStatus').textContent='账号已切换，请重新读取。';render();}
   function init(nativeFn,getContext,onCurrentFn){
     native=nativeFn;context=getContext;onCurrent=onCurrentFn||(()=>{});
     document.querySelectorAll('[data-account-view]').forEach(b=>b.addEventListener('click',()=>setView(b.dataset.accountView)));

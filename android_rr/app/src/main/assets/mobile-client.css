@@ -141,6 +141,7 @@ input:not([type=checkbox]),select {min-width:0;max-width:100%;background:var(--f
 #historyRows thead{color:var(--dim);background:var(--panel-soft)}
 #historyRows tbody tr:nth-child(even){background:var(--panel-soft)}
 #historyRows .history-instrument{font-weight:700}
+#historyRows .history-total td{font-weight:700;background:var(--panel-soft);border-bottom:1px solid var(--line)}
 #historyRows .positive{color:var(--mint)}
 #historyRows .negative{color:var(--red)}
 #historyMore{display:block;margin:9px auto 0}

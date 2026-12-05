@@ -4,6 +4,7 @@ from unittest.mock import patch
 
 import pytest
 from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtCore import Qt
 
 from okx_quant.models import Instrument
 from roll_terminal_qt.orderbook_trading_page import OrderBookTradingPage, _coin_to_order_size
@@ -59,5 +60,18 @@ def test_double_click_and_confirm_passes_contracts_without_submitting(monkeypatc
     assert calls == [(Decimal("10"), Decimal("0.02"))]
     assert "0.1 BTC" in confirm.call_args.args[2]
     assert "10 张" in confirm.call_args.args[2]
+    page.close()
+    app.processEvents()
+
+
+def test_orderbook_refresh_timer_tracks_active_page():
+    app = QApplication.instance() or QApplication([])
+    page = OrderBookTradingPage(profile_name="test")
+    assert page._timer.interval() == 2000
+    with patch.object(app, "applicationState", return_value=Qt.ApplicationState.ApplicationActive):
+        page.set_page_active(True)
+        assert page._timer.isActive()
+        page.set_page_active(False)
+    assert not page._timer.isActive()
     page.close()
     app.processEvents()

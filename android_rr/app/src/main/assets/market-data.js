@@ -147,7 +147,13 @@
           open <= 0 || high <= 0 || low <= 0 || close <= 0 || high < low ||
           high < Math.max(open, close) || low > Math.min(open, close)) continue;
       if (Number.isFinite(before) && ts >= before) continue;
-      unique.set(ts, { ts, open, high, low, close, closed: row[8] === '1' });
+      const baseVolume = Number(row[6]);
+      const contractVolume = Number(row[5]);
+      unique.set(ts, {
+        ts, open, high, low, close,
+        volume: Number.isFinite(baseVolume) && baseVolume > 0 ? baseVolume : Number.isFinite(contractVolume) && contractVolume > 0 ? contractVolume : 0,
+        closed: row[8] === '1'
+      });
     }
     return [...unique.values()].sort((a, b) => a.ts - b.ts);
   }
@@ -311,5 +317,15 @@
     return ids.map(id => instrumentCache.get(`${type}:${id}`)?.item).filter(Boolean);
   }
 
-  window.RRMarket = { catalog, equities, chart, olderCandles, search, positionDetails, productSpecs };
+  async function currencyRate(ccy, signal) {
+    const code = String(ccy || '').toUpperCase();
+    if (code === 'USDT') return 1;
+    if (!/^[A-Z0-9]{2,12}$/.test(code)) throw new Error('结算币种无效');
+    const rows = await request('/api/v5/market/ticker', { instId: `${code}-USDT` }, signal);
+    const rate = Number(rows[0]?.last);
+    if (!(rate > 0) || !Number.isFinite(rate)) throw new Error(`${code}/USDT 报价不可用`);
+    return rate;
+  }
+
+  window.RRMarket = { catalog, equities, chart, olderCandles, search, positionDetails, productSpecs, currencyRate };
 })();

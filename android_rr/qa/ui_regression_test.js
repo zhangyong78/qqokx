@@ -114,12 +114,19 @@ test('option quote cells show matching IV and separate the approximate bid and a
 });
 
 test('chart display settings show current position cost line when the position panel is opened', () => {
-  const html = read('index.html'), terminal = read('terminal.js'), chart = read('rr-chart.js');
+  const html = read('index.html'), terminal = read('terminal.js'), chart = read('rr-chart.js'), marketData = read('market-data.js');
   assert.match(html, /id="showOrdersOverlay" type="checkbox" checked/);
   assert.match(html, /id="showPositionOverlay" type="checkbox"/);
-  assert.match(terminal, /const chartDisplay = \{orders:true,position:false,average:false,reverse:false,xzzb:false,structure:false\}/);
+  assert.match(terminal, /const chartDisplay = \{orders:true,position:false,average:false,reverse:false,ema:true,xzzb:false,structure:false\}/);
+  assert.match(terminal, /chartDisplay\.ema=chartDisplay\.ema!==false/);
   assert.match(terminal, /RRChart\.setDisplayOptions\(chartDisplay\)/);
-  assert.match(terminal, /displayInputs=\{average:'showAverageCandles',reverse:'showReverseCandles',xzzb:'showXzzb',structure:'showStructure'\}/);
+  assert.match(terminal, /displayInputs=\{average:'showAverageCandles',reverse:'showReverseCandles',ema:'showEmaLines',ema15ma50:'showEma15Ma50',xzzb:'showXzzb',structure:'showStructure'\}/);
+  assert.match(html, /id="showEmaLines" type="checkbox" checked>EMA 1–4/);
+  assert.match(html, /id="showEma15Ma50" type="checkbox">EMA15 \+ MA50/);
+  assert.match(chart, /data-extra-ma':period/);
+  assert.match(chart, /emaValues\(15,allPlottedCandles\)/);
+  assert.match(chart, /smaSeries\(allPlottedCandles,50\)/);
+  assert.match(terminal, /activeStudies\.push\('EMA15 \/ MA50'\)/);
   assert.match(chart,/function heikinAshi\(rows\)/);
   assert.match(chart,/const haClose=\(open\+high\+low\+close\)\/4/);
   assert.match(chart,/previousOpen\+previousClose\)\/2/);
@@ -132,6 +139,20 @@ test('chart display settings show current position cost line when the position p
   assert.match(chart,/xzzbValues\(allPlottedCandles\)/);
   assert.match(chart,/emaSeries\(allPlottedCandles,ep\)/);
   assert.match(chart,/emaValues\(Number\(period\),allPlottedCandles\)/);
+  assert.match(chart,/if \(displayOptions\.ema !== false\) emaPeriods\.forEach/);
+  assert.match(chart,/data-crosshair-v/);
+  assert.match(marketData,/volume: Number\.isFinite\(baseVolume\) && baseVolume > 0 \? baseVolume/);
+  assert.match(chart,/const volumeHeight = Math\.min\(42, Math\.max\(24, chartArea\.h \* \.16\)\)/);
+  assert.match(chart,/data-volume-ts/);
+  assert.match(chart,/infoBg\.setAttribute\('fill-opacity', '\.08'\)/);
+  assert.match(chart,/cursorDateFormatter\.format\(date\).*weekdayFormatter\.format\(date\)/);
+  assert.match(chart,/`开 \$\{formatPrice\(candle\.open\)\}  高 \$\{formatPrice\(candle\.high\)\}`/);
+  assert.match(chart,/`低 \$\{formatPrice\(candle\.low\)\}  收 \$\{formatPrice\(candle\.close\)\}/);
+  assert.match(chart,/const activeEma = \[\]/);
+  assert.match(chart,/emaValues\(Number\(period\), emaCandlesSource\)\[index\]/);
+  assert.match(chart,/if \(value != null && Number\.isFinite\(value\)\) activeEma\.push\(`EMA\$\{period\}/);
+  assert.match(chart,/chart\.addEventListener\('pointermove', event => \{\s*if \(activeLine\) return;\s*crosshairPoint = \{ x: event\.clientX, y: event\.clientY \};\s*updateCrosshair\(\);/);
+  assert.match(chart,/formatAxisTime = ts => .*weekdayFormatter\.format\(date\).*date\.getFullYear\(\)/);
   assert.match(chart,/structureSignals\(allPlottedCandles\)/);
   assert.match(chart,/Number\(candles\[0\]\?\.close\)/);
   assert.match(chart,/function structureSignals\(rows\)/);
@@ -213,6 +234,21 @@ test('chart position requests cache by instrument and never render a stale symbo
   assert.match(terminal,/quickRequest\.instId!==instId\)quickRequest\.nextInstId=instId/);
   assert.match(terminal,/symbol===instId\s*&&\s*accountRevision===activeAccountRevision/);
   assert.match(terminal,/const next=request\.nextInstId\|\|symbol;.*next!==instId\)refreshQuickPosition\(\)/);
+});
+
+test('history positions convert realized PnL with one cached FX snapshot per settlement currency',()=>{
+  const history=read('history.js'),market=read('market-data.js'),html=read('index.html'),css=read('mobile-client.css');
+  assert.match(history,/\['realizedUsdt','已实现盈亏≈USDT'\]/);
+  assert.match(history,/折算时点 \$\{snapshot\} · 已加载 \$\{rows\.length\} 条 · 可折算盈亏合计/);
+  assert.match(history,/const list=await window\.RRMarket\.productSpecs/);
+  assert.ok(history.indexOf('const list=await window.RRMarket.productSpecs')<history.indexOf('const ccys='));
+  assert.match(history,/fxRates\.set\(ccy,rate\)/);
+  assert.match(history,/if\(reset\).*fxRates=new Map\(\)/);
+  assert.match(history,/view==='positions-history'&&previousView!==view/);
+  assert.match(market,/async function currencyRate\(ccy, signal\)/);
+  assert.match(market,/instId: `\$\{code\}-USDT`/);
+  assert.match(html,/data-account-view="positions-history"/);
+  assert.match(css,/\.history-total td\{font-weight:700/);
 });
 
 test('option chain shows mark, bid/ask sizes, Greeks, expiry, strike and cached private holdings with lightweight columns',()=>{

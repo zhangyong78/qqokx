@@ -2,6 +2,9 @@
   'use strict';
 
   const svgNS = 'http://www.w3.org/2000/svg';
+  const weekdayFormatter = new Intl.DateTimeFormat('zh-CN', { weekday: 'short' });
+  const cursorDateFormatter = new Intl.DateTimeFormat('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit' });
+  const cursorTimeFormatter = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
   const chart = document.getElementById('chart');
   if (!chart) return;
 
@@ -11,6 +14,7 @@
   let positionOverlays = [];
   let emaPeriods = [];
   let emaSlots = [];
+  let emaCandlesSource = [];
   let tickSize = 0;
   let dragCallback = null;
   let bounds = null;
@@ -26,11 +30,12 @@
   let lastViewportKey = '';
   let emaSource = null;
   let emaCache = new Map();
-  let displayOptions = { average: false, reverse: false, xzzb: false, structure: false };
+  let crosshairPoint = null;
+  let displayOptions = { average: false, reverse: false, xzzb: false, structure: false, ema15ma50:false };
   let pendingCandles = null;
   const MIN_VISIBLE = 20, MAX_VISIBLE = 240;
 
-  const colors = { up: '#35c99a', down: '#f06e78', grid: '#26343d', text: '#7f919d' };
+  const colors = { up: '#35c99a', down: '#f06e78', grid: '#26343d', text: '#7f919d', paper:'#edf3f8', surface:'#151d27', line:'#2a3542' };
 
   function refreshColors() {
     const style = getComputedStyle(document.documentElement);
@@ -38,6 +43,9 @@
     colors.down = style.getPropertyValue('--chart-down').trim() || '#f06e78';
     colors.grid = style.getPropertyValue('--chart-grid').trim() || '#26343d';
     colors.text = style.getPropertyValue('--chart-text').trim() || '#7f919d';
+    colors.paper = style.getPropertyValue('--paper').trim() || '#edf3f8';
+    colors.surface = style.getPropertyValue('--surface').trim() || '#151d27';
+    colors.line = style.getPropertyValue('--line').trim() || '#2a3542';
   }
 
   function node(tag, attrs = {}, content = '') {
@@ -107,6 +115,62 @@
     parent.appendChild(node('text', { x, y, fill: colors.text, 'font-size': 10, 'font-family': 'system-ui, sans-serif', 'text-anchor': anchor, ...extra }, value));
   }
 
+  function updateCrosshair() {
+    const group = chart.querySelector('[data-crosshair]');
+    if (!crosshairPoint || !bounds || !group) return;
+    const rect = chart.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const sx = bounds.width / rect.width, sy = bounds.height / rect.height;
+    const px = Math.max(bounds.plot.x, Math.min(bounds.plot.x + bounds.plot.w, (crosshairPoint.x - rect.left) * sx));
+    const py = Math.max(bounds.plot.y, Math.min(bounds.plot.y + bounds.plot.h, (crosshairPoint.y - rect.top) * sy));
+    const localIndex = Math.min(bounds.visibleCount - 1, Math.max(0, Math.floor((px - bounds.plot.x) / bounds.plot.w * bounds.visibleCount)));
+    const candle = candles[bounds.viewStart + localIndex];
+    if (!candle) return;
+    const displayValue = bounds.high - (py - bounds.plot.y) / bounds.plot.h * (bounds.high - bounds.low);
+    const price = displayOptions.reverse && bounds.reverseAnchor > 0 ? bounds.reverseAnchor * bounds.reverseAnchor / displayValue : displayValue;
+    const vertical = group.querySelector('[data-crosshair-v]'), horizontal = group.querySelector('[data-crosshair-h]');
+    vertical.setAttribute('x1', px); vertical.setAttribute('x2', px); vertical.setAttribute('y1', bounds.plot.y); vertical.setAttribute('y2', bounds.plot.y + bounds.plot.h);
+    horizontal.setAttribute('x1', bounds.plot.x); horizontal.setAttribute('x2', bounds.plot.x + bounds.plot.w); horizontal.setAttribute('y1', py); horizontal.setAttribute('y2', py);
+    const right = Math.min(84, Math.max(64, bounds.width * .19)), labelX = bounds.width - right + 3;
+    const priceBg = group.querySelector('[data-crosshair-price-bg]'), priceText = group.querySelector('[data-crosshair-price]');
+    priceBg.setAttribute('x', labelX); priceBg.setAttribute('y', py - 9);
+    priceText.setAttribute('x', labelX + 3); priceText.setAttribute('y', py + 3); priceText.textContent = formatPrice(price);
+    const date = new Date(Number(candle.ts));
+    const validDate = !Number.isNaN(date.getTime());
+    const timeLabel = validDate ? `${cursorDateFormatter.format(date)} ${weekdayFormatter.format(date)} ${cursorTimeFormatter.format(date)}` : '';
+    const timeBg = group.querySelector('[data-crosshair-time-bg]'), timeText = group.querySelector('[data-crosshair-time]');
+    const timeWidth = Math.min(bounds.plot.w, Math.max(98, timeLabel.length * 5.2));
+    const timeX = Math.max(bounds.plot.x, Math.min(px - timeWidth / 2, bounds.plot.x + bounds.plot.w - timeWidth));
+    timeBg.setAttribute('x', timeX); timeBg.setAttribute('y', bounds.plot.y + bounds.plot.h - 17); timeBg.setAttribute('width', timeWidth);
+    timeText.setAttribute('x', timeX + timeWidth / 2); timeText.setAttribute('y', bounds.plot.y + bounds.plot.h - 5); timeText.textContent = timeLabel;
+    const infoBg = group.querySelector('[data-crosshair-info-bg]'), infoText = group.querySelector('[data-crosshair-info]');
+    infoBg.setAttribute('fill', colors.surface);
+    infoBg.setAttribute('fill-opacity', '.08');
+    infoBg.setAttribute('stroke', colors.line);
+    infoBg.setAttribute('stroke-opacity', '.16');
+    infoText.setAttribute('fill', colors.paper);
+    const index = bounds.viewStart + localIndex;
+    const volume = Number(candle.volume ?? candle.vol);
+    const rows = [
+      `开 ${formatPrice(candle.open)}  高 ${formatPrice(candle.high)}`,
+      `低 ${formatPrice(candle.low)}  收 ${formatPrice(candle.close)}${Number.isFinite(volume) ? `  量 ${volume.toLocaleString('en-US',{maximumFractionDigits:4})}` : ''}`
+    ];
+    const activeEma = [];
+    if (displayOptions.ema !== false) emaPeriods.forEach((period, seriesIndex) => {
+      const slot = emaSlots[seriesIndex] ?? seriesIndex;
+      const value = emaValues(Number(period), emaCandlesSource)[index];
+      if (value != null && Number.isFinite(value)) activeEma.push(`EMA${period} ${formatPrice(value)}`);
+    });
+    if(displayOptions.ema15ma50){for(const [label,values] of [['EMA15',emaValues(15,emaCandlesSource)],['MA50',smaSeries(emaCandlesSource,50)]]){const value=values[index];if(value!=null&&Number.isFinite(value))activeEma.push(`${label} ${formatPrice(value)}`);}}
+    for (let i = 0; i < activeEma.length; i += 2) rows.push(activeEma.slice(i, i + 2).join('  '));
+    while (infoText.firstChild) infoText.removeChild(infoText.firstChild);
+    const infoX = bounds.plot.x + 4, infoY = bounds.plot.y + 22, infoWidth = Math.min(bounds.plot.w - 8, Math.max(140, Math.min(210, bounds.width - 30)));
+    const rowHeight = 11, infoHeight = rows.length * rowHeight + 8;
+    infoBg.setAttribute('x', infoX); infoBg.setAttribute('y', infoY); infoBg.setAttribute('width', infoWidth); infoBg.setAttribute('height', infoHeight);
+    rows.forEach((row, i) => infoText.appendChild(node('tspan', { x: infoX + 5, y: infoY + 13 + i * rowHeight }, row)));
+    group.setAttribute('visibility', 'visible');
+  }
+
   function render() {
     refreshColors();
     while (chart.firstChild) chart.removeChild(chart.firstChild);
@@ -116,7 +180,10 @@
     chart.setAttribute('viewBox', `0 0 ${width} ${height}`);
     chart.setAttribute('preserveAspectRatio', 'none');
     const left = 12, top = 20, right = Math.min(84, Math.max(64, width * .19)), bottom = 34;
-    const plot = { x: left, y: top, w: width - left - right, h: height - top - bottom };
+    const chartArea = { x: left, y: top, w: width - left - right, h: height - top - bottom };
+    const volumeHeight = Math.min(42, Math.max(24, chartArea.h * .16));
+    const plot = { x: chartArea.x, y: chartArea.y, w: chartArea.w, h: chartArea.h - volumeHeight - 5 };
+    const volumePlot = { x: chartArea.x, y: plot.y + plot.h + 5, w: chartArea.w, h: volumeHeight };
     if (!candles.length) {
       addText(chart, width / 2, height / 2, '等待 K 线行情', 'middle', { 'font-size': 13 });
       return;
@@ -125,6 +192,7 @@
     clampViewport();
     const visibleCandles = candles.slice(viewStart, viewStart + visibleCount);
     const allPlottedCandles = displayOptions.average ? heikinAshi(candles) : candles;
+    emaCandlesSource = allPlottedCandles;
     const plottedCandles = allPlottedCandles.slice(viewStart, viewStart + visibleCount);
     const reverseAnchor = Number(candles[0]?.close) || 0;
     const displayPrice = value => displayOptions.reverse && reverseAnchor > 0 && Number(value) > 0 ? reverseAnchor * reverseAnchor / Number(value) : Number(value);
@@ -162,6 +230,20 @@
       chart.appendChild(node('rect', { x: cx - candleWidth / 2, y: topBody, width: candleWidth, height: bodyHeight, rx: .7, fill: color, 'data-candle-ts': bar.ts }));
     }
 
+    const volumeValues = visibleCandles.map(bar => Math.max(0, Number(bar.volume ?? bar.vol) || 0));
+    const maxVolume = Math.max(0, ...volumeValues);
+    if (maxVolume > 0) {
+      chart.appendChild(node('line', { x1: volumePlot.x, y1: volumePlot.y, x2: volumePlot.x + volumePlot.w, y2: volumePlot.y, stroke: colors.grid, 'stroke-width': 1 }));
+      for (let i = 0; i < visibleCandles.length; i++) {
+        const volume = volumeValues[i];
+        if (!volume) continue;
+        const bar = plottedCandles[i], color = Number(bar.close) >= Number(bar.open) ? colors.up : colors.down;
+        const cx = x(i), candleWidth = Math.max(2, Math.min(11, plot.w / visibleCandles.length * .62));
+        const barHeight = Math.max(1, volume / maxVolume * (volumePlot.h - 2));
+        chart.appendChild(node('rect', { x:cx-candleWidth/2, y:volumePlot.y+volumePlot.h-barHeight, width:candleWidth, height:barHeight, fill:color, opacity:.58, 'data-volume-ts':visibleCandles[i].ts }));
+      }
+    }
+
     if (displayOptions.xzzb) {
       const specs=[[4,8,16,'#facc15'],[6,12,24,'#38bdf8'],[9,18,36,'#c084fc'],[13,26,52,'#fb923c']];
       for(const [ep,p1,p2,color] of specs){const e=emaSeries(allPlottedCandles,ep),a=smaSeries(allPlottedCandles,p1),b=smaSeries(allPlottedCandles,p2);let path='';for(let i=viewStart;i<Math.min(allPlottedCandles.length,viewStart+visibleCount);i++){if(a[i]==null||b[i]==null)continue;const value=(e[i]+a[i]+b[i])/3;path+=`${path?' L':'M'}${x(i-viewStart).toFixed(2)},${y(value).toFixed(2)}`;}if(path)chart.appendChild(node('path',{d:path,fill:'none',stroke:color,'stroke-width':1.4,opacity:.9,'data-xzzb-var':ep}));}
@@ -176,7 +258,7 @@
       { color: '#b08ae0', width: 2, dash: '8 8' },
       { color: '#f08a55', width: 2, dash: '8 8' }
     ];
-    emaPeriods.forEach((period, seriesIndex) => {
+    if (displayOptions.ema !== false) emaPeriods.forEach((period, seriesIndex) => {
       const slot = emaSlots[seriesIndex] ?? seriesIndex;
       const style = emaStyles[slot];
       if (!style) return;
@@ -188,6 +270,7 @@
       });
       if (path) chart.appendChild(node('path', { d: path, fill: 'none', stroke: style.color, 'stroke-width': style.width, ...(style.dash ? { 'stroke-dasharray': style.dash } : {}) }));
     });
+    if(displayOptions.ema15ma50){for(const [period,values,color] of [[15,emaValues(15,allPlottedCandles),'#36a7d8'],[50,smaSeries(allPlottedCandles,50),'#d49b35']]){let path='';values.slice(viewStart,viewStart+visibleCandles.length).forEach((value,i)=>{if(value!=null)path+=`${path?' L':'M'}${x(i).toFixed(2)},${y(value).toFixed(2)}`;});if(path)chart.appendChild(node('path',{d:path,fill:'none',stroke:color,'stroke-width':2,'data-extra-ma':period}));}}
 
     if (plan) {
       const specs = [
@@ -286,11 +369,24 @@
     }
 
     const last = visibleCandles[visibleCandles.length - 1];
-    const time = new Date(Number(last.ts));
-    const timeLabel = Number.isNaN(time.getTime()) ? '' : time.toLocaleString([], { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
-    addText(chart, plot.x, height - 8, visibleCandles[0].ts ? new Date(Number(visibleCandles[0].ts)).toLocaleDateString([], { month: '2-digit', day: '2-digit' }) : '');
-    addText(chart, plot.x + plot.w, height - 8, timeLabel, 'end');
+    const formatAxisTime = ts => { const date = new Date(Number(ts)); if (Number.isNaN(date.getTime())) return ''; const weekday = weekdayFormatter.format(date); return `${date.getFullYear()}-${String(date.getMonth()+1).padStart(2,'0')}-${String(date.getDate()).padStart(2,'0')} ${weekday}`; };
+    const startTimeLabel = formatAxisTime(visibleCandles[0].ts);
+    const endTimeLabel = formatAxisTime(last.ts) + ' ' + new Date(Number(last.ts)).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit',hour12:false});
+    addText(chart, plot.x, height - 20, startTimeLabel, 'start', { 'font-size': 8.5 });
+    addText(chart, plot.x + plot.w, height - 8, endTimeLabel, 'end', { 'font-size': 8.5 });
     addText(chart, width - right / 2, 11, '价格', 'middle', { 'font-size': 9 });
+
+    const crosshair = node('g', { 'data-crosshair': '', 'pointer-events': 'none', visibility: 'hidden' });
+    crosshair.appendChild(node('line', { 'data-crosshair-v': '', x1: 0, y1: 0, x2: 0, y2: 0, stroke: colors.text, 'stroke-width': 1, 'stroke-dasharray': '3 3', opacity: .85 }));
+    crosshair.appendChild(node('line', { 'data-crosshair-h': '', x1: 0, y1: 0, x2: 0, y2: 0, stroke: colors.text, 'stroke-width': 1, 'stroke-dasharray': '3 3', opacity: .85 }));
+    crosshair.appendChild(node('rect', { 'data-crosshair-price-bg': '', x: 0, y: 0, width: right - 5, height: 18, rx: 3, fill: colors.text, opacity: .92 }));
+    crosshair.appendChild(node('text', { 'data-crosshair-price': '', x: 0, y: 0, fill: '#101820', 'font-size': 8, 'font-family': 'system-ui, sans-serif' }));
+    crosshair.appendChild(node('rect', { 'data-crosshair-time-bg': '', x: 0, y: 0, width: 100, height: 15, rx: 3, fill: '#17212a', opacity: .95 }));
+    crosshair.appendChild(node('text', { 'data-crosshair-time': '', x: 0, y: 0, fill: '#eef3f7', 'font-size': 8, 'font-family': 'system-ui, sans-serif', 'text-anchor': 'middle' }));
+    crosshair.appendChild(node('rect', { 'data-crosshair-info-bg': '', x: 0, y: 0, width: 150, height: 32, rx: 4, fill: colors.surface, opacity: .18, stroke:colors.line, 'stroke-opacity':.28 }));
+    crosshair.appendChild(node('text', { 'data-crosshair-info': '', x: 0, y: 0, fill: colors.paper, 'font-size': 9, 'font-family': 'system-ui, sans-serif' }));
+    chart.appendChild(crosshair);
+    if (crosshairPoint) updateCrosshair();
 
     chart.querySelectorAll('[data-line]').forEach(group => {
       group.addEventListener('pointerdown', event => {
@@ -379,6 +475,18 @@
     const step = Number(tickSize);
     const snapped = step > 0 ? Math.round(value / step) * step : value;
     dragCallback(activeLine, snapped);
+  });
+
+  chart.addEventListener('pointermove', event => {
+    if (activeLine) return;
+    crosshairPoint = { x: event.clientX, y: event.clientY };
+    updateCrosshair();
+  });
+  chart.addEventListener('pointerleave', event => {
+    if (event.pointerType === 'touch' || pointerGesture?.id === event.pointerId || touchPoints.size) return;
+    crosshairPoint = null;
+    const group = chart.querySelector('[data-crosshair]');
+    if (group) group.setAttribute('visibility', 'hidden');
   });
 
   const observer = new ResizeObserver(queueRender);

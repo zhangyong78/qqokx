@@ -378,7 +378,7 @@ class OrderBookTradingPage(QWidget):
         root.addWidget(self.account_tabs, 1)
         self._sync_actions()
         self._sync_ticket()
-        self._timer = QTimer(self); self._timer.setInterval(1000); self._timer.timeout.connect(self.refresh)
+        self._timer = QTimer(self); self._timer.setInterval(2000); self._timer.timeout.connect(self.refresh)
         app = QApplication.instance()
         if app is not None:
             app.applicationStateChanged.connect(self._on_application_state_changed)
@@ -895,10 +895,10 @@ class OrderBookTradingPage(QWidget):
     def changeEvent(self, event) -> None:  # noqa: ANN001
         super().changeEvent(event)
         app = QApplication.instance()
-        if self._active and not self.isMinimized() and (app is None or app.applicationState() == Qt.ApplicationState.ApplicationActive):
+        if self._active and self.isVisible() and not self.isMinimized() and (app is None or app.applicationState() == Qt.ApplicationState.ApplicationActive):
             self._timer.start()
             QTimer.singleShot(0, self.refresh)
-        elif self.isMinimized():
+        else:
             self._timer.stop()
 
     def hideEvent(self, event) -> None:  # noqa: ANN001

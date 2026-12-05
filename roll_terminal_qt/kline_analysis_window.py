@@ -221,6 +221,39 @@ _HISTORY_TRADE_PROFIT_COLOR = "#22c55e"
 _HISTORY_TRADE_LOSS_COLOR = "#ef4444"
 _HISTORY_TRADE_FLAT_COLOR = "#94a3b8"
 _CHART_CROSSHAIR_COLOR = "#6b7280"
+_KLINE_CHART_THEMES = {
+    "original": {
+        "background": _CHART_BACKGROUND_COLOR, "grid": _CHART_GRID_COLOR, "text": _CHART_AXIS_TEXT_COLOR,
+        "axis": _CHART_AXIS_LINE_COLOR, "foreground": "#f8fafc", "note": "#93c5fd", "extrema": "#aeb8c2",
+        "up": _CHART_UP_COLOR, "down": _CHART_DOWN_COLOR, "formula_red": "#ff0000", "formula_green": "#00ff00",
+        "tooltip": "rgba(11, 15, 20, 0.92)", "tooltip_border": "#263140",
+        "native_tooltip": "rgba(11, 18, 32, 236)", "volume_label": "#0b0f14", "frame": "#111827",
+    },
+    "dark": {
+        "background": "#0d1219", "grid": "#26343d", "text": "#7f919d",
+        "axis": "#26343d", "foreground": "#edf3f8", "note": "#93c5fd", "extrema": "#aeb8c2",
+        "up": "#35c99a", "down": "#f06e78", "formula_red": "#f06e78", "formula_green": "#35c99a",
+        "tooltip": "#151d27", "tooltip_border": "#2a3542", "native_tooltip": "#151d27",
+        "volume_label": "#151d27", "frame": "#2a3542",
+    },
+    "light": {
+        "background": "#f2f5f8", "grid": "#d9e0e7", "text": "#586775",
+        "axis": "#d6dee7", "foreground": "#17212b", "note": "#2768a5", "extrema": "#586775",
+        "up": "#0a9b70", "down": "#d94a55", "formula_red": "#d94a55", "formula_green": "#0a9b70",
+        "tooltip": "#ffffff", "tooltip_border": "#d6dee7", "native_tooltip": "#ffffff",
+        "volume_label": "#ffffff", "frame": "#d6dee7",
+    },
+}
+
+
+def _themed_formula_color(color: str, theme: dict[str, str]) -> str:
+    if color == "#ff0000":
+        return theme["formula_red"]
+    if color == "#00ff00":
+        return theme["formula_green"]
+    return color
+
+
 _REPLAY_SIGNAL_NEAR_MA_MAX_PCT = 0.006
 def _build_kline_line_email_notifier() -> EmailNotifier | None:
     snapshot = load_notification_snapshot()
@@ -4160,6 +4193,7 @@ if QChartView is not None:
 
         def __init__(self, chart: QChart, parent: QWidget | None = None) -> None:
             super().__init__(chart, parent)
+            self._chart_theme = _KLINE_CHART_THEMES["original"]
             self.setRenderHint(QPainter.RenderHint.Antialiasing, False)
             self.setMouseTracking(True)
             self.viewport().setMouseTracking(True)
@@ -4923,7 +4957,7 @@ if QChartView is not None:
                     if external_hover is not None:
                         candle, hover_index, candle_time, snapped_x = external_hover
                         self._draw_chart_header(painter, plot_area, candle, hover_index)
-                        candle_color = QColor(_CHART_UP_COLOR if float(candle["close"]) >= float(candle["open"]) else _CHART_DOWN_COLOR)
+                        candle_color = QColor(self._chart_theme["up"] if float(candle["close"]) >= float(candle["open"]) else self._chart_theme["down"])
                         marker_y = self._y_for_value(float(candle["close"]), plot_area)
                         crosshair_y = self._external_hover_y(plot_area)
                         cross_pen = QPen(QColor(_CHART_CROSSHAIR_COLOR), 1)
@@ -4960,7 +4994,7 @@ if QChartView is not None:
                 candle, hover_index, hover_value, hover_y = hover_context
                 self._draw_chart_header(painter, plot_area, candle, hover_index)
                 snapped_x = self._x_for_index(hover_index, plot_area)
-                candle_color = QColor(_CHART_UP_COLOR if float(candle["close"]) >= float(candle["open"]) else _CHART_DOWN_COLOR)
+                candle_color = QColor(self._chart_theme["up"] if float(candle["close"]) >= float(candle["open"]) else self._chart_theme["down"])
                 marker_y = self._y_for_value(float(candle["close"]), plot_area)
                 atr_cursor_value = (
                     self._atr_values[hover_index]
@@ -5098,7 +5132,7 @@ if QChartView is not None:
             left = max(float(plot_area.right()) + 2.0, right - width)
             top = _clamp(y - height / 2.0, float(plot_area.top()) + 2.0, float(plot_area.bottom()) - height - 2.0)
             last_close = float(self._candles[-1].get("close", price)) if self._candles else price
-            color = QColor(_CHART_UP_COLOR if price >= last_close else _CHART_DOWN_COLOR)
+            color = QColor(self._chart_theme["up"] if price >= last_close else self._chart_theme["down"])
             painter.setPen(QPen(color, 1))
             painter.setBrush(QColor(15, 23, 42, 235))
             painter.drawRoundedRect(QRectF(left, top, right - left, height), 4.0, 4.0)
@@ -5150,7 +5184,7 @@ if QChartView is not None:
                 if abs(baseline - y) > 4.0:
                     painter.drawLine(QPointF((line_start + line_end) / 2.0, y), QPointF((line_start + line_end) / 2.0, baseline - 3.0))
                 painter.drawLine(QPointF(line_start, baseline - 3.0), QPointF(line_end, baseline - 3.0))
-                painter.setPen(QColor("#aeb8c2"))
+                painter.setPen(QColor(self._chart_theme["extrema"]))
                 painter.drawText(QPointF(text_left, baseline), text)
                 painter.setPen(QPen(color, 1.2))
                 painter.setBrush(color)
@@ -5176,8 +5210,8 @@ if QChartView is not None:
                 base_x,
                 line_y,
                 [
-                    (f"{self._symbol or '-'} 路 {self._period}", QColor("#f8fafc")),
-                    (f" 路 {self._venue_label}", QColor(_CHART_AXIS_TEXT_COLOR)),
+                    (f"{self._symbol or '-'} 路 {self._period}", QColor(self._chart_theme["foreground"])),
+                    (f" 路 {self._venue_label}", QColor(self._chart_theme["text"])),
                 ],
             )
 
@@ -5192,7 +5226,7 @@ if QChartView is not None:
                         painter,
                         base_x,
                         info_base_y + (note_index * 16.0),
-                        [(note_line, QColor("#93c5fd"))],
+                        [(note_line, QColor(self._chart_theme["note"]))],
                     )
             ohlc_y = info_base_y + (len(self._chart_note_lines) * 16.0)
 
@@ -5203,21 +5237,21 @@ if QChartView is not None:
             previous_close = float(self._candles[candle_index - 1]["close"]) if candle_index > 0 else open_value
             delta_value = close_value - previous_close
             delta_ratio = (delta_value / previous_close * 100.0) if previous_close else 0.0
-            delta_color = QColor(_CHART_UP_COLOR if delta_value >= 0 else _CHART_DOWN_COLOR)
+            delta_color = QColor(self._chart_theme["up"] if delta_value >= 0 else self._chart_theme["down"])
             self._draw_colored_segments(
                 painter,
                 base_x,
                 ohlc_y,
                 [
-                    ("O ", QColor(_CHART_AXIS_TEXT_COLOR)),
-                    (self._format_hover_value(open_value), QColor("#f8fafc")),
-                    ("  H ", QColor(_CHART_AXIS_TEXT_COLOR)),
-                    (self._format_hover_value(high_value), QColor("#f8fafc")),
-                    ("  L ", QColor(_CHART_AXIS_TEXT_COLOR)),
-                    (self._format_hover_value(low_value), QColor("#f8fafc")),
-                    ("  C ", QColor(_CHART_AXIS_TEXT_COLOR)),
+                    ("O ", QColor(self._chart_theme["text"])),
+                    (self._format_hover_value(open_value), QColor(self._chart_theme["foreground"])),
+                    ("  H ", QColor(self._chart_theme["text"])),
+                    (self._format_hover_value(high_value), QColor(self._chart_theme["foreground"])),
+                    ("  L ", QColor(self._chart_theme["text"])),
+                    (self._format_hover_value(low_value), QColor(self._chart_theme["foreground"])),
+                    ("  C ", QColor(self._chart_theme["text"])),
                     (self._format_hover_value(close_value), delta_color),
-                    ("  ", QColor(_CHART_AXIS_TEXT_COLOR)),
+                    ("  ", QColor(self._chart_theme["text"])),
                     (f"{delta_value:+.2f} ({delta_ratio:+.2f}%)", delta_color),
                 ],
             )
@@ -5231,9 +5265,9 @@ if QChartView is not None:
                 value = float(values[safe_index])
                 indicator_segments.extend(
                     [
-                        (f"{item.get('label', '')} ", QColor(_CHART_AXIS_TEXT_COLOR)),
-                        (self._format_hover_value(value), QColor(str(item.get("color", "#f8fafc")))),
-                        ("   ", QColor(_CHART_AXIS_TEXT_COLOR)),
+                        (f"{item.get('label', '')} ", QColor(self._chart_theme["text"])),
+                        (self._format_hover_value(value), QColor(str(item.get("color", self._chart_theme["foreground"])))),
+                        ("   ", QColor(self._chart_theme["text"])),
                     ]
                 )
             if self._structure_overlay:
@@ -5249,7 +5283,7 @@ if QChartView is not None:
                             [
                                 (f"{label} ", QColor(color)),
                                 (self._format_hover_value(float(values[candle_index])), QColor(color)),
-                                ("   ", QColor(_CHART_AXIS_TEXT_COLOR)),
+                                ("   ", QColor(self._chart_theme["text"])),
                             ]
                         )
                 for key, label in (("formula_a", "公式A"), ("formula_b", "公式B"), ("formula_ema50", "EMA50")):
@@ -5259,7 +5293,7 @@ if QChartView is not None:
                             [
                                 (f"{label} ", QColor("#facc15")),
                                 (self._format_hover_value(float(values[candle_index])), QColor("#facc15")),
-                                ("   ", QColor(_CHART_AXIS_TEXT_COLOR)),
+                                ("   ", QColor(self._chart_theme["text"])),
                             ]
                         )
             if self._show_atr and candle_index < len(self._atr_values):
@@ -5267,9 +5301,9 @@ if QChartView is not None:
                 if atr_value is not None:
                     indicator_segments.extend(
                         [
-                            ("ATR 10 ", QColor(_CHART_AXIS_TEXT_COLOR)),
+                            ("ATR 10 ", QColor(self._chart_theme["text"])),
                             (self._format_hover_value(float(atr_value)), QColor("#f59e0b")),
-                            ("   ", QColor(_CHART_AXIS_TEXT_COLOR)),
+                            ("   ", QColor(self._chart_theme["text"])),
                         ]
                     )
             if indicator_segments:
@@ -5286,9 +5320,9 @@ if QChartView is not None:
                     continue
                 signal_segments.extend(
                     [
-                        ("Signal ", QColor(_CHART_AXIS_TEXT_COLOR)),
-                        (str(marker.get("text", marker.get("label", ""))), QColor(str(marker.get("color", "#f8fafc")))),
-                        ("   ", QColor(_CHART_AXIS_TEXT_COLOR)),
+                        ("Signal ", QColor(self._chart_theme["text"])),
+                        (str(marker.get("text", marker.get("label", ""))), QColor(str(marker.get("color", self._chart_theme["foreground"])))),
+                        ("   ", QColor(self._chart_theme["text"])),
                     ]
                 )
             if signal_segments:
@@ -5306,8 +5340,8 @@ if QChartView is not None:
                 if isinstance(trend_item, dict):
                     trend_segments.extend(
                         [
-                            (f"{_trend_indicator_title(self._period)} ", QColor(_CHART_AXIS_TEXT_COLOR)),
-                            (str(trend_item.get("label", "")), QColor(str(trend_item.get("color", "#f8fafc")))),
+                            (f"{_trend_indicator_title(self._period)} ", QColor(self._chart_theme["text"])),
+                            (str(trend_item.get("label", "")), QColor(str(trend_item.get("color", self._chart_theme["foreground"])))),
                         ]
                     )
                 if trend_segments:
@@ -5339,7 +5373,7 @@ if QChartView is not None:
             max_text_y = float(plot_area.bottom()) - 4.0
             volume_text_y = _clamp(volume_text_y, min_text_y, max_text_y)
             volume_segments = [
-                ("Volume ", QColor(_CHART_AXIS_TEXT_COLOR)),
+                ("Volume ", QColor(self._chart_theme["text"])),
                 (_format_compact_number(float(candle.get("volume", 0.0) or 0.0)), delta_color),
             ]
             volume_text_width = sum(float(text_metrics.horizontalAdvance(text)) for text, _ in volume_segments)
@@ -5353,8 +5387,10 @@ if QChartView is not None:
             ).adjusted(-text_padding, 0.0, text_padding, 1.0)
             painter.save()
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-            painter.setPen(QPen(QColor(_CHART_AXIS_TEXT_COLOR), 1))
-            painter.setBrush(QColor(11, 15, 20, 190))
+            painter.setPen(QPen(QColor(self._chart_theme["text"]), 1))
+            label_background = QColor(self._chart_theme["volume_label"])
+            label_background.setAlpha(190)
+            painter.setBrush(label_background)
             painter.drawRoundedRect(volume_label_rect, 4.0, 4.0)
             painter.restore()
             self._draw_colored_segments(
@@ -5626,7 +5662,7 @@ if QChartView is not None:
             volume_draw_height = max(volume_draw_area_bottom - volume_band_top, 0.0)
 
             max_volume = max(float(item.get("volume", 0.0) or 0.0) for item in visible)
-            separator_pen = QPen(QColor(_CHART_GRID_COLOR), 1)
+            separator_pen = QPen(QColor(self._chart_theme["grid"]), 1)
             painter.setPen(separator_pen)
             painter.drawLine(QPointF(plot_area.left(), volume_band_top), QPointF(plot_area.right(), volume_band_top))
             if show_daily_trend:
@@ -5634,7 +5670,7 @@ if QChartView is not None:
                 painter.drawLine(QPointF(plot_area.left(), volume_draw_area_bottom), QPointF(plot_area.right(), volume_draw_area_bottom))
                 painter.save()
                 painter.setBrush(Qt.BrushStyle.NoBrush)
-                painter.setPen(QPen(QColor(_CHART_AXIS_TEXT_COLOR), 1))
+                painter.setPen(QPen(QColor(self._chart_theme["text"]), 1))
                 painter.drawRect(
                     QRectF(
                         float(plot_area.left()),
@@ -5659,7 +5695,7 @@ if QChartView is not None:
                     bar_height = (volume / max_volume) * (volume_draw_height - 2.0)
                     if bar_height > 0:
                         y_top = volume_draw_area_bottom - bar_height
-                        color = QColor(_CHART_UP_COLOR if float(candle["close"]) >= float(candle["open"]) else _CHART_DOWN_COLOR)
+                        color = QColor(self._chart_theme["up"] if float(candle["close"]) >= float(candle["open"]) else self._chart_theme["down"])
                         color.setAlpha(170)
                         painter.setBrush(color)
                         painter.drawRect(QRectF(x_left, y_top, bar_width, bar_height))
@@ -5721,7 +5757,7 @@ if QChartView is not None:
                 QRectF(float(plot_area.left()), atr_band_top, float(plot_area.width()), atr_band_height),
                 QColor(11, 15, 20, 205),
             )
-            painter.setPen(QPen(QColor(_CHART_GRID_COLOR), 1))
+            painter.setPen(QPen(QColor(self._chart_theme["grid"]), 1))
             painter.drawLine(QPointF(plot_area.left(), atr_band_top), QPointF(plot_area.right(), atr_band_top))
             painter.setPen(QPen(QColor("#f59e0b"), 1.5))
             previous_point: QPointF | None = None
@@ -6032,7 +6068,7 @@ if QChartView is not None:
                     label_rect = QRectF(fallback_x, fallback_top, label_width, label_height)
                     text_x = fallback_x + padding_x
                 occupied_label_rects.append(label_rect)
-                background = QColor(_CHART_BACKGROUND_COLOR)
+                background = QColor(self._chart_theme["background"])
                 background.setAlpha(218)
                 painter.setPen(QPen(color, 1))
                 painter.setBrush(background)
@@ -6372,7 +6408,7 @@ if QChartView is not None:
             left_index, right_index = self._visible_index_range()
             for index in range(max(0, left_index), min(right_index + 1, len(self._candles))):
                 candle = self._candles[index]
-                color = QColor(str(colors[index]))
+                color = QColor(_themed_formula_color(str(colors[index]), self._chart_theme))
                 pen = QPen(color, 1.0)
                 pen.setCosmetic(True)
                 painter.setPen(pen)
@@ -6494,7 +6530,7 @@ if QChartView is not None:
                 close_y = self._y_for_value(float(bar.get("close", 0) or 0), plot_area)
                 high_y = self._y_for_value(float(bar.get("high", 0) or 0), plot_area)
                 low_y = self._y_for_value(float(bar.get("low", 0) or 0), plot_area)
-                candle_color = QColor(_CHART_UP_COLOR if float(bar.get("close", 0) or 0) >= float(bar.get("open", 0) or 0) else _CHART_DOWN_COLOR)
+                candle_color = QColor(self._chart_theme["up"] if float(bar.get("close", 0) or 0) >= float(bar.get("open", 0) or 0) else self._chart_theme["down"])
                 candle_color.setAlpha(220)
                 painter.setPen(QPen(candle_color, 1.2))
                 painter.drawLine(QPointF(x, high_y), QPointF(x, low_y))
@@ -6801,7 +6837,7 @@ if QChartView is not None:
             preview_line = self._preview_line
             if preview_line is None or not self._candles:
                 return
-            preview_pen = QPen(QColor("#93c5fd"), 2)
+            preview_pen = QPen(QColor(self._chart_theme["note"]), 2)
             preview_pen.setStyle(Qt.PenStyle.DashLine)
             preview_pen.setCosmetic(True)
             painter.setPen(preview_pen)
@@ -7065,9 +7101,9 @@ if QChartView is not None:
 
             self._tooltip_badge.setStyleSheet(
                 "QLabel {"
-                "background-color: rgba(11, 18, 32, 236);"
+                f"background-color: {self._chart_theme['native_tooltip']};"
                 f"border: 1px solid {candle_color.name()};"
-                "color: #f8fafc;"
+                f"color: {self._chart_theme['foreground']};"
                 "border-radius: 7px;"
                 "padding: 6px 10px;"
                 "}"
@@ -7977,6 +8013,7 @@ class KlineAnalysisWindow(QMainWindow):
                 "ema21_55": False,
                 "ema114": False,
                 "ema233": False,
+                "ema_custom_master": True,
                 # These chart overlays are independently controlled per pane.
                 # Keep their existing startup defaults when a pane is first used.
                 "wenhua_formula": True,
@@ -8729,6 +8766,7 @@ class KlineAnalysisWindow(QMainWindow):
             "options": {key: widget.isChecked() for key, widget in {
                 "ema15": self._ema9, "sma50": self._ema21, "ema21_55": self._ema21_55_check,
                 "ema114": self._ema114_check, "ema233": self._ema233_check,
+                "ema_custom_master": self._ema_custom_master_check,
                 "atr10": self._atr10_check, "best": self._best_parameter_indicators_check,
                 "average": self._secondary_average_kline_check, "primary_average_secondary_normal": self._primary_average_secondary_normal_check,
                 "reverse": self._reverse_kline_check, "day_separators": self._trading_day_separators_check,
@@ -8839,7 +8877,7 @@ class KlineAnalysisWindow(QMainWindow):
                 saved = {}
             options["average"] = bool(saved.get("average", legacy_options.get("average", False) or (target == "primary" and legacy_options.get("primary_average_secondary_normal", False))))
             options["reverse"] = bool(saved.get("reverse", legacy_options.get("reverse", False)))
-            for key, fallback in (("ema15", True), ("sma50", True), ("ema21_55", False), ("ema114", False), ("ema233", False)):
+            for key, fallback in (("ema15", True), ("sma50", True), ("ema21_55", False), ("ema114", False), ("ema233", False), ("ema_custom_master", True)):
                 options[key] = bool(saved.get(key, legacy_options.get(key, fallback)))
             # Newer presets store indicator state per chart. Older presets only
             # stored a single global checkbox state; retain that as the fallback.
@@ -9043,6 +9081,12 @@ class KlineAnalysisWindow(QMainWindow):
         self._ema114_check.setToolTip("在当前选中的图表单独显示或隐藏 EMA 114。")
         self._ema114_check.toggled.connect(lambda enabled: self._on_chart_indicator_toggled("ema114", enabled))
         ma_group_layout.addWidget(self._ema114_check)
+
+        self._ema_custom_master_check = QCheckBox("EMA 1–4")
+        self._ema_custom_master_check.setChecked(True)
+        self._ema_custom_master_check.setToolTip("一键显示或隐藏均线设置中的 EMA 1–4；不影响 XZZB。")
+        self._ema_custom_master_check.toggled.connect(lambda enabled: self._on_chart_indicator_toggled("ema_custom_master", enabled))
+        ma_group_layout.addWidget(self._ema_custom_master_check)
 
         self._ema233_check = QCheckBox("EMA 233")
         self._ema233_check.setToolTip("在当前选中的图表单独显示或隐藏 EMA 233。")
@@ -9482,6 +9526,17 @@ class KlineAnalysisWindow(QMainWindow):
         self._chart_screenshot_button.setToolTip("将当前双图、三图或四图 K 线布局复制到系统剪贴板。")
         self._chart_screenshot_button.clicked.connect(self._copy_chart_screenshot_to_clipboard)
         chart_options_row.addWidget(self._chart_screenshot_button)
+
+        self._chart_theme_combo = QComboBox()
+        self._chart_theme_combo.addItem("原配色", "original")
+        self._chart_theme_combo.addItem("深色", "dark")
+        self._chart_theme_combo.addItem("浅色", "light")
+        saved_theme = str(QSettings("qqokx", "roll-terminal-qt").value("kline/chart_theme", "original"))
+        self._chart_theme_combo.setCurrentIndex(max(0, self._chart_theme_combo.findData(saved_theme)))
+        self._chart_theme_combo.setToolTip("切换 K 线图表配色")
+        self._chart_theme_combo.currentIndexChanged.connect(self._apply_chart_theme)
+        chart_options_row.addWidget(QLabel("图表色系"))
+        chart_options_row.addWidget(self._chart_theme_combo)
 
         chart_options_row.addStretch(1)
         view_options_layout.addLayout(chart_options_row)
@@ -10233,8 +10288,8 @@ class KlineAnalysisWindow(QMainWindow):
             chart_frame_layout.addWidget(fallback, 1)
         else:
             self._web = QWebEngineView()
-            self._web.setHtml(self._chart_html())
             self._web.loadFinished.connect(self._on_chart_ready)
+            self._web.setHtml(self._chart_html())
             chart_frame_layout.addWidget(self._web, 1)
 
         self._chart_account_splitter = QSplitter(Qt.Orientation.Vertical)
@@ -11240,6 +11295,7 @@ class KlineAnalysisWindow(QMainWindow):
             (self._ema21_55_check, "ema21_55"),
             (self._ema114_check, "ema114"),
             (self._ema233_check, "ema233"),
+            (self._ema_custom_master_check, "ema_custom_master"),
             (self._wenhua_formula_check, "wenhua_formula"),
             (self._xzzb_ma_check, "xzzb_ma"),
             (self._swing_breakout_check, "swing_breakout"),
@@ -11251,7 +11307,7 @@ class KlineAnalysisWindow(QMainWindow):
 
     def _on_chart_indicator_toggled(self, key: str, enabled: bool) -> None:
         """Keep XZZB/structure visibility independent for each chart pane."""
-        if key not in {"ema15", "sma50", "ema21_55", "ema114", "ema233", "wenhua_formula", "xzzb_ma", "swing_breakout"}:
+        if key not in {"ema15", "sma50", "ema21_55", "ema114", "ema233", "ema_custom_master", "wenhua_formula", "xzzb_ma", "swing_breakout"}:
             return
         self._chart_display_options[self._active_chart_target][key] = bool(enabled)
         settings = self._chart_ma_settings.get(self._active_chart_target)
@@ -11567,11 +11623,12 @@ class KlineAnalysisWindow(QMainWindow):
             button.setChecked(period_value == current_period)
 
     def _chart_frame_style(self, *, active: bool) -> str:
-        border_color = "#60a5fa" if active else "#111827"
+        theme = self._chart_theme()
+        border_color = "#60a5fa" if active else theme["frame"]
         border_width = 2 if active else 1
         return (
             "QFrame { "
-            f"background: {_CHART_BACKGROUND_COLOR}; "
+            f"background: {theme['background']}; "
             f"border: {border_width}px solid {border_color}; "
             "}"
         )
@@ -14332,6 +14389,7 @@ class KlineAnalysisWindow(QMainWindow):
     @Slot(bool)
     def _on_chart_ready(self, _ok: bool) -> None:
         self._page_ready = True
+        self._apply_web_chart_theme()
         self._on_latest_price_line_toggled(self._latest_price_line_check.isChecked())
         if self._pending_payload is not None:
             self._render_to_chart(self._pending_payload)
@@ -14659,6 +14717,61 @@ class KlineAnalysisWindow(QMainWindow):
             return
         page.runJavaScript(js)
 
+    def _chart_theme(self) -> dict[str, str]:
+        combo = getattr(self, "_chart_theme_combo", None)
+        return _KLINE_CHART_THEMES.get(combo.currentData() if combo is not None else None, _KLINE_CHART_THEMES["original"])
+
+    def _apply_web_chart_theme(self) -> None:
+        payload = json.dumps(self._chart_theme())
+        self._run_js(f"if (window.applyKlineChartTheme) window.applyKlineChartTheme({payload});")
+
+    @staticmethod
+    def _style_native_chart(view: QChartView, theme: dict[str, str]) -> None:
+        chart = view.chart()
+        background = QColor(theme["background"])
+        chart.setBackgroundBrush(background)
+        chart.setBackgroundPen(QPen(background))
+        chart.setPlotAreaBackgroundBrush(background)
+        chart.setPlotAreaBackgroundPen(QPen(background))
+        view.setStyleSheet(f"background: {theme['background']}; border: none;")
+        if InteractiveKlineChartView is not None and isinstance(view, InteractiveKlineChartView):
+            view._chart_theme = theme
+            view.viewport().update()
+
+    @Slot()
+    def _apply_chart_theme(self) -> None:
+        theme = self._chart_theme()
+        QSettings("qqokx", "roll-terminal-qt").setValue("kline/chart_theme", self._chart_theme_combo.currentData())
+        self._refresh_chart_selection_visuals()
+        for view in (
+            self._native_chart_view, self._secondary_native_chart_view,
+            self._tertiary_native_chart_view, self._quaternary_native_chart_view,
+        ):
+            if view is None:
+                continue
+            self._style_native_chart(view, theme)
+            for axis in view.chart().axes():
+                axis.setLabelsColor(QColor(theme["text"]))
+                axis.setGridLineColor(QColor(theme["grid"]))
+                axis.setLinePenColor(QColor(theme["axis"]))
+            for series in view.chart().series():
+                if not isinstance(series, QCandlestickSeries):
+                    continue
+                formula_key = {"XZZB红色波段": "formula_red", "XZZB绿色波段": "formula_green"}.get(series.name())
+                up = QColor(theme[formula_key or "up"])
+                down = QColor(theme[formula_key or "down"])
+                series.setIncreasingColor(up)
+                series.setDecreasingColor(down)
+                for candle in series.sets():
+                    color = up if candle.close() >= candle.open() else down
+                    candle.setBrush(color)
+                    if formula_key is None:
+                        pen = candle.pen()
+                        pen.setColor(color)
+                        candle.setPen(pen)
+        if self._page_ready:
+            self._apply_web_chart_theme()
+
     def _create_native_chart(self, chart_layout: QVBoxLayout) -> None:
         if QChart is None or QChartView is None:
             fallback = QLabel("QtCharts is not available in this environment.")
@@ -14784,11 +14897,7 @@ class KlineAnalysisWindow(QMainWindow):
         chart.setBackgroundRoundness(0)
         chart.setMargins(QMargins(0, 0, 0, 0))
         chart.layout().setContentsMargins(0, 0, 0, 0)
-        chart.setBackgroundBrush(QColor(_CHART_BACKGROUND_COLOR))
-        chart.setBackgroundPen(QPen(QColor(_CHART_BACKGROUND_COLOR)))
         chart.setPlotAreaBackgroundVisible(True)
-        chart.setPlotAreaBackgroundBrush(QColor(_CHART_BACKGROUND_COLOR))
-        chart.setPlotAreaBackgroundPen(QPen(QColor(_CHART_BACKGROUND_COLOR)))
         chart.setTitle(title)
         if InteractiveKlineChartView is not None:
             view: QChartView = InteractiveKlineChartView(chart)
@@ -14804,7 +14913,7 @@ class KlineAnalysisWindow(QMainWindow):
         else:
             view = QChartView(chart)
         view.setRenderHint(QPainter.RenderHint.Antialiasing, False)
-        view.setStyleSheet(f"background: {_CHART_BACKGROUND_COLOR}; border: none;")
+        self._style_native_chart(view, self._chart_theme())
         return chart, view
 
     def _render_to_native_chart(self, payload: KlineChartPayload) -> None:
@@ -14962,6 +15071,7 @@ class KlineAnalysisWindow(QMainWindow):
             chart.removeAxis(axis)
 
         candles = payload.candles
+        theme = self._chart_theme()
         logical_payload = source_payload or payload
         if not candles:
             chart.setTitle(f"{title_suffix}暂无K线数据")
@@ -15044,7 +15154,7 @@ class KlineAnalysisWindow(QMainWindow):
             for color, label in (("#ff0000", "红"), ("#00ff00", "绿")):
                 series = QCandlestickSeries()
                 series.setName(f"XZZB{label}色波段")
-                series_color = QColor(color)
+                series_color = QColor(_themed_formula_color(color, theme))
                 series.setIncreasingColor(series_color)
                 series.setDecreasingColor(series_color)
                 series.setBodyOutlineVisible(False)
@@ -15056,8 +15166,8 @@ class KlineAnalysisWindow(QMainWindow):
         else:
             candle_series = QCandlestickSeries()
             candle_series.setName("K线")
-            candle_series.setIncreasingColor(QColor(_CHART_UP_COLOR))
-            candle_series.setDecreasingColor(QColor(_CHART_DOWN_COLOR))
+            candle_series.setIncreasingColor(QColor(theme["up"]))
+            candle_series.setDecreasingColor(QColor(theme["down"]))
             candle_series.setBodyOutlineVisible(True)
             candle_series.setCapsVisible(False)
             if hasattr(candle_series, "setBodyWidth"):
@@ -15073,9 +15183,9 @@ class KlineAnalysisWindow(QMainWindow):
                 float(display_times_ms[index]),
             )
             candle_color = (
-                QColor(formula_colors[index])
+                QColor(_themed_formula_color(formula_colors[index], theme))
                 if index < len(formula_colors)
-                else QColor(_CHART_UP_COLOR if float(item["close"]) >= float(item["open"]) else _CHART_DOWN_COLOR)
+                else QColor(theme["up"] if float(item["close"]) >= float(item["open"]) else theme["down"])
             )
             candle_pen = QPen(QColor(0, 0, 0, 0)) if show_wenhua_formula else QPen(candle_color)
             candle_pen.setWidth(
@@ -15161,7 +15271,7 @@ class KlineAnalysisWindow(QMainWindow):
             if isinstance(custom_ma, list) and len(custom_ma) == 4:
                 line_specs = line_specs[:2] + tuple(
                     (f"EMA {int(item['period'])}", _ema_chart_points(candles, int(item["period"])),
-                     bool(item["visible"]), str(item["color"]), float(item["width"]))
+                     bool(item["visible"]) and bool(pane_options["ema_custom_master"]), str(item["color"]), float(item["width"]))
                     for item in custom_ma
                 )
         if pane_options["xzzb_ma"]:
@@ -15389,9 +15499,6 @@ class KlineAnalysisWindow(QMainWindow):
             "yyyy-MM-dd ddd" if _bar_to_ms(period) >= 86_400_000 else "yyyy-MM-dd ddd HH:mm"
         )
         axis_x.setTickCount(min(8, max(3, len(candles) // 180 + 3)))
-        axis_x.setLabelsColor(QColor(_CHART_AXIS_TEXT_COLOR))
-        axis_x.setGridLineColor(QColor(_CHART_GRID_COLOR))
-        axis_x.setLinePenColor(QColor(_CHART_AXIS_LINE_COLOR))
         axis_x.setGridLineVisible(False)
 
         axis_y = QValueAxis()
@@ -15400,9 +15507,10 @@ class KlineAnalysisWindow(QMainWindow):
         axis_y.setRange(min_price - bottom_padding, max_price + top_padding)
         axis_y.setLabelFormat(_axis_y_label_format(min_price, max_price))
         axis_y.setTickCount(8)
-        axis_y.setLabelsColor(QColor(_CHART_AXIS_TEXT_COLOR))
-        axis_y.setGridLineColor(QColor(_CHART_GRID_COLOR))
-        axis_y.setLinePenColor(QColor(_CHART_AXIS_LINE_COLOR))
+        for axis in (axis_x, axis_y):
+            axis.setLabelsColor(QColor(theme["text"]))
+            axis.setGridLineColor(QColor(theme["grid"]))
+            axis.setLinePenColor(QColor(theme["axis"]))
 
         chart.addAxis(axis_x, Qt.AlignmentFlag.AlignBottom)
         chart.addAxis(axis_y, Qt.AlignmentFlag.AlignRight)
@@ -15467,7 +15575,7 @@ class KlineAnalysisWindow(QMainWindow):
                         future_ma_specs.append(("sma", 50, _CHART_SMA50_COLOR, _SMA50_LINE_WIDTH))
                     custom_ma = self._chart_ma_settings.get("primary")
                     if custom_ma:
-                        future_ma_specs.extend(("ema", int(item["period"]), str(item["color"]), float(item["width"])) for item in custom_ma if item["visible"])
+                        future_ma_specs.extend(("ema", int(item["period"]), str(item["color"]), float(item["width"])) for item in custom_ma if item["visible"] and primary_options["ema_custom_master"])
                     elif primary_options["ema21_55"]:
                         future_ma_specs.append(("ema", 21, _CHART_EMA21_COLOR, _EMA15_LINE_WIDTH))
                         future_ma_specs.append(("ema", 55, _CHART_EMA55_COLOR, _SMA50_LINE_WIDTH))
@@ -20648,6 +20756,34 @@ class KlineAnalysisWindow(QMainWindow):
                 let channelSeries = [];
                 let trendSeries = null;
                 let volumeSeries = null;
+                let chartTheme = __CHART_THEME__;
+
+                function volumePoint(candle) {
+                  const color = candle?.close >= candle?.open ? chartTheme.up : chartTheme.down;
+                  const rgb = [1, 3, 5].map((i) => parseInt(color.slice(i, i + 2), 16));
+                  return { time: Number(candle?.time) || 0, value: Number(candle?.volume) || 0, color: `rgba(${rgb.join(', ')}, 0.85)` };
+                }
+
+                window.applyKlineChartTheme = (theme) => {
+                  chartTheme = theme;
+                  document.documentElement.style.background = theme.background;
+                  document.body.style.background = theme.background;
+                  tooltip.style.background = theme.tooltip;
+                  tooltip.style.color = theme.foreground;
+                  tooltip.style.borderColor = theme.tooltip_border;
+                  if (!chart) return;
+                  chart.applyOptions({
+                    layout: { background: { color: theme.background }, textColor: theme.text },
+                    grid: { horzLines: { color: theme.grid } },
+                    timeScale: { borderColor: theme.axis }, rightPriceScale: { borderColor: theme.axis },
+                  });
+                  if (candlestickSeries) candlestickSeries.applyOptions({
+                    upColor: theme.up, wickUpColor: theme.up, downColor: theme.down, wickDownColor: theme.down,
+                  });
+                  if (volumeSeries) volumeSeries.setData(currentCandles.map(volumePoint));
+                  const price = currentCandles.at(-1)?.close;
+                  if (price != null) syncLatestPriceLine(price, currentCandles.at(-2)?.close);
+                };
                 let atrSeries = null;
                 let latestPriceLine = null;
                 let latestPriceLineVisible = true;
@@ -20655,6 +20791,7 @@ class KlineAnalysisWindow(QMainWindow):
                 let trendByTime = {};
                 let signalByTime = {};
                 let currentCandles = [];
+                window.applyKlineChartTheme(chartTheme);
                 const chartRecentVisibleBars = __RECENT_VIEW_BARS__;
 
                 function formatChartTime(time) {
@@ -20707,23 +20844,23 @@ class KlineAnalysisWindow(QMainWindow):
                     fallback.style.display = 'flex';
                     return;
                   }
-                    chart = LightweightCharts.createChart(chartEl, {
+                  chart = LightweightCharts.createChart(chartEl, {
                     width: chartEl.clientWidth,
                     height: chartEl.clientHeight,
                     layout: {
-                      background: { color: '#0b0f14' },
-                      textColor: '#8b95a5',
+                      background: { color: chartTheme.background },
+                      textColor: chartTheme.text,
                     },
                     grid: {
                       vertLines: { visible: false },
-                      horzLines: { color: '#1f2937' },
+                      horzLines: { color: chartTheme.grid },
                     },
                     timeScale: {
                       timeVisible: true,
                       secondsVisible: false,
                       rightOffset: 6,
                       barSpacing: 8,
-                      borderColor: '#18202b',
+                      borderColor: chartTheme.axis,
                     },
                     localization: {
                       timeFormatter: formatChartTime,
@@ -20734,21 +20871,21 @@ class KlineAnalysisWindow(QMainWindow):
                       horzLine: { color: '#6b7280', style: 2 },
                     },
                     rightPriceScale: {
-                      borderColor: '#18202b',
+                      borderColor: chartTheme.axis,
                     },
                   });
                   candlestickSeries = chart.addCandlestickSeries({
-                    upColor: '#22c55e',
-                    downColor: '#e04f84',
-                    wickUpColor: '#22c55e',
-                    wickDownColor: '#e04f84',
+                    upColor: chartTheme.up,
+                    downColor: chartTheme.down,
+                    wickUpColor: chartTheme.up,
+                    wickDownColor: chartTheme.down,
                     borderVisible: false,
                     priceLineVisible: false,
                     lastValueVisible: false,
                   });
                   volumeSeries = chart.addHistogramSeries({
                     priceScaleId: '',
-                    color: '#22c55e',
+                    color: chartTheme.up,
                     priceLineVisible: false,
                     lastValueVisible: false,
                     priceFormat: {
@@ -20810,7 +20947,7 @@ class KlineAnalysisWindow(QMainWindow):
                   const value = Number(price);
                   if (!Number.isFinite(value) || value <= 0) return;
                   const previous = Number(previousClose);
-                  const color = Number.isFinite(previous) && value < previous ? '#e04f84' : '#22c55e';
+                  const color = Number.isFinite(previous) && value < previous ? chartTheme.down : chartTheme.up;
                   latestPriceLine = candlestickSeries.createPriceLine({
                     price: value,
                     color,
@@ -20991,14 +21128,8 @@ class KlineAnalysisWindow(QMainWindow):
                     if (typeof candlestickSeries.setMarkers === 'function') {
                       candlestickSeries.setMarkers(signalMarkers);
                     }
-                    const volumePoints = candles.map((candle) => {
-                      const color = candle?.close >= candle?.open
-                        ? 'rgba(34, 197, 94, 0.85)'
-                        : 'rgba(224, 79, 132, 0.85)';
-                      return { time: Number(candle?.time) || 0, value: Number(candle?.volume) || 0, color };
-                    });
                     if (volumeSeries) {
-                      volumeSeries.setData(volumePoints);
+                      volumeSeries.setData(candles.map(volumePoint));
                     }
                     if (safePayload.show?.atr10) {
                       if (!atrSeries) {
@@ -21074,8 +21205,7 @@ class KlineAnalysisWindow(QMainWindow):
                       : null;
                     syncLatestPriceLine(candle.close, previousClose);
                     if (volumeSeries) {
-                      const color = candle.close >= candle.open ? 'rgba(34, 197, 94, 0.85)' : 'rgba(224, 79, 132, 0.85)';
-                      volumeSeries.update({ time, value: Number(candle.volume) || 0, color });
+                      volumeSeries.update(volumePoint(candle));
                     }
                     if (payload.atr10 && atrSeries && Number.isFinite(Number(payload.atr10.value))) {
                       atrSeries.update(payload.atr10);
@@ -21133,4 +21263,7 @@ class KlineAnalysisWindow(QMainWindow):
             </body>
             </html>
             """
-        return html.replace("__RECENT_VIEW_BARS__", str(_RECENT_VIEW_BARS))
+        return (
+            html.replace("__RECENT_VIEW_BARS__", str(_RECENT_VIEW_BARS))
+            .replace("__CHART_THEME__", json.dumps(self._chart_theme()))
+        )

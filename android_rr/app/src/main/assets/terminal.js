@@ -31,11 +31,12 @@
   let marketQuoteUsable = false;
   let chartOrders = [];
   let chartOrderRequest = null;
-  const chartDisplay = {orders:true,position:false,average:false,reverse:false,xzzb:false,structure:false};
+  const chartDisplay = {orders:true,position:false,average:false,reverse:false,ema:true,xzzb:false,structure:false};
   try {Object.assign(chartDisplay,JSON.parse(localStorage.getItem('rrChartDisplay')||'{}'));} catch {}
   chartDisplay.orders=chartDisplay.orders!==false;
   chartDisplay.position=chartDisplay.position===true;
-  for (const key of ['average','reverse','xzzb','structure']) chartDisplay[key]=chartDisplay[key]===true;
+  for (const key of ['average','reverse','xzzb','structure','ema15ma50']) chartDisplay[key]=chartDisplay[key]===true;
+  chartDisplay.ema=chartDisplay.ema!==false;
   let quickPositionRows=[]; const quickPositionCache=new Map();
   const prices = ['entry','stop','target'];
   const item = () => catalog.find(row => row.instId === symbol);
@@ -468,7 +469,10 @@
     marketTrade.hidden=!/-USDT-SWAP$/.test(symbol);
     $('price').textContent=display(data?.last); $('mark').textContent=display(data?.mark);
     $('change').textContent=fmtChange(data?.change); $('change').className=data?.change<0?'down':'up';
-    $('legend').textContent=data?.candles.length?tf+'  ·  EMA '+settings.ema.join(' / '):'';
+    const activeStudies=[];
+    if(chartDisplay.ema!==false&&settings.ema.length)activeStudies.push('EMA '+settings.ema.join(' / '));
+    if(chartDisplay.ema15ma50)activeStudies.push('EMA15 / MA50');
+    $('legend').textContent=data?.candles.length?[tf,...activeStudies].join('  ·  '):'';
   }
   function renderPlan() {
     for(const key of prices) {
@@ -683,7 +687,7 @@
   for(const [btn,id] of Object.entries(panelMap)) $(btn).onclick=()=>{$(id).hidden=!$(id).hidden;syncPanels();if(id==='quickPositions'&&!$(id).hidden){enablePositionOverlay();refreshQuickPosition();}};
   $('showOrdersOverlay').checked=chartDisplay.orders;
   $('showPositionOverlay').checked=chartDisplay.position;
-  const displayInputs={average:'showAverageCandles',reverse:'showReverseCandles',xzzb:'showXzzb',structure:'showStructure'};
+  const displayInputs={average:'showAverageCandles',reverse:'showReverseCandles',ema:'showEmaLines',ema15ma50:'showEma15Ma50',xzzb:'showXzzb',structure:'showStructure'};
   for(const [key,id] of Object.entries(displayInputs)){const input=$(id);input.checked=chartDisplay[key];input.onchange=()=>{chartDisplay[key]=input.checked;localStorage.setItem('rrChartDisplay',JSON.stringify(chartDisplay));RRChart.setDisplayOptions(chartDisplay);};}
   RRChart.setDisplayOptions(chartDisplay);
   $('showOrdersOverlay').onchange=()=>{chartDisplay.orders=$('showOrdersOverlay').checked;localStorage.setItem('rrChartDisplay',JSON.stringify(chartDisplay));if(chartDisplay.orders)refreshChartOrders(true);else{chartOrderRequest=null;chartOrders=[];$('chartOrdersStatus').textContent='';renderPlan();}};
