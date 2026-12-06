@@ -1518,15 +1518,21 @@ class UiStrategySessionsMixin:
         self._focus_session_row(preferred.session_id)
         return True
 
-    def import_strategy_template_bundle(self) -> None:
-        source = filedialog.askopenfilename(
-            parent=self.root,
-            title="导入策略组合",
-            filetypes=(("JSON 文件", "*.json"), ("所有文件", "*.*")),
-        )
-        if not source:
-            return
-        source_path = Path(source)
+    def import_strategy_template_bundle(self, source_path: Path | None = None) -> None:
+        bundled_profiles_dir = Path(__file__).resolve().parent / "data"
+        if source_path is None:
+            source = filedialog.askopenfilename(
+                parent=self.root,
+                title="导入策略组合",
+                initialdir=str(bundled_profiles_dir if bundled_profiles_dir.exists() else Path.cwd()),
+                initialfile="best_parameter_bundle_v2.json",
+                filetypes=(("JSON 文件", "*.json"), ("所有文件", "*.*")),
+            )
+            if not source:
+                return
+            source_path = Path(source)
+        else:
+            source_path = Path(source_path)
         try:
             payload = json.loads(source_path.read_text(encoding="utf-8-sig"))
         except Exception as exc:

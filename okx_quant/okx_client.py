@@ -27,6 +27,7 @@ from okx_quant.candle_cache import (
     save_candle_cache,
 )
 from okx_quant.client_order_id import OKX_BROKER_TAG, new_custom_order_id
+from okx_quant.daily_filters import uses_best_parameter_v2_daily_ma50
 from okx_quant.models import Candle, Credentials, Instrument, OptionTickBand, OrderPlan, StrategyConfig, TriggerPriceType
 from okx_quant.okx_algo_ws import OkxAlgoWsConnection, OkxAlgoWsConnectionUnavailable
 from okx_quant.okx_candle_ws import CandleStreamKey, OkxCandleWsConnection, OkxCandleWsConnectionUnavailable
@@ -2463,6 +2464,11 @@ class OkxRestClient:
         if instrument.inst_type not in {"SWAP", "FUTURES"}:
             return plan_pos_side
         acct = self._get_account_config_cached(credentials, config)
+        if uses_best_parameter_v2_daily_ma50(config):
+            mode = (acct.position_mode or "").strip().lower() if acct is not None else ""
+            if mode != "long_short_mode":
+                raise OkxApiError("最佳参数第二版要求 OKX 双向持仓，无法确认账户模式，已阻止新开仓。")
+            return "long" if trade_side == "buy" else "short"
         if acct is None:
             # 请求 /account/config 失败时不猜 posSide，避免净持仓误传 long/short。
             return None

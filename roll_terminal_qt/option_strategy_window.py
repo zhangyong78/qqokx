@@ -375,7 +375,7 @@ class ChartSnapshot:
     source_counts: dict[str, int]
     payoff_snapshot: StrategyPayoffSnapshot | None
     latest_quotes: dict[str, OptionQuote]
-    latest_combo_value: Decimal
+    latest_combo_value: Decimal | None
     spot_usdt_price: Decimal | None
     spot_usdt_candles: tuple[Candle, ...]
     formula: str
@@ -386,6 +386,7 @@ class ChartSnapshot:
     volatility_candles: tuple[Candle, ...] = ()
     volatility_resolution_label: str = ""
     volatility_resolution_note: str = ""
+    combo_unavailable_reason: str = ""
 
 
 @dataclass(frozen=True)
@@ -1050,6 +1051,29 @@ class _LegQuoteThread(QThread):
                 self.error_raised.emit(self._request_id, str(exc))
 
 
+class _PayoffPositionsThread(QThread):
+    snapshot_ready = Signal(int, object)
+    error_raised = Signal(int, str)
+
+    def __init__(self, *, request_id: int, profile_name: str, client: OkxRestClient, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._request_id = request_id
+        self._profile_name = profile_name
+        self._client = client
+
+    def run(self) -> None:
+        try:
+            runtime = load_runtime(self._profile_name or None)
+            if runtime is None:
+                raise ValueError("当前账户运行环境不可用，无法读取持仓均价。")
+            positions = self._client.get_positions(runtime.credentials, environment=runtime.environment, inst_type="OPTION")
+            if not self.isInterruptionRequested():
+                self.snapshot_ready.emit(self._request_id, tuple(positions))
+        except Exception as exc:  # noqa: BLE001
+            if not self.isInterruptionRequested():
+                self.error_raised.emit(self._request_id, str(exc))
+
+
 class _ImportPositionsThread(QThread):
     snapshot_ready = Signal(int, object)
     error_raised = Signal(int, str)
@@ -1185,6 +1209,7 @@ class _ChartThread(QThread):
             current_underlying_price = self._current_underlying_price
             payoff_loaded_at = datetime.now()
             source_counts: dict[str, int] = {}
+            combo_source_errors: dict[str, str] = {}
 
             for leg in active_legs:
                 if self.isInterruptionRequested():
@@ -1193,18 +1218,32 @@ class _ChartThread(QThread):
                 ticker = self._client.get_ticker(leg.inst_id)
                 quote = _build_option_quote(instrument, ticker)
                 latest_quotes[leg.inst_id] = quote
-                if quote.reference_price is None:
-                    raise ValueError(f"{leg.inst_id} 当前缺少标记价 / 最新价，无法计算。")
-                if leg.premium is None:
-                    raise ValueError(f"{leg.inst_id} 缺少持仓价，无法生成组合浮盈亏 K 线。")
                 if current_underlying_price is None and quote.index_price is not None:
                     current_underlying_price = quote.index_price
-                resolved_leg = resolve_strategy_leg(leg, instrument)
+                if leg.premium is None and (self._mode != "all" or leg.leg_kind != "option"):
+                    raise ValueError(f"{leg.inst_id} 缺少组合 K 线使用的开仓价。")
+                if quote.reference_price is None and self._mode != "all":
+                    raise ValueError(f"{leg.inst_id} 当前缺少行情参考价，无法计算。")
+                # Keep payoff metadata available even when the saved baseline premium
+                # is absent; the selected payoff price mode supplies its own premium.
+                resolved_leg = resolve_strategy_leg(
+                    leg if leg.premium is not None else replace(leg, premium=Decimal("0")),
+                    instrument,
+                )
                 resolved_legs.append(resolved_leg)
-                if leg.leg_kind == "underlying" and str(instrument.inst_type or "").strip().upper() == "SPOT":
-                    raw_candles = self._client.get_candles_history(leg.inst_id, self._bar, limit=self._candle_limit)
-                else:
-                    raw_candles = self._client.get_mark_price_candles(leg.inst_id, self._bar, limit=self._candle_limit)
+                if leg.premium is None:
+                    combo_source_errors[leg.alias] = f"{leg.inst_id} 缺少组合 K 线使用的开仓价。"
+                    continue
+                try:
+                    if leg.leg_kind == "underlying" and str(instrument.inst_type or "").strip().upper() == "SPOT":
+                        raw_candles = self._client.get_candles_history(leg.inst_id, self._bar, limit=self._candle_limit)
+                    else:
+                        raw_candles = self._client.get_mark_price_candles(leg.inst_id, self._bar, limit=self._candle_limit)
+                except Exception as exc:  # noqa: BLE001
+                    if self._mode != "all":
+                        raise
+                    combo_source_errors[leg.alias] = f"{leg.inst_id} K 线读取失败：{exc}"
+                    continue
                 confirmed_candles = [item for item in raw_candles if item.confirmed]
                 source_counts[leg.alias] = len(confirmed_candles)
                 if leg.leg_kind == "underlying":
@@ -1228,32 +1267,40 @@ class _ChartThread(QThread):
                 current_underlying_price = spot_usdt_price
 
             resolved_by_alias = {item.alias: item for item in resolved_legs}
-            latest_values = {
-                leg.alias: (
-                    build_underlying_pnl_value(
-                        latest_quotes[leg.inst_id].reference_price or Decimal("0"),
-                        entry_price=leg.premium or Decimal("0"),
-                        contract_value=resolved_by_alias[leg.alias].contract_value,
-                        mode=resolved_by_alias[leg.alias].underlying_mode,
+            latest_values: dict[str, Decimal] = {}
+            for leg in active_legs:
+                reference = latest_quotes[leg.inst_id].reference_price
+                if leg.premium is None or reference is None:
+                    continue
+                resolved = resolved_by_alias[leg.alias]
+                if leg.leg_kind == "underlying":
+                    latest_values[leg.alias] = build_underlying_pnl_value(
+                        reference, entry_price=leg.premium, contract_value=resolved.contract_value, mode=resolved.underlying_mode,
                     )
-                    if leg.leg_kind == "underlying"
-                    else build_option_pnl_value(
-                        latest_quotes[leg.inst_id].reference_price or Decimal("0"),
-                        entry_price=leg.premium or Decimal("0"),
-                        contract_value=option_contract_value(self._instrument_map.get(leg.inst_id) or latest_quotes[leg.inst_id].instrument),
+                else:
+                    latest_values[leg.alias] = build_option_pnl_value(
+                        reference, entry_price=leg.premium, contract_value=resolved.contract_value,
                     )
+            aliases = set(resolved_by_alias)
+            formula = parse_linear_formula(self._formula, allowed_names=aliases)
+            combo_unavailable_reason = ""
+            try:
+                for alias in formula.coefficients:
+                    if alias in combo_source_errors:
+                        raise ValueError(combo_source_errors[alias])
+                combo_candles = build_composite_candles(
+                    self._formula,
+                    candles_by_alias,
+                    allowed_names=aliases,
                 )
-                for leg in active_legs
-            }
-            combo_candles = build_composite_candles(
-                self._formula,
-                candles_by_alias,
-                allowed_names=set(latest_values.keys()),
-            )
-            latest_combo_value = evaluate_linear_formula(
-                self._formula,
-                latest_values,
-                allowed_names=set(latest_values.keys()),
+            except ValueError as exc:
+                if self._mode != "all":
+                    raise
+                combo_candles = []
+                combo_unavailable_reason = str(exc)
+            latest_combo_value = (
+                evaluate_linear_formula(formula, latest_values)
+                if formula.coefficients.keys() <= latest_values.keys() else None
             )
 
             payoff_snapshot: StrategyPayoffSnapshot | None = None
@@ -1277,7 +1324,7 @@ class _ChartThread(QThread):
                                 leg,
                                 settlement_price=current_underlying_price,
                                 valuation_time=payoff_loaded_at,
-                                option_price=latest_quotes[leg.inst_id].reference_price,
+                                option_price=latest_quotes[leg.inst_id].reference_price or Decimal("0"),
                             )
                             or Decimal("0.6")
                         )
@@ -1315,6 +1362,7 @@ class _ChartThread(QThread):
                 volatility_candles=tuple(volatility_candles),
                 volatility_resolution_label=volatility_label,
                 volatility_resolution_note=volatility_note,
+                combo_unavailable_reason=combo_unavailable_reason,
             )
             self.snapshot_ready.emit(self._request_id, snapshot)
         except Exception as exc:  # noqa: BLE001
@@ -4523,6 +4571,11 @@ class OptionStrategyBigChartDialog(QDialog):
         self._payoff_display_ccy_combo.addItem("结算币", "结算币")
         self._payoff_display_ccy_combo.addItem("USDT", "USDT")
         payoff_toolbar.addWidget(self._payoff_display_ccy_combo)
+        payoff_toolbar.addWidget(QLabel("计价方式"))
+        self._payoff_pricing_combo = QComboBox()
+        for label, value in (("对手价", "opponent"), ("持仓均价", "position"), ("标记价", "mark")):
+            self._payoff_pricing_combo.addItem(label, value)
+        payoff_toolbar.addWidget(self._payoff_pricing_combo)
         self._payoff_recalc_button = QPushButton("重新计算")
         payoff_toolbar.addWidget(self._payoff_recalc_button)
         payoff_toolbar.addStretch(1)
@@ -4706,15 +4759,16 @@ class OptionStrategyBigChartDialog(QDialog):
         finally:
             del blockers
 
-    def sync_payoff_controls(self, *, time_value: int, volatility_value: int, display_ccy: str,
+    def sync_payoff_controls(self, *, time_value: int, volatility_value: int, display_ccy: str, pricing_mode: str,
                              valuation_label: str, volatility_label: str) -> None:
         """Mirror the main payoff simulation controls without feeding signals back."""
-        controls = (self._payoff_time_slider, self._payoff_vol_slider, self._payoff_display_ccy_combo)
+        controls = (self._payoff_time_slider, self._payoff_vol_slider, self._payoff_display_ccy_combo, self._payoff_pricing_combo)
         blockers = [QSignalBlocker(control) for control in controls]
         try:
             self._payoff_time_slider.setValue(time_value)
             self._payoff_vol_slider.setValue(volatility_value)
             self._payoff_display_ccy_combo.setCurrentText(display_ccy)
+            self._payoff_pricing_combo.setCurrentIndex(self._payoff_pricing_combo.findData(pricing_mode))
             self._payoff_sim_date_label.setText(valuation_label)
             self._payoff_vol_shift_label.setText(volatility_label)
         finally:
@@ -4762,6 +4816,11 @@ class OptionStrategyQtWindow(QMainWindow):
         self._latest_implied_volatility_by_alias: dict[str, Decimal] = {}
         self._latest_payoff_loaded_at: datetime | None = None
         self._latest_payoff_expiry_at: datetime | None = None
+        self._payoff_price_mode = "opponent"
+        self._payoff_position_prices: dict[tuple[str, str], Decimal] | None = None
+        self._payoff_position_request_id = 0
+        self._payoff_pricing_note = ""
+        self._payoff_used_prices: list[str] = []
         self._alias_counter = 0
         initial_runtime = load_runtime(profile_name or None)
         self._profile_name = str(
@@ -4904,6 +4963,12 @@ class OptionStrategyQtWindow(QMainWindow):
             return
         self._profile_name = target
         self._option_taker_fee_rate = _configured_option_taker_fee_rate(target)
+        if self._payoff_price_mode == "position" and self._latest_resolved_legs:
+            self._latest_payoff_snapshot = None
+            self._latest_expiry_payoff_snapshot = None
+            self._payoff_pricing_note = "正在按当前账户重新读取期权持仓均价…"
+            self._start_payoff_positions_request()
+            self._refresh_chart_display()
         self._chain_position_coin_text_by_inst_id.clear()
         if self._chain_rows:
             self._render_chain_rows()
@@ -5138,6 +5203,12 @@ class OptionStrategyQtWindow(QMainWindow):
         self._payoff_summary_label = QLabel("加入策略腿后，可生成到期盈亏图。")
         self._payoff_summary_label.setWordWrap(True)
         payoff_top.addWidget(self._payoff_summary_label, 1)
+        payoff_top.addWidget(QLabel("计价方式"))
+        self._payoff_pricing_combo = QComboBox()
+        for label, value in (("对手价", "opponent"), ("持仓均价", "position"), ("标记价", "mark")):
+            self._payoff_pricing_combo.addItem(label, value)
+        self._payoff_pricing_combo.currentIndexChanged.connect(self._on_payoff_pricing_changed)
+        payoff_top.addWidget(self._payoff_pricing_combo)
         payoff_top.addWidget(QLabel("图表币种"))
         self._display_ccy_combo = QComboBox()
         self._display_ccy_combo.addItem("结算币", "结算币")
@@ -6021,7 +6092,10 @@ class OptionStrategyQtWindow(QMainWindow):
     def _invalidate_strategy_charts(self, *, strategy_changed: bool = True) -> None:
         self._chart_request_id += 1
         self._overlay_chart_request_id += 1
-        keys = ["chart", "overlay"]
+        self._payoff_position_request_id += 1
+        self._payoff_pricing_note = ""
+        self._payoff_summary_label.setToolTip("")
+        keys = ["chart", "overlay", "payoff_positions"]
         if strategy_changed:
             self._leg_quotes_request_id += 1
             self._position_import_request_id += 1
@@ -6571,6 +6645,8 @@ class OptionStrategyQtWindow(QMainWindow):
         self._render_legs()
         self._refresh_strategy_summary()
         self._status_label.setText("策略腿报价已刷新。")
+        if self._payoff_price_mode != "position" and self._latest_resolved_legs:
+            self._refresh_payoff_simulation()
 
     def _start_import_positions(self, *, scope: str) -> None:
         if self._closing:
@@ -6696,6 +6772,16 @@ class OptionStrategyQtWindow(QMainWindow):
         candle_limit, formula = validated
         if self._chart_request_in_progress("all", candle_limit, formula):
             return
+        if self._payoff_price_mode == "position":
+            self._payoff_position_request_id += 1
+            position_worker = self._worker_threads.get("payoff_positions")
+            if position_worker is not None:
+                position_worker.requestInterruption()
+            self._payoff_position_prices = None
+            self._latest_payoff_snapshot = None
+            self._latest_expiry_payoff_snapshot = None
+            self._payoff_pricing_note = "正在刷新策略报价和当前账户持仓均价…"
+            self._refresh_chart_display()
         self._chart_request_id += 1
         request_id = self._chart_request_id
         self._status_label.setText("正在生成到期盈亏图和组合 K 线...")
@@ -6763,6 +6849,10 @@ class OptionStrategyQtWindow(QMainWindow):
         self._latest_combo_requested_limit = snapshot.requested_limit
         self._latest_combo_source_counts = dict(snapshot.source_counts)
         self._latest_combo_value = snapshot.latest_combo_value
+        if snapshot.combo_unavailable_reason:
+            combo_message = f"组合 K 线暂不可用：{snapshot.combo_unavailable_reason}"
+            self._combo_summary_label.setText(combo_message)
+            self._combo_chart.show_message(combo_message)
         self._latest_spot_usdt_price = snapshot.spot_usdt_price or snapshot.current_underlying_price
         self._latest_spot_usdt_candles = list(snapshot.spot_usdt_candles)
         self._latest_chart_formula = snapshot.formula
@@ -6787,7 +6877,13 @@ class OptionStrategyQtWindow(QMainWindow):
         self._refresh_leg_greeks()
         self._render_legs()
         self._refresh_strategy_summary()
-        if snapshot.payoff_snapshot is not None:
+        if snapshot.payoff_snapshot is not None and self._payoff_price_mode == "position":
+            self._latest_payoff_snapshot = None
+            self._latest_expiry_payoff_snapshot = None
+            self._payoff_pricing_note = "正在读取当前账户期权持仓均价…"
+            self._start_payoff_positions_request()
+            self._refresh_chart_display()
+        elif snapshot.payoff_snapshot is not None:
             self._refresh_payoff_simulation()
         self._refresh_chart_display(combo_only=snapshot.payoff_snapshot is None)
         self._status_label.setText("期权策略图表已更新。" if snapshot.payoff_snapshot is not None else "组合 K 线已更新。")
@@ -6799,6 +6895,9 @@ class OptionStrategyQtWindow(QMainWindow):
         if self._closing or request_id != self._chart_request_id:
             return
         self._status_label.setText("图表生成失败")
+        if self._payoff_pricing_note == "正在刷新策略报价和当前账户持仓均价…":
+            self._payoff_pricing_note = f"图表刷新失败：{message}"
+            self._refresh_chart_display()
         QMessageBox.critical(self, "图表生成失败", message)
 
     def _refresh_deribit_volatility_series(self, requested_limit: int) -> None:
@@ -6852,6 +6951,7 @@ class OptionStrategyQtWindow(QMainWindow):
             time_value=self._payoff_time_slider.value(),
             volatility_value=self._payoff_vol_slider.value(),
             display_ccy=str(self._display_ccy_combo.currentData() or self._display_ccy_combo.currentText() or "结算币"),
+            pricing_mode=self._payoff_price_mode,
             valuation_label=self._payoff_sim_date_label.text(),
             volatility_label=self._payoff_vol_shift_label.text(),
         )
@@ -6950,11 +7050,26 @@ class OptionStrategyQtWindow(QMainWindow):
         if not self._latest_resolved_legs or self._latest_payoff_loaded_at is None:
             self._update_payoff_simulation_labels()
             return
+        if self._payoff_price_mode == "position" and self._payoff_position_prices is None:
+            self._update_payoff_simulation_labels()
+            return
         valuation_time = self._current_payoff_valuation_time()
         if valuation_time is None:
             return
+        priced_legs, pricing_issue = self._resolved_legs_for_payoff()
+        self._payoff_pricing_note = pricing_issue
+        self._latest_expiry_payoff_snapshot = None
+        self._latest_payoff_snapshot = None
+        if pricing_issue:
+            self._update_payoff_simulation_labels()
+            self._refresh_chart_display()
+            return
+        self._latest_expiry_payoff_snapshot = build_payoff_snapshot(
+            priced_legs,
+            current_underlying_price=self._current_underlying_price,
+        )
         snapshot = build_simulated_payoff_snapshot(
-            self._latest_resolved_legs,
+            priced_legs,
             implied_volatility_by_alias=self._latest_implied_volatility_by_alias,
             valuation_time=valuation_time,
             volatility_shift=self._current_volatility_shift_decimal(),
@@ -6963,6 +7078,94 @@ class OptionStrategyQtWindow(QMainWindow):
         self._latest_payoff_snapshot = snapshot
         self._update_payoff_simulation_labels()
         self._refresh_chart_display()
+
+    @Slot(int)
+    def _on_payoff_pricing_changed(self, _index: int = -1) -> None:
+        self._payoff_price_mode = str(self._payoff_pricing_combo.currentData() or "opponent")
+        self._sync_big_chart_payoff_controls()
+        self._payoff_pricing_note = ""
+        if not self._latest_resolved_legs:
+            if any(leg.enabled for leg in self._legs):
+                self.refresh_charts()
+            return
+        if self._payoff_price_mode == "position":
+            self._payoff_pricing_note = "正在读取当前账户期权持仓均价…"
+            self._latest_payoff_snapshot = None
+            self._latest_expiry_payoff_snapshot = None
+            self._refresh_chart_display()
+            self._start_payoff_positions_request()
+        else:
+            self._refresh_payoff_simulation()
+
+    def _start_payoff_positions_request(self) -> None:
+        self._payoff_position_prices = None
+        self._payoff_position_request_id += 1
+        request_id = self._payoff_position_request_id
+        thread = _PayoffPositionsThread(request_id=request_id, profile_name=self._profile_name, client=self._client, parent=self)
+        thread.snapshot_ready.connect(self._apply_payoff_positions)
+        thread.error_raised.connect(self._show_payoff_positions_error)
+        self._start_thread("payoff_positions", thread)
+
+    @Slot(int, object)
+    def _apply_payoff_positions(self, request_id: int, positions: object) -> None:
+        if self._closing or request_id != self._payoff_position_request_id or self._payoff_price_mode != "position":
+            return
+        prices: dict[tuple[str, str], Decimal] = {}
+        ambiguous: set[tuple[str, str]] = set()
+        for position in positions if isinstance(positions, (tuple, list)) else ():
+            inst_id = str(getattr(position, "inst_id", "") or "").strip().upper()
+            if not inst_id or not position.position.is_finite() or position.position == 0:
+                continue
+            side, _ = _position_side_and_quantity(position)
+            key = (inst_id, side)
+            price = position.avg_price
+            if key in prices or price is None or not price.is_finite() or price <= 0:
+                ambiguous.add(key)
+            else:
+                prices[key] = price
+        for key in ambiguous:
+            prices.pop(key, None)
+        self._payoff_position_prices = prices
+        self._payoff_pricing_note = ""
+        if self._latest_resolved_legs:
+            self._refresh_payoff_simulation()
+        else:
+            self._refresh_chart_display()
+
+    @Slot(int, str)
+    def _show_payoff_positions_error(self, request_id: int, message: str) -> None:
+        if self._closing or request_id != self._payoff_position_request_id or self._payoff_price_mode != "position":
+            return
+        self._payoff_pricing_note = f"持仓均价读取失败：{message}"
+        self._refresh_chart_display()
+
+    def _resolved_legs_for_payoff(self) -> tuple[list[ResolvedStrategyLeg], str]:
+        priced: list[ResolvedStrategyLeg] = []
+        issues: list[str] = []
+        self._payoff_used_prices.clear()
+        position_prices = self._payoff_position_prices or {}
+        for leg in self._latest_resolved_legs:
+            if leg.leg_kind != "option":
+                priced.append(leg)
+                continue
+            quote = self._quotes_by_inst_id.get(leg.inst_id)
+            side = "买入" if leg.side == "buy" else "卖出"
+            if self._payoff_price_mode == "position":
+                price = position_prices.get((leg.inst_id.upper(), leg.side))
+                missing_reason = "当前账户没有唯一有效的同向持仓均价"
+            elif self._payoff_price_mode == "mark":
+                price = quote.mark_price if quote is not None else None
+                missing_reason = "缺少有效标记价"
+            else:
+                book_side = "卖一" if leg.side == "buy" else "买一"
+                price = None if quote is None else (quote.ask_price if leg.side == "buy" else quote.bid_price)
+                missing_reason = f"缺少有效{book_side}报价"
+            if price is None or not price.is_finite() or price <= 0:
+                issues.append(f"{leg.alias} {leg.inst_id}（{side}）：{missing_reason}")
+                continue
+            self._payoff_used_prices.append(f"{leg.alias} {leg.inst_id}（{side}） {format_decimal(price)}")
+            priced.append(replace(leg, premium=price))
+        return priced, "\n".join(issues)
 
     @Slot()
     def _refresh_chart_display(self, combo_only: bool = False) -> None:
@@ -6978,7 +7181,15 @@ class OptionStrategyQtWindow(QMainWindow):
             valuation_time = self._current_payoff_valuation_time()
             valuation_text = valuation_time.strftime("%Y-%m-%d") if valuation_time is not None else "-"
             compare_text = " | 叠加到期盈亏对比" if reference_snapshot is not None else ""
+            source_label = {
+                "opponent": "对手价（买入取卖一，卖出取买一；按盘口一档估算）",
+                "position": f"持仓均价（账户 {self._profile_name}）",
+                "mark": "标记价",
+            }[self._payoff_price_mode]
+            source_note = f"计价来源：{source_label}"
+            prices_line = "采用价格：" + " | ".join(self._payoff_used_prices) + "\n" if self._payoff_used_prices else ""
             self._payoff_summary_label.setText(
+                f"{source_note}\n{prices_line}"
                 f"{underlying_text} | 单位 {payoff_ccy} | 估值日 {valuation_text} | 波动率平移 {_format_signed_percent(self._current_volatility_shift_decimal() * Decimal('100'))}\n"
                 f"净权利金 {_format_compact_number(payoff_snapshot.net_premium)} {payoff_ccy} | 盈亏平衡点 {break_even_text}{compare_text}\n"
                 f"图示标的价格范围 {_format_compact_number(payoff_snapshot.price_lower)}–{_format_compact_number(payoff_snapshot.price_upper)} USD"
@@ -6992,6 +7203,14 @@ class OptionStrategyQtWindow(QMainWindow):
                 mode_label=mode_label,
                 reference_snapshot=reference_snapshot,
             )
+            detail_note = "\n采用价格：\n" + "\n".join(self._payoff_used_prices) if self._payoff_used_prices else ""
+            self._payoff_summary_label.setToolTip(source_note + detail_note)
+        elif not combo_only and self._payoff_pricing_note:
+            self._latest_payoff_snapshot = None
+            self._latest_expiry_payoff_snapshot = None
+            self._payoff_chart.show_message(self._payoff_pricing_note)
+            self._payoff_summary_label.setText(self._payoff_pricing_note)
+            self._payoff_summary_label.setToolTip(self._payoff_pricing_note)
         if self._latest_combo_candles:
             combo_candles, combo_ccy, converted = self._combo_candles_for_display(self._latest_combo_candles)
             latest_candle = combo_candles[-1] if combo_candles else None
@@ -7281,6 +7500,7 @@ class OptionStrategyQtWindow(QMainWindow):
             self._big_dialog._payoff_time_slider.valueChanged.connect(self._payoff_time_slider.setValue)
             self._big_dialog._payoff_vol_slider.valueChanged.connect(self._payoff_vol_slider.setValue)
             self._big_dialog._payoff_display_ccy_combo.currentTextChanged.connect(self._set_payoff_display_currency_from_big_chart)
+            self._big_dialog._payoff_pricing_combo.currentIndexChanged.connect(self._payoff_pricing_combo.setCurrentIndex)
             self._big_dialog._payoff_recalc_button.clicked.connect(self.refresh_charts)
             self._big_dialog._combo_bar_combo.currentTextChanged.connect(self._set_combo_bar_from_big_chart)
             self._big_dialog._combo_candle_limit_edit.textChanged.connect(self._set_combo_candle_limit_from_big_chart)
@@ -7316,6 +7536,7 @@ class OptionStrategyQtWindow(QMainWindow):
         self._sync_big_chart_combo_controls()
         self._sync_big_chart_payoff_controls()
         dialog._payoff_note.setText(self._payoff_summary_label.text())
+        dialog._payoff_note.setToolTip(self._payoff_summary_label.toolTip())
         dialog._combo_note.setText(self._combo_summary_label.text())
         if self._latest_payoff_snapshot is not None:
             mode_label = self._payoff_chart_mode_label()

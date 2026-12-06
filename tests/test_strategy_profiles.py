@@ -19,6 +19,7 @@ from okx_quant.strategy_profiles import (
     read_strategy_bundle,
     write_strategy_bundle,
 )
+from okx_quant.ui_shell import _deserialize_strategy_config_snapshot
 
 
 def _candle(ts: int, open_: str, close: str) -> Candle:
@@ -28,6 +29,52 @@ def _candle(ts: int, open_: str, close: str) -> Candle:
 
 
 class StrategyProfilesTest(TestCase):
+    def test_packaged_best_bundle_v2_is_frozen_v1_with_requested_overrides(self) -> None:
+        package_dir = Path(__file__).resolve().parents[1] / "okx_quant" / "data"
+        v1 = read_strategy_bundle(package_dir / "best_parameter_bundle_v1.json")
+        v2 = read_strategy_bundle(package_dir / "best_parameter_bundle_v2.json")
+        self.assertEqual(len(v1.profiles), 8)
+        self.assertEqual(len(v2.profiles), 8)
+        self.assertEqual(v2.bundle_version, 2)
+        self.assertFalse(v2.auto_start_on_import)
+        for source, updated in zip(v1.profiles, v2.profiles):
+            config = updated.config_snapshot
+            self.assertEqual(config["risk_amount"], "5")
+            self.assertEqual(config["order_size"], "0")
+            self.assertEqual(config["position_mode"], "long_short")
+            self.assertTrue(config["daily_filter_enabled"])
+            self.assertEqual(config["daily_filter_inst_id"], updated.symbol)
+            self.assertEqual(config["daily_filter_bar"], "1D")
+            self.assertEqual(config["daily_filter_boundary"], "bjt_00")
+            self.assertEqual(config["daily_filter_mode"], "close_vs_ma")
+            self.assertEqual(config["daily_filter_scope"], "both")
+            self.assertEqual(config["daily_filter_ma_type"], "ma")
+            self.assertEqual(config["daily_filter_period"], 50)
+            restored = _deserialize_strategy_config_snapshot(config)
+            self.assertIsNotNone(restored)
+            assert restored is not None
+            self.assertEqual(restored.risk_amount, Decimal("5"))
+            self.assertEqual(restored.position_mode, "long_short")
+            self.assertTrue(restored.daily_filter_enabled)
+            self.assertEqual(restored.resolved_daily_filter_inst_id(), updated.symbol)
+            self.assertEqual(restored.resolved_daily_filter_bar(), "1D")
+            self.assertEqual(restored.daily_filter_boundary, "bjt_00")
+            self.assertEqual(restored.daily_filter_mode, "close_vs_ma")
+            self.assertEqual(restored.daily_filter_scope, "both")
+            self.assertEqual(restored.daily_filter_ma_type, "ma")
+            self.assertEqual(restored.daily_filter_period, 50)
+            self.assertEqual(
+                [(rule.trigger_r, rule.action, rule.lock_r) for rule in restored.resolved_dynamic_protection_rules()],
+                [(rule["trigger_r"], rule["action"], rule.get("lock_r")) for rule in config["dynamic_protection_rules"]],
+            )
+            changed = {"risk_amount", "order_size", "daily_filter_enabled", "daily_filter_inst_id",
+                       "daily_filter_bar", "daily_filter_boundary", "daily_filter_mode",
+                       "daily_filter_scope", "daily_filter_ma_type", "daily_filter_period", "position_mode"}
+            self.assertEqual(
+                {key: value for key, value in source.config_snapshot.items() if key not in changed},
+                {key: value for key, value in config.items() if key not in changed},
+            )
+
     def test_aggregate_candles_to_daily_boundary_supports_bjt_00_and_bjt_08(self) -> None:
         hourly = [_candle(index * 3_600_000, "100", str(100 + index)) for index in range(30)]
 

@@ -10,8 +10,10 @@ from typing import Callable, Literal, TypeVar
 
 from okx_quant.daily_filters import (
     aggregate_candles_to_daily_boundary,
+    build_confirmed_bjt_ma50_bias,
     build_daily_close_vs_ma_bias,
     build_daily_weak_day_flags,
+    uses_best_parameter_v2_daily_ma50,
 )
 from okx_quant.indicators import atr, ema, moving_average
 from okx_quant.market_data_hub import MarketDataHub
@@ -768,6 +770,8 @@ class StrategyEngine:
         inst_id = config.resolved_daily_filter_inst_id()
         boundary = str(config.daily_filter_boundary or "exchange").strip().lower()
         period = max(int(config.daily_filter_period), 1)
+        if uses_best_parameter_v2_daily_ma50(config):
+            return self._get_candles_with_retry(inst_id, "1D", limit=55)
         daily_lookback = max(recommended_indicator_lookback(period), period + 5)
         if boundary == "exchange":
             candles = self._get_candles_with_retry(
@@ -792,6 +796,51 @@ class StrategyEngine:
             boundary=boundary,
         )
         return daily_candles
+
+    def _require_reapai_ma50_v2_hedge_mode(
+        self,
+        credentials: Credentials,
+        config: StrategyConfig,
+        trade_instrument: Instrument,
+    ) -> None:
+        if not uses_best_parameter_v2_daily_ma50(config):
+            return
+        if config.position_mode != "long_short":
+            raise RuntimeError("MA50 v2 拒绝开仓：策略持仓模式必须设为 long_short。")
+        if trade_instrument.inst_type not in {"SWAP", "FUTURES"}:
+            raise RuntimeError("MA50 v2 当前只允许在双向持仓模式的永续或交割合约开仓。")
+        get_account_config_cached = getattr(self._client, "_get_account_config_cached", None)
+        if not callable(get_account_config_cached):
+            raise RuntimeError("MA50 v2 拒绝开仓：无法验证 OKX 实际持仓模式。")
+        try:
+            account_config = get_account_config_cached(credentials, config)
+        except Exception as exc:
+            raise RuntimeError("MA50 v2 拒绝开仓：读取 OKX 实际持仓模式失败。") from exc
+        account_mode = str(getattr(account_config, "position_mode", "") or "").strip().lower()
+        if account_mode != "long_short_mode":
+            raise RuntimeError(
+                "MA50 v2 拒绝开仓：OKX 实际持仓模式未验证为 long_short_mode "
+                f"（当前={account_mode or '未知'}）。请在 OKX 手动设置，不会自动切换账户模式。"
+            )
+
+    def _reapai_ma50_v2_entry_block_reason(
+        self,
+        entry_candles: list,
+        config: StrategyConfig,
+        signal: Literal["long", "short"],
+    ) -> str | None:
+        if not uses_best_parameter_v2_daily_ma50(config):
+            return None
+        decision = SignalDecision(
+            signal=signal,
+            reason="MA50 v2 下单前日线门控复核",
+            candle_ts=int(entry_candles[-1].ts) if entry_candles else None,
+            entry_reference=None,
+            atr_value=None,
+            ema_value=None,
+        )
+        filtered = self._apply_live_daily_filter_to_decision(entry_candles, config, decision)
+        return filtered.reason if filtered.signal is None else None
 
     def _expand_daily_filter_bias_scope(self, base_bias: list[str], scope: str) -> list[str]:
         normalized_scope = str(scope or "both").strip().lower()
@@ -818,6 +867,11 @@ class StrategyEngine:
         daily_candles = self._load_daily_filter_confirmed_candles(config, entry_candles)
         if not daily_candles:
             return ["neutral"] * len(entry_candles)
+        if uses_best_parameter_v2_daily_ma50(config):
+            decision_timestamps = [int(candle.ts) + _HOUR_MS for candle in entry_candles]
+            # A delayed hourly update must still respect the current day's gate.
+            decision_timestamps[-1] = max(decision_timestamps[-1], int(time.time() * 1000))
+            return build_confirmed_bjt_ma50_bias(decision_timestamps, daily_candles)
         if mode == "weak_day":
             weak_day_flags = build_daily_weak_day_flags(entry_candles, daily_candles)
             base_bias = ["short" if is_weak else "long" for is_weak in weak_day_flags]
@@ -912,7 +966,19 @@ class StrategyEngine:
     ) -> SignalDecision:
         if not config.uses_daily_filter() or decision.signal is None:
             return decision
-        bias = self._build_live_daily_direction_filter_bias(entry_candles, config)
+        try:
+            bias = self._build_live_daily_direction_filter_bias(entry_candles, config)
+        except Exception as exc:
+            if not uses_best_parameter_v2_daily_ma50(config):
+                raise
+            return replace(
+                decision,
+                signal=None,
+                reason=(
+                    f"{decision.reason} | 日线过滤数据不可用，禁止新开仓并等待重试"
+                    f"（{config.daily_filter_summary()} | {exc.__class__.__name__}）"
+                ),
+            )
         latest_bias = bias[-1] if bias else "neutral"
         if self._daily_filter_allows_signal(latest_bias, decision.signal):
             return decision
@@ -1348,6 +1414,19 @@ class StrategyEngine:
                     self._logger(stop_crossed_message)
                 self._stop_event.wait(_idle_signal_wait_seconds(config.bar, config.poll_seconds))
                 continue
+            entry_gate_block_reason = self._reapai_ma50_v2_entry_block_reason(
+                confirmed,
+                config,
+                decision.signal,
+            )
+            if entry_gate_block_reason:
+                idle_signal_candle_ts = newest_ts
+                self._logger(
+                    f"{_fmt_ts(decision.candle_ts)} | MA50 v2 下单前复核阻止新挂单 | "
+                    f"{entry_gate_block_reason}"
+                )
+                self._stop_event.wait(_idle_signal_wait_seconds(config.bar, config.poll_seconds))
+                continue
             self._logger(
                 f"{_fmt_ts(plan.candle_ts)} | 准备挂单 | 方向={plan.signal.upper()} | "
                 f"第{current_wave_index}波 | 本波第{entries_in_current_wave + 1}次委托 | "
@@ -1358,6 +1437,7 @@ class StrategyEngine:
             submission = self._submit_dynamic_limit_entry_order(
                 credentials,
                 config,
+                trade_instrument=instrument,
                 plan=plan,
                 dynamic_stop_only=dynamic_stop_only,
                 trader_virtual_stop_loss_enabled=trader_virtual_stop_loss_enabled,
@@ -1601,7 +1681,22 @@ class StrategyEngine:
                 continue
 
             newest_candle_ts = confirmed[-1].ts
-            candle_changed = newest_candle_ts != last_candle_ts
+            daily_gate_blocked = False
+            if uses_best_parameter_v2_daily_ma50(config):
+                gate_decision = self._apply_live_daily_filter_to_decision(
+                    confirmed,
+                    config,
+                    SignalDecision(
+                        signal=active_order.signal,
+                        reason="恢复挂单日线门控复核",
+                        candle_ts=newest_candle_ts,
+                        entry_reference=active_order.entry_reference,
+                        atr_value=None,
+                        ema_value=None,
+                    ),
+                )
+                daily_gate_blocked = gate_decision.signal is None
+            candle_changed = newest_candle_ts != last_candle_ts or daily_gate_blocked
             if candle_changed:
                 cancel_result = self._cancel_active_order(credentials, config, active_order, newest_candle_ts)
                 if cancel_result.action == "pending":
@@ -1659,6 +1754,19 @@ class StrategyEngine:
                     continue
                 if decision.entry_reference is None or decision.atr_value is None or decision.candle_ts is None:
                     raise RuntimeError("策略返回的数据不完整，无法生成挂单计划")
+                entry_gate_block_reason = self._reapai_ma50_v2_entry_block_reason(
+                    confirmed,
+                    config,
+                    decision.signal,
+                )
+                if entry_gate_block_reason:
+                    idle_signal_candle_ts = newest_candle_ts
+                    self._logger(
+                        f"{_fmt_ts(decision.candle_ts)} | MA50 v2 下单前复核阻止恢复挂单 | "
+                        f"{entry_gate_block_reason}"
+                    )
+                    self._stop_event.wait(_idle_signal_wait_seconds(config.bar, config.poll_seconds))
+                    continue
                 plan = build_order_plan(
                     instrument=instrument,
                     config=config,
@@ -1673,6 +1781,7 @@ class StrategyEngine:
                 submission = self._submit_dynamic_limit_entry_order(
                     credentials,
                     config,
+                    trade_instrument=instrument,
                     plan=plan,
                     dynamic_stop_only=dynamic_stop_only,
                     trader_virtual_stop_loss_enabled=bool(config.trader_virtual_stop_loss),
@@ -2205,6 +2314,19 @@ class StrategyEngine:
             if startup_gate_message:
                 self._logger(startup_gate_message)
             if should_skip_startup_signal:
+                self._stop_event.wait(config.poll_seconds)
+                continue
+
+            entry_gate_block_reason = self._reapai_ma50_v2_entry_block_reason(
+                confirmed,
+                config,
+                decision.signal,
+            )
+            if entry_gate_block_reason:
+                self._logger(
+                    f"{_fmt_ts(decision.candle_ts)} | MA50 v2 下单前复核阻止开空 | "
+                    f"{entry_gate_block_reason}"
+                )
                 self._stop_event.wait(config.poll_seconds)
                 continue
 
@@ -2781,6 +2903,17 @@ class StrategyEngine:
                 f"{_fmt_ts(active_trigger.candle_ts)} | 信号标的已触发动态开仓条件 | 当前价={format_decimal(current_signal_price)} | "
                 f"目标价={format_decimal(active_trigger.entry_reference)}"
             )
+            gate_block_reason = self._reapai_ma50_v2_entry_block_reason(
+                confirmed,
+                config,
+                active_trigger.signal,
+            )
+            if gate_block_reason:
+                self._logger(f"{_fmt_ts(active_trigger.candle_ts)} | MA50 v2 已取消待开仓触发 | {gate_block_reason}")
+                active_trigger = None
+                idle_signal_candle_ts = newest_ts
+                self._stop_event.wait(config.poll_seconds)
+                continue
             try:
                 position = self._open_local_position(
                     credentials,
@@ -3809,6 +3942,7 @@ class StrategyEngine:
         signal_candle_high: Decimal | None,
         signal_candle_low: Decimal | None,
     ) -> FilledPosition:
+        self._require_reapai_ma50_v2_hedge_mode(credentials, config, trade_instrument)
         trade_side = resolve_entry_side(signal, config.entry_side_mode)
         pos_side = resolve_open_pos_side(config, trade_side)
         price_for_size = self._estimate_trade_entry_price_with_retry(trade_instrument, trade_side)
@@ -6555,10 +6689,12 @@ class StrategyEngine:
         credentials: Credentials,
         config: StrategyConfig,
         *,
+        trade_instrument: Instrument,
         plan: OrderPlan,
         dynamic_stop_only: bool,
         trader_virtual_stop_loss_enabled: bool,
     ) -> tuple[str, OkxOrderResult, str | None] | None:
+        self._require_reapai_ma50_v2_hedge_mode(credentials, config, trade_instrument)
         cl_ord_id = self._next_client_order_id(role="entry")
         stop_loss_algo_cl_ord_id = (
             self._next_client_order_id(role="slg")

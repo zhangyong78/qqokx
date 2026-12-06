@@ -74,10 +74,11 @@ def build_package(version: str) -> tuple[Path, Path]:
         if source.exists():
             shutil.copy2(source, stage_dir / file_name)
 
-    relay_guide = project_root / "docs" / "market_relay.md"
-    if relay_guide.exists():
-        (stage_dir / "docs").mkdir(exist_ok=True)
-        shutil.copy2(relay_guide, stage_dir / "docs" / relay_guide.name)
+    (stage_dir / "docs").mkdir(exist_ok=True)
+    for guide in ("market_relay.md", "best_parameter_bundle_v2.md"):
+        source = project_root / "docs" / guide
+        if source.exists():
+            shutil.copy2(source, stage_dir / "docs" / guide)
 
     shutil.copytree(
         project_root / "okx_quant",
@@ -258,6 +259,7 @@ def build_package(version: str) -> tuple[Path, Path]:
             "- If the old session has no usable continuity state, recovery is conservative and will not chase an old signal\n"
             "- In that fallback case, after confirming the position is flat and no entry order remains, stop and start the strategy manually with current-wave chase enabled\n"
             "- Upgrade active strategies gracefully; avoid closing the console window while strategies are running\n"
+            "- Best parameter bundle v2 notes: docs/best_parameter_bundle_v2.md (also in the workbench System menu)\n"
         ),
     )
 

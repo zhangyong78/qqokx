@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 
 from okx_quant.indicators import moving_average
-from okx_quant.models import Candle, DailyFilterBoundary, MovingAverageType
+from okx_quant.models import Candle, DailyFilterBoundary, MovingAverageType, StrategyConfig
 from okx_quant.timeframe import closed_candle_available_timestamps
 
 
@@ -16,6 +16,54 @@ _BOUNDARY_OFFSET_MS: dict[DailyFilterBoundary, int] = {
     "bjt_08": 0,
     "bjt_00": 16 * HOUR_MS,
 }
+_BJT_00_ANCHOR_MS = _BOUNDARY_OFFSET_MS["bjt_00"]
+
+
+def uses_best_parameter_v2_daily_ma50(config: StrategyConfig) -> bool:
+    """Identify only the V2 one-hour MA50 gate profiles."""
+    return bool(
+        config.uses_daily_filter()
+        and str(config.bar or "").strip().upper() == "1H"
+        and str(config.daily_filter_boundary or "").strip().lower() == "bjt_00"
+        and str(config.daily_filter_mode or "").strip().lower() == "close_vs_ma"
+        and str(config.daily_filter_scope or "").strip().lower() == "both"
+        and str(config.daily_filter_ma_type or "").strip().lower() == "ma"
+        and int(config.daily_filter_period) == 50
+        and config.strategy_id in {"ema_dynamic_order_long", "ema55_slope_short"}
+    )
+
+
+def build_confirmed_bjt_ma50_bias(decision_ts: int | list[int], daily_candles: list[Candle]) -> str | list[str]:
+    """Return as-of BJT-midnight SMA50 bias, requiring 50 contiguous confirmed days."""
+    ordered = sorted((c for c in daily_candles if c.confirmed), key=lambda c: int(c.ts))
+    day_by_ts = {int(c.ts): c for c in ordered}
+    sums: dict[int, Decimal] = {}
+    rolling_sum = Decimal("0")
+    for index, candle in enumerate(ordered):
+        rolling_sum += candle.close
+        if index >= 50:
+            rolling_sum -= ordered[index - 50].close
+        if index >= 49:
+            window = ordered[index - 49:index + 1]
+            if all(int(b.ts) - int(a.ts) == DAY_MS for a, b in zip(window, window[1:])):
+                sums[int(candle.ts)] = rolling_sum
+
+    def bias_at(timestamp: int) -> str:
+        latest_required_ts = ((timestamp - _BJT_00_ANCHOR_MS) // DAY_MS) * DAY_MS + _BJT_00_ANCHOR_MS - DAY_MS
+        candle = day_by_ts.get(latest_required_ts)
+        total = sums.get(latest_required_ts)
+        if candle is None or total is None:
+            return "neutral"
+        average = total / Decimal(50)
+        if candle.close > average:
+            return "long"
+        if candle.close < average:
+            return "short"
+        return "neutral"
+
+    if isinstance(decision_ts, int):
+        return bias_at(decision_ts)
+    return [bias_at(int(timestamp)) for timestamp in decision_ts]
 
 
 @dataclass(frozen=True)

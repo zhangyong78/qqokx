@@ -6232,9 +6232,12 @@ class BacktestWindow:
         self._refresh_profile_summary_text()
 
     def import_backtest_profile_bundle(self) -> None:
+        bundled_profiles_dir = Path(__file__).resolve().parent / "data"
         source = filedialog.askopenfilename(
             parent=self.window,
             title="导入 Backtest Profile / Bundle",
+            initialdir=str(bundled_profiles_dir if bundled_profiles_dir.exists() else Path.cwd()),
+            initialfile="best_parameter_bundle_v2.json",
             filetypes=(("JSON 文件", "*.json"), ("所有文件", "*.*")),
         )
         if not source:

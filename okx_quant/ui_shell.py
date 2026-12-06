@@ -541,6 +541,7 @@ def _build_upgrade_confirmation_message(
             "等待信号策略的升级规则：升级后会继续等待下一次新信号，并按正常逻辑执行。",
             "升级或重启期间错过的旧信号不会补追，避免接入已经确认的老信号。",
             "如果运行模式是 signal_only，升级后只恢复信号观察/通知，不会下单。",
+            "最佳参数第二版：四币八策略每笔计划风险 5U，日线 MA50 控制新开仓。已保存的策略按原快照恢复。",
         ]
     )
     lines.extend(["", "现在开始程序升级吗？"])
@@ -554,6 +555,7 @@ def _upgrade_launch_settings_help_text() -> str:
             "• 升级前处于‘等待信号’且没有持仓/挂单的策略，升级后会自动恢复监听；下一次新信号正常执行。",
             "• 升级或重启期间错过的旧信号不会补追。",
             "• signal_only 只恢复信号观察/通知，不会下单。选择‘升级完成后不启动’时，需要手动启动新版本。",
+            "• 系统 → 升级说明：最佳参数第二版，可查看设置、回测结果及切换方式。",
         ]
     )
 
@@ -4394,6 +4396,7 @@ class QuantApp(UiPositionsMixin, UiProtectionMixin, UiBacktestEntryMixin, UiStra
         system_menu = Menu(menu_bar, tearoff=False)
         system_menu.add_command(label=f"版本信息 (v{APP_VERSION})", command=self.show_version_info)
         system_menu.add_command(label="程序升级", command=self.upgrade_program)
+        system_menu.add_command(label="升级说明：最佳参数第二版", command=self.show_best_parameter_v2_notes)
         system_menu.add_command(label=run_logs_menu_label, command=self._open_run_logs_directory)
         system_menu.add_separator()
         system_menu.add_command(label="退出", command=self._on_close)
@@ -4403,6 +4406,27 @@ class QuantApp(UiPositionsMixin, UiProtectionMixin, UiBacktestEntryMixin, UiStra
 
     def show_version_info(self) -> None:
         messagebox.showinfo("版本信息", build_version_info_text(), parent=self.root)
+
+    def show_best_parameter_v2_notes(self) -> None:
+        path = Path(__file__).resolve().parent.parent / "docs" / "best_parameter_bundle_v2.md"
+        try:
+            content = path.read_text(encoding="utf-8")
+        except OSError as exc:
+            messagebox.showerror("升级说明", f"无法读取最佳参数第二版说明：{exc}", parent=self.root)
+            return
+        window = Toplevel(self.root)
+        window.title("升级说明：最佳参数第二版")
+        window.transient(self.root)
+        window.geometry("800x600")
+        window.columnconfigure(0, weight=1)
+        window.rowconfigure(0, weight=1)
+        notes = Text(window, wrap="word", padx=14, pady=10)
+        scrollbar = ttk.Scrollbar(window, orient="vertical", command=notes.yview)
+        notes.configure(yscrollcommand=scrollbar.set)
+        notes.grid(row=0, column=0, sticky="nsew")
+        scrollbar.grid(row=0, column=1, sticky="ns")
+        notes.insert("1.0", content)
+        notes.configure(state="disabled")
 
     def _save_upgrade_launch_settings(self, *, mode: str, custom_launch_path: str) -> None:
         self._upgrade_launch_mode_setting = UpgradeLaunchManager.normalize_mode(mode)
@@ -5676,6 +5700,13 @@ class QuantApp(UiPositionsMixin, UiProtectionMixin, UiBacktestEntryMixin, UiStra
         ttk.Button(book_group, text="导入最佳参数组合包", command=self.import_strategy_template_bundle).grid(
             row=0, column=3, padx=(8, 0)
         )
+        ttk.Button(
+            book_group,
+            text="最佳参数第二版（5U）",
+            command=lambda: self.import_strategy_template_bundle(
+                Path(__file__).resolve().parent / "data" / "best_parameter_bundle_v2.json"
+            ),
+        ).grid(row=0, column=4, padx=(8, 0))
 
         utility_group = ttk.LabelFrame(control_row, text="清理与模式", padding=(8, 6))
         utility_group.grid(row=0, column=3, sticky="w", padx=(10, 0))

@@ -910,7 +910,7 @@
       const result=await native('previewLimitOrder',request);
       if (revision !== credentialsRevision || !$('review').open) return;
       preview={...request,...result, riskUsdt:request.riskUsdt, requestedRiskUsdt:request.riskUsdt};
-      addReview([['实盘账号',result.accountName || activeAccountName],['合约',request.instId],['方向 / 模式',(request.side==='buy'?'买入开多':'卖出开空')+' / '+(request.tdMode==='cross'?'全仓':'逐仓')],['委托入场',request.px],['止损 / 止盈',request.slTriggerPx+' / '+request.tpTriggerPx],['委托数量',result.sz+' 张'],['价差风险',result.riskUsdt+' USDT']]);
+      addReview([['实盘账号',result.accountName || activeAccountName],['合约',request.instId],['方向 / 模式',(request.side==='buy'?'买入开多':'卖出开空')+' / '+(request.tdMode==='cross'?'全仓':'逐仓')],['委托入场',request.px],['止损 / 止盈',request.slTriggerPx+' / '+request.tpTriggerPx],['委托数量',result.coinQty+' '+result.coinCcy+' ('+result.sz+' 张)'],['止损价差',result.riskDistance+' USDT'],['价差风险',result.riskUsdt+' USDT']]);
       $('reviewStatus').textContent='固定止盈止损以最新价触发。价差风险未计手续费和滑点。'; $('confirm').disabled=false;
     }catch(e){if (revision === credentialsRevision) $('reviewStatus').textContent=e.message;}
     finally{if (revision === credentialsRevision) {busyPreview=false;renderPlan();}}

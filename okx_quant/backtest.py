@@ -10,8 +10,10 @@ from okx_quant.candle_cache import load_candle_cache, load_candle_cache_range
 from okx_quant.engine import build_protection_plan, determine_order_size
 from okx_quant.daily_filters import (
     aggregate_candles_to_daily_boundary,
+    build_confirmed_bjt_ma50_bias,
     build_daily_close_vs_ma_bias,
     build_daily_weak_day_flags,
+    uses_best_parameter_v2_daily_ma50,
 )
 from okx_quant.indicators import atr, ema, linear_regression_slope, moving_average
 from okx_quant.models import (
@@ -802,6 +804,34 @@ def _load_daily_filter_candles(
     end_ts = entry_candles[-1].ts
     boundary = str(config.daily_filter_boundary or "exchange").strip().lower()
     filter_inst_id = config.resolved_daily_filter_inst_id()
+    if uses_best_parameter_v2_daily_ma50(config):
+        native_daily = _load_backtest_candles(
+            client,
+            filter_inst_id,
+            "1D",
+            0,
+            start_ts=start_ts,
+            end_ts=end_ts,
+            preload_count=55,
+            local_only=local_only,
+        )
+        hourly_by_ts = {
+            c.ts: c for c in entry_candles if c.confirmed and c.ts % HOUR_MS == 0
+        } if filter_inst_id == config.inst_id else {}
+        aggregated, audits = aggregate_candles_to_daily_boundary(
+            list(hourly_by_ts.values()), boundary="bjt_00"
+        )
+        complete_hourly_days = {
+            int(candle.ts): candle
+            for candle, audit in zip(aggregated, audits)
+            if audit.is_full_24h
+            and audit.last_hour_ts - audit.first_hour_ts == 23 * HOUR_MS
+            and candle.confirmed
+        }
+        merged = {int(c.ts): c for c in native_daily if c.confirmed}
+        for ts, candle in complete_hourly_days.items():
+            merged.setdefault(ts, candle)
+        return [merged[ts] for ts in sorted(merged)]
     if boundary == "exchange":
         return _load_backtest_candles(
             client,
@@ -824,7 +854,7 @@ def _load_daily_filter_candles(
             end_ts=end_ts,
             local_only=local_only,
         )
-    aggregated, _ = aggregate_candles_to_daily_boundary(hourly_candles, boundary=boundary)
+    aggregated, _audits = aggregate_candles_to_daily_boundary(hourly_candles, boundary=boundary)
     return aggregated
 
 
@@ -853,6 +883,9 @@ def _build_daily_direction_filter_bias(
     mode = str(config.daily_filter_mode or "disabled").strip().lower()
     if not daily_candles or mode == "disabled":
         return ["neutral"] * len(entry_candles)
+    if uses_best_parameter_v2_daily_ma50(config):
+        decision_timestamps = [candle.ts + HOUR_MS for candle in entry_candles]
+        return build_confirmed_bjt_ma50_bias(decision_timestamps, daily_candles)
     if mode == "weak_day":
         weak_day_flags = build_daily_weak_day_flags(entry_candles, daily_candles)
         base_bias = ["short" if is_weak else "long" for is_weak in weak_day_flags]
@@ -4385,7 +4418,12 @@ def _run_dynamic_backtest(
                 closed_round_this_candle = True
 
         if active_plan is not None and open_position is None:
-            filled_position = _try_fill_dynamic_order(
+            # Use only the direction state known before this potential fill candle.
+            if uses_best_parameter_v2_daily_ma50(config) and mtf_filter_bias is not None and index > 0 and index - 1 < len(mtf_filter_bias):
+                if not _direction_filter_allows_signal(mtf_filter_bias[index - 1], active_plan.signal):
+                    active_plan = None
+            if active_plan is not None:
+                filled_position = _try_fill_dynamic_order(
                 instrument,
                 active_plan,
                 candle,
@@ -4412,22 +4450,22 @@ def _run_dynamic_backtest(
                 immediate_entry_fee_rate=taker_fee_rate,
                 immediate_entry_fee_type="taker",
             )
-            active_plan = None
-            if filled_position is not None:
-                entry_sequence += 1
-                entries_in_current_wave += 1
-                closed_trade = _try_close_position_same_candle_after_fill(
-                    filled_position,
-                    candle,
-                    index,
-                    exit_fee_rate=taker_fee_rate,
-                    exit_fee_type="taker",
-                )
-                if closed_trade is not None:
-                    trades.append(closed_trade)
-                    closed_round_this_candle = True
-                else:
-                    open_position = filled_position
+                active_plan = None
+                if filled_position is not None:
+                    entry_sequence += 1
+                    entries_in_current_wave += 1
+                    closed_trade = _try_close_position_same_candle_after_fill(
+                        filled_position,
+                        candle,
+                        index,
+                        exit_fee_rate=taker_fee_rate,
+                        exit_fee_type="taker",
+                    )
+                    if closed_trade is not None:
+                        trades.append(closed_trade)
+                        closed_round_this_candle = True
+                    else:
+                        open_position = filled_position
 
         if open_position is not None or closed_round_this_candle or index >= len(candles) - 1:
             continue

@@ -1,5 +1,6 @@
 import http.client
 import json
+from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -1351,6 +1352,22 @@ class OkxClientOrderRequestTest(TestCase):
         self.assertEqual(body["ccy"], "BTC")
         self.assertEqual(body["tag"], OKX_BROKER_TAG)
         self.assertTrue(body["clOrdId"].startswith(CUSTOM_ORDER_ID_PREFIX))
+
+        v2_config = replace(
+            config,
+            strategy_id="ema_dynamic_order_long",
+            daily_filter_enabled=True,
+            daily_filter_boundary="bjt_00",
+            daily_filter_mode="close_vs_ma",
+            daily_filter_scope="both",
+            daily_filter_ma_type="ma",
+            daily_filter_period=50,
+        )
+        credentials = Credentials(api_key="", secret_key="", passphrase="")
+        captured.clear()
+        with self.assertRaisesRegex(OkxApiError, "双向持仓"):
+            client.place_limit_order(credentials, v2_config, plan, include_attached_protection=False)
+        self.assertNotIn("path", captured)
 
     def test_place_simple_option_order_does_not_send_pos_side(self) -> None:
         client = OkxRestClient()

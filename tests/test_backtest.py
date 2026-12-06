@@ -46,6 +46,7 @@ from okx_quant.backtest import (
 import okx_quant.backtest_export as backtest_export_module
 from okx_quant.backtest_audit import batch_backtest_artifact_paths, single_backtest_artifact_paths
 import okx_quant.daily_filters as daily_filters_module
+from okx_quant.daily_filters import build_confirmed_bjt_ma50_bias, uses_best_parameter_v2_daily_ma50
 import okx_quant.backtest_ui as backtest_ui_module
 from okx_quant.backtest_export import export_batch_backtest_report, export_single_backtest_report
 from okx_quant.backtest_ui import (
@@ -508,6 +509,42 @@ class BacktestTest(TestCase):
         self.assertEqual(result.daily_filter_boundary, "bjt_08")
         self.assertEqual(result.daily_filter_scope, "long_only")
         self.assertEqual(len(result.direction_filter_bias), len(result.candles))
+
+    def test_best_parameter_v2_daily_gate_is_scoped_to_exact_profile(self) -> None:
+        config = replace(
+            self._build_config(),
+            strategy_id=STRATEGY_DYNAMIC_LONG_ID,
+            bar="1H",
+            daily_filter_enabled=True,
+            daily_filter_boundary="bjt_00",
+            daily_filter_mode="close_vs_ma",
+            daily_filter_scope="both",
+            daily_filter_ma_type="ma",
+            daily_filter_period=50,
+        )
+        self.assertTrue(uses_best_parameter_v2_daily_ma50(config))
+        self.assertFalse(uses_best_parameter_v2_daily_ma50(replace(config, daily_filter_scope="long_only")))
+        self.assertFalse(uses_best_parameter_v2_daily_ma50(replace(config, strategy_id=STRATEGY_DYNAMIC_ID)))
+
+    def test_v2_ma50_bias_requires_fresh_50_contiguous_bjt_days(self) -> None:
+        day_ms = daily_filters_module.DAY_MS
+        anchor = 16 * daily_filters_module.HOUR_MS
+        first_ts = 1_700_000_000_000
+        first_ts = ((first_ts - anchor) // day_ms) * day_ms + anchor
+        days = [
+            Candle(first_ts + index * day_ms, Decimal("100"), Decimal("101"), Decimal("99"),
+                   Decimal(str(100 + index)), Decimal("1"), True)
+            for index in range(50)
+        ]
+        decision_ts = days[-1].ts + day_ms
+        self.assertEqual(build_confirmed_bjt_ma50_bias(decision_ts, days), "long")
+        self.assertEqual(build_confirmed_bjt_ma50_bias([decision_ts, decision_ts + 1], days), ["long", "long"])
+        self.assertEqual(build_confirmed_bjt_ma50_bias(decision_ts - 1, days), "neutral")
+        self.assertEqual(build_confirmed_bjt_ma50_bias(decision_ts + day_ms, days), "neutral")
+        gap_days = days[:25] + days[26:]
+        self.assertEqual(build_confirmed_bjt_ma50_bias(decision_ts, gap_days), "neutral")
+        unconfirmed = days[:-1] + [replace(days[-1], confirmed=False)]
+        self.assertEqual(build_confirmed_bjt_ma50_bias(decision_ts, unconfirmed), "neutral")
 
     def test_daily_filter_bias_precomputes_closed_daily_timestamps_once(self) -> None:
         start_ts = 1711929600000

@@ -8015,6 +8015,8 @@ class KlineAnalysisWindow(QMainWindow):
                 "ema233": False,
                 "ema_custom_master": True,
                 "bare_k": False,
+                # New chart panes start with the advanced overlay row hidden.
+                "hide_advanced_indicators": True,
                 # These chart overlays are independently controlled per pane.
                 # Keep their existing startup defaults when a pane is first used.
                 "wenhua_formula": True,
@@ -8893,6 +8895,7 @@ class KlineAnalysisWindow(QMainWindow):
             for key, fallback in (("ema15", True), ("sma50", True), ("ema21_55", False), ("ema114", False), ("ema233", False), ("ema_custom_master", True)):
                 options[key] = bool(saved.get(key, legacy_options.get(key, fallback)))
             options["bare_k"] = bool(saved.get("bare_k", legacy_options.get("bare_k", False)))
+            options["hide_advanced_indicators"] = bool(saved.get("hide_advanced_indicators", True))
             # Newer presets store indicator state per chart. Older presets only
             # stored a single global checkbox state; retain that as the fallback.
             options["wenhua_formula"] = bool(saved.get("wenhua_formula", legacy_options.get("wenhua_formula", True)))
@@ -9059,79 +9062,40 @@ class KlineAnalysisWindow(QMainWindow):
         self._toggle_left_panel_btn.setMaximumWidth(84)
 
         top_row.addSpacing(10)
-        ma_group = QFrame()
-        ma_group.setObjectName("ToolbarGroup")
-        ma_group.setStyleSheet(
-            """
-            QFrame#ToolbarGroup {
-                background: #f8fafc;
-                border: 1px solid #cbd5e1;
-                border-radius: 7px;
-            }
-            """
-        )
-        ma_group_layout = QHBoxLayout(ma_group)
-        ma_group_layout.setContentsMargins(10, 3, 10, 3)
-        ma_group_layout.setSpacing(8)
-        ma_group_layout.addWidget(QLabel("均线"))
         self._bare_k_check = QCheckBox("裸K")
         self._bare_k_check.setToolTip("只显示原始K线和成交量；隐藏均线、ATR、公式着色、结构指标及策略信号，保留委托、持仓和手绘交易线。")
         self._bare_k_check.toggled.connect(lambda enabled: self._on_chart_indicator_toggled("bare_k", enabled))
-        ma_group_layout.addWidget(self._bare_k_check)
 
         self._ema9 = QCheckBox("EMA 15")
         self._ema9.setChecked(True)
         self._ema9.setToolTip("显示或隐藏 EMA 15 均线。")
         self._ema9.toggled.connect(lambda enabled: self._on_chart_indicator_toggled("ema15", enabled))
-        ma_group_layout.addWidget(self._ema9)
 
         self._ema21 = QCheckBox("SMA 50")
         self._ema21.setChecked(True)
         self._ema21.setToolTip("显示或隐藏 SMA 50 均线。")
         self._ema21.toggled.connect(lambda enabled: self._on_chart_indicator_toggled("sma50", enabled))
-        ma_group_layout.addWidget(self._ema21)
-
-        ma_group_layout.addSpacing(4)
-        ma_group_separator = QFrame()
-        ma_group_separator.setFrameShape(QFrame.Shape.VLine)
-        ma_group_separator.setFrameShadow(QFrame.Shadow.Sunken)
-        ma_group_separator.setFixedHeight(18)
-        ma_group_layout.addWidget(ma_group_separator)
-        ma_group_layout.addSpacing(4)
 
         self._ema21_55_check = QCheckBox("EMA 21/55")
         self._ema21_55_check.setToolTip("同时显示或隐藏 EMA 21 与 EMA 55。")
         self._ema21_55_check.toggled.connect(lambda enabled: self._on_chart_indicator_toggled("ema21_55", enabled))
-        ma_group_layout.addWidget(self._ema21_55_check)
 
         self._ema114_check = QCheckBox("EMA 114")
         self._ema114_check.setToolTip("在当前选中的图表单独显示或隐藏 EMA 114。")
         self._ema114_check.toggled.connect(lambda enabled: self._on_chart_indicator_toggled("ema114", enabled))
-        ma_group_layout.addWidget(self._ema114_check)
 
         self._ema233_check = QCheckBox("EMA 233")
         self._ema233_check.setToolTip("在当前选中的图表单独显示或隐藏 EMA 233。")
         self._ema233_check.toggled.connect(lambda enabled: self._on_chart_indicator_toggled("ema233", enabled))
-        ma_group_layout.addWidget(self._ema233_check)
-
-        ma_group_layout.addSpacing(4)
-        custom_ma_separator = QFrame()
-        custom_ma_separator.setFrameShape(QFrame.Shape.VLine)
-        custom_ma_separator.setFrameShadow(QFrame.Shadow.Sunken)
-        custom_ma_separator.setFixedHeight(18)
-        ma_group_layout.addWidget(custom_ma_separator)
-        ma_group_layout.addSpacing(4)
 
         self._ema_custom_master_check = QCheckBox("EMA 1–4")
         self._ema_custom_master_check.setChecked(True)
         self._ema_custom_master_check.setToolTip("一键显示或隐藏均线设置中的 EMA 1–4；不影响 XZZB。")
         self._ema_custom_master_check.toggled.connect(lambda enabled: self._on_chart_indicator_toggled("ema_custom_master", enabled))
-        ma_group_layout.addWidget(self._ema_custom_master_check)
 
         self._atr10_check = QCheckBox("ATR 10")
         self._atr10_check.setToolTip("在K线图下方显示或隐藏 Wilder ATR(10) 波动率曲线。")
         self._atr10_check.toggled.connect(self._sync_chart_options)
-        ma_group_layout.addWidget(self._atr10_check)
 
         self._best_parameter_indicators_check = QCheckBox("最佳参数指标")
         self._best_parameter_indicators_check.setToolTip(
@@ -9504,13 +9468,6 @@ class KlineAnalysisWindow(QMainWindow):
         )
         self._account_price_lines_check.toggled.connect(self._on_account_price_lines_toggled)
 
-        self._latest_price_line_check = QCheckBox("最新价线")
-        self._latest_price_line_check.setToolTip("显示或隐藏图表中的最新成交价线和右侧价格标记")
-        self._latest_price_line_check.setChecked(
-            QSettings("qqokx", "roll-terminal-qt").value("kline/latest_price_line_visible", True, type=bool)
-        )
-        self._latest_price_line_check.toggled.connect(self._on_latest_price_line_toggled)
-
         self._workspace_lines_check = QCheckBox("画线规则")
         self._workspace_lines_check.setToolTip("显示或隐藏自定义水平线、射线和趋势线；不删除规则，也不影响提醒监控")
         self._workspace_lines_check.setChecked(
@@ -9540,10 +9497,18 @@ class KlineAnalysisWindow(QMainWindow):
             self._reverse_kline_check,
             self._trading_day_separators_check,
             self._account_price_lines_check,
-            self._latest_price_line_check,
-            self._workspace_lines_check,
         ):
             kline_display_layout.addWidget(display_widget)
+        self._latest_price_line_check: QCheckBox | None = None
+        if not self._use_native_chart and QWebEngineView is not None:
+            self._latest_price_line_check = QCheckBox("最新价线")
+            self._latest_price_line_check.setToolTip("显示或隐藏图表中的最新价横线")
+            self._latest_price_line_check.setChecked(
+                QSettings("qqokx", "roll-terminal-qt").value("kline/latest_price_line_visible", True, type=bool)
+            )
+            self._latest_price_line_check.toggled.connect(self._on_latest_price_line_toggled)
+            kline_display_layout.addWidget(self._latest_price_line_check)
+        kline_display_layout.addWidget(self._workspace_lines_check)
         self._primary_average_secondary_normal_check.hide()
 
         chart_options_row = QHBoxLayout()
@@ -9607,16 +9572,63 @@ class KlineAnalysisWindow(QMainWindow):
         workspace_row.addWidget(self._toggle_left_panel_btn, 0)
         workspace_row.setSpacing(8)
         self._header_menu_buttons = {}
-        ma_group_layout.addWidget(self._best_parameter_indicators_check)
-        ma_group_layout.addWidget(self._swing_breakout_check)
-        ma_group_layout.addWidget(self._swing_atr_buffers_check)
-        ma_group_layout.addWidget(self._swing_ema60_check)
-        ma_group_layout.addWidget(self._swing_higher_context_check)
-        ma_group_layout.addWidget(self._wenhua_formula_check)
-        ma_group_layout.addWidget(self._xzzb_ma_check)
         ma_settings_btn = QPushButton("均线设置")
         ma_settings_btn.clicked.connect(self._open_chart_ma_settings)
-        ma_group_layout.addWidget(ma_settings_btn)
+        self._hide_advanced_indicators_check = QCheckBox("隐藏本行指标")
+        self._hide_advanced_indicators_check.setToolTip(
+            "一键隐藏当前图表的结构、背景、ATR 和 XZZB 指标。取消勾选后恢复原有设置。"
+        )
+        self._hide_advanced_indicators_check.toggled.connect(
+            lambda enabled: self._on_chart_indicator_toggled("hide_advanced_indicators", enabled)
+        )
+        ma_group = QWidget()
+        ma_group.setStyleSheet(
+            "QFrame#IndicatorGroup { background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 6px; }"
+            "QLabel#IndicatorGroupTitle { color: #475569; font-weight: 600; }"
+        )
+        ma_group_layout = QVBoxLayout(ma_group)
+        ma_group_layout.setContentsMargins(4, 0, 4, 2)
+        ma_group_layout.setSpacing(4)
+        indicator_rows = (
+            (
+                ("显示", (self._bare_k_check,)),
+                ("常用均线", (self._ema9, self._ema21, self._best_parameter_indicators_check)),
+                ("自定义均线", (
+                    self._ema21_55_check, self._ema114_check, self._ema233_check,
+                    self._ema_custom_master_check, ma_settings_btn,
+                )),
+            ),
+            (
+                ("", (self._hide_advanced_indicators_check,)),
+                ("结构与背景", (
+                    self._swing_breakout_check, self._swing_atr_buffers_check,
+                    self._swing_ema60_check, self._swing_higher_context_check,
+                )),
+                ("波动", (self._atr10_check,)),
+                ("XZZB", (self._wenhua_formula_check, self._xzzb_ma_check)),
+            ),
+        )
+        self._advanced_indicator_sections: list[QFrame] = []
+        for row_index, sections in enumerate(indicator_rows):
+            indicator_row = QHBoxLayout()
+            indicator_row.setSpacing(6)
+            for title, controls in sections:
+                section = QFrame(ma_group)
+                section.setObjectName("IndicatorGroup")
+                section_layout = QHBoxLayout(section)
+                section_layout.setContentsMargins(8, 3, 8, 3)
+                section_layout.setSpacing(8)
+                if title:
+                    label = QLabel(title, section)
+                    label.setObjectName("IndicatorGroupTitle")
+                    section_layout.addWidget(label)
+                    if row_index == 1:
+                        self._advanced_indicator_sections.append(section)
+                for control in controls:
+                    section_layout.addWidget(control)
+                indicator_row.addWidget(section)
+            indicator_row.addStretch(1)
+            ma_group_layout.addLayout(indicator_row)
         ma_panel = QScrollArea(header)
         ma_panel.setFrameShape(QFrame.Shape.NoFrame)
         ma_panel.setWidgetResizable(False)
@@ -10404,9 +10416,11 @@ class KlineAnalysisWindow(QMainWindow):
         if not hasattr(self, "_header_menu_buttons"):
             return
         active_ma = [label for label, widget in (("15", self._ema9), ("50", self._ema21),
-                     ("21/55", self._ema21_55_check), ("ATR", self._atr10_check),
+                     ("21/55", self._ema21_55_check),
                      ("114", self._ema114_check), ("233", self._ema233_check),
                      ("最佳", self._best_parameter_indicators_check)) if widget.isChecked()]
+        if self._atr10_check.isChecked() and self._advanced_indicators_enabled(self._active_chart_target):
+            active_ma.append("ATR")
         target_names = {"primary": "主图", "secondary": "副图", "tertiary": "第三图", "quaternary": "第四图"}
         self._header_menu_buttons["均线"].setText(f"均线·{target_names.get(self._active_chart_target, '主图')} " + ("/".join(active_ma) if active_ma else "关"))
         displays = [label for label, widget in (("平均", self._secondary_average_kline_check),
@@ -11320,6 +11334,10 @@ class KlineAnalysisWindow(QMainWindow):
     def _secondary_average_kline_enabled(self, target: str = "secondary") -> bool:
         return self._chart_display_options[target]["average"]
 
+    def _advanced_indicators_enabled(self, target: str) -> bool:
+        options = self._chart_display_options[target]
+        return not (options.get("bare_k", False) or options.get("hide_advanced_indicators", False))
+
     def _sync_chart_display_controls(self) -> None:
         options = self._chart_display_options[self._active_chart_target]
         for widget, key in (
@@ -11335,21 +11353,29 @@ class KlineAnalysisWindow(QMainWindow):
             (self._xzzb_ma_check, "xzzb_ma"),
             (self._swing_breakout_check, "swing_breakout"),
             (self._bare_k_check, "bare_k"),
+            (self._hide_advanced_indicators_check, "hide_advanced_indicators"),
         ):
             previous = widget.blockSignals(True)
             widget.setChecked(options[key])
             widget.blockSignals(previous)
+        for section in self._advanced_indicator_sections:
+            section.setEnabled(not options["hide_advanced_indicators"])
         self._refresh_indicator_menu_labels()
 
     def _on_chart_indicator_toggled(self, key: str, enabled: bool) -> None:
         """Keep XZZB/structure visibility independent for each chart pane."""
-        if key not in {"ema15", "sma50", "ema21_55", "ema114", "ema233", "ema_custom_master", "wenhua_formula", "xzzb_ma", "swing_breakout", "bare_k"}:
+        if key not in {
+            "ema15", "sma50", "ema21_55", "ema114", "ema233", "ema_custom_master",
+            "wenhua_formula", "xzzb_ma", "swing_breakout", "bare_k", "hide_advanced_indicators",
+        }:
             return
         self._chart_display_options[self._active_chart_target][key] = bool(enabled)
         settings = self._chart_ma_settings.get(self._active_chart_target)
         if settings and key in {"ema21_55", "ema114", "ema233"}:
             for index in ({"ema21_55": (0, 1), "ema114": (2,), "ema233": (3,)}[key]):
                 settings[index]["visible"] = bool(enabled)
+        if key in {"bare_k", "hide_advanced_indicators"}:
+            self._sync_chart_display_controls()
         self._sync_chart_options()
 
     def _open_chart_ma_settings(self) -> None:
@@ -14197,7 +14223,7 @@ class KlineAnalysisWindow(QMainWindow):
             "ema55": ema55_points[-1] if ema55_points else None,
             "atr10": (
                 {"time": int(display_candles[-1]["time"]), "value": _atr_chart_values(display_candles, 10)[-1]}
-                if self._atr10_check.isChecked() and display_candles
+                if self._atr10_check.isChecked() and self._advanced_indicators_enabled("primary") and display_candles
                 else None
             ),
         }
@@ -14268,7 +14294,7 @@ class KlineAnalysisWindow(QMainWindow):
             # Reuse the existing candle stream for the right-axis latest-price
             # marker; no extra ticker request or high-frequency timer is added.
             if isinstance(self._native_chart_view, InteractiveKlineChartView):
-                if self._atr10_check.isChecked():
+                if self._atr10_check.isChecked() and self._advanced_indicators_enabled("primary"):
                     self._native_chart_view._atr_values = _atr_chart_values(display_payload.candles, 10)
                 self._native_chart_view.set_latest_price(float(candle_values["close"]))
             self._native_chart_view.update()
@@ -14511,7 +14537,8 @@ class KlineAnalysisWindow(QMainWindow):
     def _on_chart_ready(self, _ok: bool) -> None:
         self._page_ready = True
         self._apply_web_chart_theme()
-        self._on_latest_price_line_toggled(self._latest_price_line_check.isChecked())
+        if self._latest_price_line_check is not None:
+            self._on_latest_price_line_toggled(self._latest_price_line_check.isChecked())
         if self._pending_payload is not None:
             self._render_to_chart(self._pending_payload)
 
@@ -14612,6 +14639,7 @@ class KlineAnalysisWindow(QMainWindow):
         display_payload = self._display_payload_for_chart(payload, is_secondary=False)
         period = self._period_combo.currentText().strip()
         bare_k = bool(self._chart_display_options["primary"].get("bare_k", False))
+        show_atr = self._atr10_check.isChecked() and self._advanced_indicators_enabled("primary")
         signal_markers = self._filter_replay_signal_markers_for_chart(
             [] if bare_k else display_payload.signal_markers,
             period=period,
@@ -14633,13 +14661,13 @@ class KlineAnalysisWindow(QMainWindow):
                 "ema9": self._ema9.isChecked() and not bare_k,
                 "ema21": self._ema21.isChecked() and not bare_k,
                 "emaPair": self._ema21_55_check.isChecked() and not self._best_parameter_indicators_check.isChecked() and not bare_k,
-                "atr10": self._atr10_check.isChecked() and not bare_k,
+                "atr10": show_atr,
             },
             "atr10": [
                 {"time": int(display_payload.candles[index]["time"]), "value": value}
                 for index, value in enumerate(_atr_chart_values(display_payload.candles, 10))
                 if value is not None
-            ] if self._atr10_check.isChecked() and not bare_k else [],
+            ] if show_atr else [],
             "period": period,
             "trend": [] if bare_k else trend_payload,
             "signals": signal_markers,
@@ -15010,7 +15038,6 @@ class KlineAnalysisWindow(QMainWindow):
         self._apply_secondary_chart_visibility()
         self._refresh_chart_selection_visuals()
         self._page_ready = True
-        self._on_latest_price_line_toggled(self._latest_price_line_check.isChecked())
 
     def _create_native_chart_view(self, *, title: str, allow_draw_clicks: bool) -> tuple[QChart, QChartView]:
         chart = QChart()
@@ -15207,12 +15234,13 @@ class KlineAnalysisWindow(QMainWindow):
         # so they can also be shown on DVOL/volatility candles.
         pane_options = self._chart_display_options[display_target]
         bare_k = bool(pane_options.get("bare_k", False))
-        show_wenhua_formula = pane_options["wenhua_formula"] and not bare_k
+        show_advanced_indicators = self._advanced_indicators_enabled(display_target)
+        show_wenhua_formula = pane_options["wenhua_formula"] and show_advanced_indicators
 
         min_price = min(float(item["low"]) for item in candles)
         max_price = max(float(item["high"]) for item in candles)
         candle_price_span = max_price - min_price
-        show_atr = self._atr10_check.isChecked() and not bare_k and not (is_secondary and self._all_charts_volatility_enabled())
+        show_atr = self._atr10_check.isChecked() and show_advanced_indicators and not (is_secondary and self._all_charts_volatility_enabled())
         atr_values = _atr_chart_values(candles, 10) if show_atr else []
         overlay_values: list[list[float]] = []
         indicator_series: list[dict[str, Any]] = []
@@ -15220,7 +15248,7 @@ class KlineAnalysisWindow(QMainWindow):
         workspace_rr_items: list[dict[str, object]] = []
         trend_indicators = payload.trend_indicator if _supports_trend_indicator(period) and not bare_k else []
         symbol = (display_symbol or self._selected_symbol()).strip().upper()
-        show_structure_overlay = pane_options["swing_breakout"] and not bare_k
+        show_structure_overlay = pane_options["swing_breakout"] and show_advanced_indicators
         show_atr_buffers = show_structure_overlay and self._swing_atr_buffers_check.isChecked()
         show_ema60_context = show_structure_overlay and self._swing_ema60_check.isChecked()
         show_higher_context = show_structure_overlay and self._swing_higher_context_check.isChecked()
@@ -15398,7 +15426,7 @@ class KlineAnalysisWindow(QMainWindow):
                      bool(item["visible"]) and bool(pane_options["ema_custom_master"]) and not bare_k, str(item["color"]), float(item["width"]))
                     for item in custom_ma
                 )
-        if pane_options["xzzb_ma"] and not bare_k:
+        if pane_options["xzzb_ma"] and show_advanced_indicators:
             line_specs = (*line_specs, *((label, points, True, color, 1) for label, points, color in _xzzb_ma_chart_specs(candles)))
         if show_ema60_context and not bare_k:
             line_specs = (*line_specs, ("EMA60背景", _ema_chart_points(candles, 60), True, "#fb923c", 1))

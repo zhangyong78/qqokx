@@ -789,7 +789,9 @@ public final class NativeOkxClient {
         BigDecimal sz=RrOrder.contracts(risk,distance,ct,mult,number(spec,"lotSz"),number(spec,"minSz"),number(spec,"maxLmtSz"));
         JSONObject result=ok().put("previewId",UUID.randomUUID().toString()).put("instId",inst)
             .put("side",side).put("tdMode",mode).put("posSide",pos).put("px",plain(px)).put("slTriggerPx",plain(sl))
-            .put("tpTriggerPx",plain(tp)).put("sz",plain(sz)).put("riskUsdt",plain(sz.multiply(distance).multiply(ct).multiply(mult)));
+            .put("tpTriggerPx",plain(tp)).put("sz",plain(sz)).put("coinQty",plain(sz.multiply(ct).multiply(mult)))
+            .put("coinCcy",spec.getString("ctValCcy")).put("riskDistance",plain(distance))
+            .put("riskUsdt",plain(sz.multiply(distance).multiply(ct).multiply(mult)));
         draft = result; draftAccount=account; draftName=credentials.activeName(); draftRevision=accountRevision; draftTime=SystemClock.elapsedRealtime();
         result.put("accountName",draftName).put("accountRevision",draftRevision);
         return result;
@@ -809,8 +811,9 @@ public final class NativeOkxClient {
         save(account,record);
         String message="账户  "+draftName+"\n\n"+plan.getString("instId")+"  ·  "+("buy".equals(plan.getString("side"))?"买入开多":"卖出开空")
             +"  ·  "+("cross".equals(plan.getString("tdMode"))?"全仓":"逐仓")
-            +"\n\n限价    "+plan.getString("px")+"\n数量    "+plan.getString("sz")+" 张"
+            +"\n\n限价    "+plan.getString("px")+"\n数量    "+plan.getString("coinQty")+" "+plan.getString("coinCcy")+" ("+plan.getString("sz")+" 张)"
             +"\n止损    "+plan.getString("slTriggerPx")+"\n止盈    "+plan.getString("tpTriggerPx")
+            +"\n止损价差    "+plan.getString("riskDistance")+" USDT"
             +"\n价差风险    "+plan.getString("riskUsdt")+" USDT\n\n止盈止损使用 OKX 最新价触发。可在账户页查看入场委托状态。";
         activity.runOnUiThread(()->{
             if(activity.isFinishing()||activity.isDestroyed()){cancel(account,id);return;}

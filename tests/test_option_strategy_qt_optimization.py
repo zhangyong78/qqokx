@@ -649,6 +649,110 @@ class OptionStrategyOptimizationTest(QtWidgetTestCase):
         self.assertEqual(self.window._display_ccy_combo.currentText(), "USDT")
         self.assertEqual(dialog._payoff_display_ccy_combo.currentText(), "USDT")
 
+    def test_payoff_price_modes_use_correct_side_and_share_controls(self):
+        window = self.window
+        buy_quote, sell_quote = quote(70000, "271225"), quote(80000, "271225")
+        self.assertTrue(window.add_chain_quote(buy_quote, "buy"))
+        self.assertTrue(window.add_chain_quote(sell_quote, "sell"))
+        buy_id, sell_id = buy_quote.instrument.inst_id, sell_quote.instrument.inst_id
+        tickers = {
+            buy_id: SimpleNamespace(mark=Decimal("0.05"), bid=Decimal("0.04"), ask=Decimal("0.06"),
+                                    last=Decimal("0.049"), index=Decimal("80500")),
+            sell_id: SimpleNamespace(mark=Decimal("0.03"), bid=Decimal("0.02"), ask=Decimal("0.04"),
+                                     last=Decimal("0.029"), index=Decimal("80500")),
+        }
+        window._client.get_ticker.side_effect = tickers.__getitem__
+        window._client.get_candles_history.return_value = []
+        window._client.get_mark_price_candles.return_value = [
+            replace(candle, open=Decimal("0.04"), high=Decimal("0.05"),
+                    low=Decimal("0.03"), close=Decimal("0.04"))
+            for candle in prices()["1H"][-10:]
+        ]
+        credentials = object()
+        runtime = SimpleNamespace(credential_profile_name="159", credentials=credentials, environment="demo")
+        actual_positions = [
+            SimpleNamespace(inst_id=buy_id, inst_type="OPTION", pos_side="long", position=Decimal(2), avg_price=Decimal("0.07")),
+            SimpleNamespace(inst_id=buy_id, inst_type="OPTION", pos_side="short", position=Decimal(2), avg_price=Decimal("0.12")),
+            SimpleNamespace(inst_id=sell_id, inst_type="OPTION", pos_side="short", position=Decimal(2), avg_price=Decimal("0.04")),
+        ]
+        window._client.get_positions.return_value = actual_positions
+
+        with patch("roll_terminal_qt.option_strategy_window.load_runtime", return_value=runtime) as load_runtime, \
+             patch("roll_terminal_qt.option_strategy_window._load_deribit_option_chart_candles", return_value=([], "", "")), \
+             patch.object(window, "_start_thread", side_effect=lambda key, thread: thread.run()), \
+             patch("roll_terminal_qt.option_strategy_window.QMessageBox.critical") as error:
+            window.refresh_charts()
+            window.open_big_chart_window()
+            dialog = window._big_dialog
+            main_mode, big_mode = window._payoff_pricing_combo, dialog._payoff_pricing_combo
+            self.assertIn("对手价", main_mode.currentText())
+            self.assertEqual(big_mode.currentText(), main_mode.currentText())
+            opponent_prices = f"采用价格：L1 {buy_id}（买入） 0.06 | L2 {sell_id}（卖出） 0.02"
+            self.assertEqual(window._payoff_summary_label.text().splitlines()[1], opponent_prices)
+            self.assertEqual(dialog._payoff_note.text().splitlines()[1], opponent_prices)
+            self.assertEqual(window._latest_expiry_payoff_snapshot.net_premium, Decimal("-0.0004"))
+            opponent_break_even = window._latest_expiry_payoff_snapshot.break_even_prices
+            self.assertTrue(opponent_break_even)
+            self.assertTrue(window._latest_combo_candles)
+            original_combo = tuple(window._latest_combo_candles)
+            window._client.get_positions.assert_not_called()
+            window._client.get_mark_price_candles.reset_mock()
+
+            big_mode.setCurrentText("标记价")
+            self.assertEqual(main_mode.currentText(), "标记价")
+            self.assertIn(f"采用价格：L1 {buy_id}（买入） 0.05 | L2 {sell_id}（卖出） 0.03", dialog._payoff_note.text())
+            self.assertEqual(window._latest_expiry_payoff_snapshot.net_premium, Decimal("-0.0002"))
+            self.assertNotEqual(window._latest_expiry_payoff_snapshot.break_even_prices, opponent_break_even)
+            self.assertEqual(dialog._payoff_chart._snapshot.net_premium, Decimal("-0.0002"))
+
+            main_mode.setCurrentText("持仓均价")
+            self.assertEqual(big_mode.currentText(), "持仓均价")
+            self.assertEqual(window._latest_expiry_payoff_snapshot.net_premium, Decimal("-0.0003"))
+            self.assertEqual(dialog._payoff_chart._snapshot.net_premium, Decimal("-0.0003"))
+            load_runtime.assert_any_call("159")
+            window._client.get_positions.assert_called_with(credentials, environment="demo", inst_type="OPTION")
+            window._client.get_mark_price_candles.assert_not_called()
+
+            another_credentials = object()
+            old_position_request = window._payoff_position_request_id
+            load_runtime.return_value = SimpleNamespace(credential_profile_name="second", credentials=another_credentials, environment="live")
+            actual_positions[0].avg_price = Decimal("0.09")
+            with patch.object(window, "refresh_chain"):
+                window.apply_workspace_profile("second")
+            load_runtime.assert_any_call("second")
+            window._client.get_positions.assert_called_with(another_credentials, environment="live", inst_type="OPTION")
+            window._apply_payoff_positions(old_position_request, ())
+            self.assertEqual(dialog._payoff_chart._snapshot.net_premium, Decimal("-0.0005"))
+
+            window._client.get_positions.return_value = actual_positions[1:]
+            window.refresh_charts()
+            self.assertIsNone(window._payoff_chart._snapshot)
+            self.assertIsNone(dialog._payoff_chart._snapshot)
+            self.assertIn(buy_id, window._payoff_summary_label.text())
+            self.assertEqual(tuple(window._latest_combo_candles), original_combo)
+
+            tickers[buy_id].ask = None
+            main_mode.setCurrentIndex(0)
+            window.refresh_charts()
+            self.assertIsNone(window._payoff_chart._snapshot)
+            self.assertIn("卖一", dialog._payoff_note.text())
+
+            tickers[buy_id].ask = Decimal("0.065")
+            tickers[buy_id].mark = None
+            window.refresh_charts()
+            self.assertEqual(window._latest_expiry_payoff_snapshot.net_premium, Decimal("-0.00045"))
+            big_mode.setCurrentText("标记价")
+            self.assertIsNone(window._payoff_chart._snapshot)
+            self.assertIn(buy_id, dialog._payoff_note.text())
+            self.assertEqual([leg.premium for leg in window._legs], [Decimal("0.05"), Decimal("0.05")])
+
+            tickers[buy_id].mark = Decimal("0.05")
+            window._legs[0].premium = None
+            window.refresh_charts()
+            self.assertEqual(window._latest_expiry_payoff_snapshot.net_premium, Decimal("-0.0002"))
+            self.assertFalse(window._latest_combo_candles)
+            error.assert_not_called()
+
 
 class OptionChainWindowRefreshTimeTest(QtWidgetTestCase):
     def test_last_successful_refresh_time_is_shown_per_family(self):

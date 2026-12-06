@@ -1026,6 +1026,279 @@ class StrategyEngineTest(TestCase):
         self.assertIsNone(filtered.signal)
         self.assertIn("日线过滤未放行", filtered.reason)
 
+    def test_apply_live_daily_filter_fails_closed_when_daily_history_is_unavailable(self) -> None:
+        engine = StrategyEngine(object(), lambda _message: None)
+
+        def unavailable(_entry_candles, _config):
+            raise TimeoutError("daily history unavailable")
+
+        engine._build_live_daily_direction_filter_bias = unavailable  # type: ignore[assignment]
+        config = StrategyConfig(
+            inst_id="ETH-USDT-SWAP",
+            bar="1H",
+            ema_period=21,
+            trend_ema_period=55,
+            atr_period=10,
+            atr_stop_multiplier=Decimal("2"),
+            atr_take_multiplier=Decimal("4"),
+            order_size=Decimal("1"),
+            trade_mode="cross",
+            signal_mode="short_only",
+            position_mode="net",
+            environment="demo",
+            tp_sl_trigger_type="mark",
+            strategy_id=STRATEGY_EMA55_SLOPE_SHORT_ID,
+            daily_filter_enabled=True,
+            daily_filter_boundary="bjt_00",
+            daily_filter_mode="close_vs_ma",
+            daily_filter_scope="both",
+            daily_filter_ma_type="ma",
+            daily_filter_period=50,
+        )
+        candles = self._make_candles(["100", "101", "102"])
+        decision = SignalDecision(
+            signal="short",
+            reason="base short signal",
+            candle_ts=candles[-1].ts,
+            entry_reference=Decimal("102"),
+            atr_value=Decimal("1"),
+            ema_value=Decimal("101"),
+        )
+
+        filtered = engine._apply_live_daily_filter_to_decision(candles, config, decision)
+
+        self.assertIsNone(filtered.signal)
+        self.assertIn("日线过滤数据不可用", filtered.reason)
+        self.assertIn("禁止新开仓", filtered.reason)
+
+    def test_reapai_ma50_v2_loads_only_complete_consecutive_native_daily_bars(self) -> None:
+        engine = StrategyEngine(object(), lambda _message: None)
+        config = StrategyConfig(
+            inst_id="BTC-USDT-SWAP", bar="1H", ema_period=21, trend_ema_period=55,
+            atr_period=10, atr_stop_multiplier=Decimal("2"), atr_take_multiplier=Decimal("4"),
+            order_size=Decimal("1"), trade_mode="cross", signal_mode="long_only",
+            position_mode="net", environment="demo", tp_sl_trigger_type="mark",
+            strategy_id=STRATEGY_DYNAMIC_LONG_ID, daily_filter_enabled=True,
+            daily_filter_boundary="bjt_00", daily_filter_mode="close_vs_ma",
+            daily_filter_scope="both", daily_filter_ma_type="ma", daily_filter_period=50,
+        )
+        day_ms = 86_400_000
+        hour_ms = 3_600_000
+        base_ts = (1_700_000_000_000 // day_ms) * day_ms + 16 * hour_ms
+        daily = [
+            Candle(base_ts + i * day_ms, Decimal("100"), Decimal("101"), Decimal("99"),
+                   Decimal(100 + i), Decimal("1"), True)
+            for i in range(55)
+        ]
+        entry = [Candle(base_ts + 55 * day_ms - hour_ms, Decimal("100"), Decimal("101"),
+                        Decimal("99"), Decimal("100"), Decimal("1"), True)]
+        requested: list[tuple[str, int]] = []
+
+        def get_candles(inst_id, bar, *, limit):
+            requested.append((bar, limit))
+            return daily
+
+        engine._get_candles_with_retry = get_candles  # type: ignore[assignment]
+        with patch("okx_quant.engine.time.time", return_value=(base_ts + 55 * day_ms) / 1000):
+            loaded = engine._load_daily_filter_confirmed_candles(config, entry)
+
+        self.assertEqual(len(loaded), 55)
+        self.assertEqual(requested, [("1D", 55)])
+
+        daily_with_gap = [c for i, c in enumerate(daily) if i != 10]
+        engine._get_candles_with_retry = lambda *_args, **_kwargs: daily_with_gap  # type: ignore[assignment]
+        with patch("okx_quant.engine.time.time", return_value=(base_ts + 55 * day_ms) / 1000):
+            self.assertEqual(engine._build_live_daily_direction_filter_bias(entry, config), ["neutral"])
+
+    def test_reapai_ma50_v2_uses_23_hour_close_available_at_beijing_midnight(self) -> None:
+        engine = StrategyEngine(object(), lambda _message: None)
+        config = StrategyConfig(
+            inst_id="BTC-USDT-SWAP", bar="1H", ema_period=21, trend_ema_period=55,
+            atr_period=10, atr_stop_multiplier=Decimal("2"), atr_take_multiplier=Decimal("4"),
+            order_size=Decimal("1"), trade_mode="cross", signal_mode="long_only",
+            position_mode="long_short", environment="demo", tp_sl_trigger_type="mark",
+            strategy_id=STRATEGY_DYNAMIC_LONG_ID, daily_filter_enabled=True,
+            daily_filter_boundary="bjt_00", daily_filter_mode="close_vs_ma",
+            daily_filter_scope="both", daily_filter_ma_type="ma", daily_filter_period=50,
+        )
+        day_ms = 86_400_000
+        hour_ms = 3_600_000
+        base_ts = (1_700_000_000_000 // day_ms) * day_ms + 16 * hour_ms
+        daily = [
+            Candle(base_ts + i * day_ms, Decimal("100"), Decimal("101"), Decimal("99"),
+                   Decimal("100"), Decimal("1"), True)
+            for i in range(54)
+        ]
+        daily.append(Candle(base_ts + 54 * day_ms, Decimal("100"), Decimal("111"), Decimal("99"),
+                            Decimal("110"), Decimal("1"), True))
+        hourly_23 = [Candle(base_ts + 55 * day_ms - hour_ms, Decimal("100"), Decimal("101"),
+                            Decimal("99"), Decimal("100"), Decimal("1"), True)]
+        engine._load_daily_filter_confirmed_candles = lambda *_args: daily  # type: ignore[assignment]
+
+        with patch("okx_quant.engine.time.time", return_value=(base_ts + 55 * day_ms) / 1000):
+            bias = engine._build_live_daily_direction_filter_bias(hourly_23, config)
+
+        self.assertEqual(bias, ["long"])
+
+    def test_reapai_ma50_v2_requires_verified_exchange_hedge_mode_before_open(self) -> None:
+        config = StrategyConfig(
+            inst_id="ETH-USDT-SWAP", bar="1H", ema_period=21, trend_ema_period=55,
+            atr_period=10, atr_stop_multiplier=Decimal("2"), atr_take_multiplier=Decimal("4"),
+            order_size=Decimal("1"), trade_mode="cross", signal_mode="short_only",
+            position_mode="long_short", environment="demo", tp_sl_trigger_type="mark",
+            strategy_id=STRATEGY_EMA55_SLOPE_SHORT_ID, daily_filter_enabled=True,
+            daily_filter_boundary="bjt_00", daily_filter_mode="close_vs_ma",
+            daily_filter_scope="both", daily_filter_ma_type="ma", daily_filter_period=50,
+        )
+        credentials = Credentials("key", "secret", "passphrase")
+        instrument = Instrument("ETH-USDT-SWAP", "SWAP", Decimal("0.1"), Decimal("1"),
+                                Decimal("1"), "live")
+        engine = StrategyEngine(
+            type("Client", (), {"_get_account_config_cached": lambda *_: type("Acct", (), {"position_mode": "net_mode"})()})(),
+            lambda _message: None,
+        )
+
+        with self.assertRaisesRegex(RuntimeError, "OKX 实际持仓模式"):
+            engine._require_reapai_ma50_v2_hedge_mode(credentials, config, instrument)
+
+        engine._client._get_account_config_cached = lambda *_: type("Acct", (), {"position_mode": "long_short_mode"})()
+        engine._require_reapai_ma50_v2_hedge_mode(credentials, config, instrument)
+
+    def test_reapai_s273_eth_short_startup_chase_reaches_pre_submit_gate(self) -> None:
+        candles = self._make_candles([str(2000 + index) for index in range(120)])
+        opened: list[dict[str, object]] = []
+        engine = StrategyEngine(
+            object(),  # type: ignore[arg-type]
+            lambda _message: None,
+            strategy_name="EMA55 slope short",
+            session_id="S273",
+        )
+        engine._log_hourly_debug = lambda *args, **kwargs: None  # type: ignore[assignment]
+        engine._get_candles_with_retry = lambda *args, **kwargs: candles  # type: ignore[assignment]
+        engine._build_live_daily_direction_filter_bias = lambda entry, _config: ["short"] * len(entry)  # type: ignore[assignment]
+        engine._open_local_position = lambda *args, **kwargs: (  # type: ignore[assignment]
+            opened.append(kwargs)
+            or FilledPosition(
+                ord_id="mock-fill",
+                cl_ord_id=None,
+                inst_id="ETH-USDT-SWAP",
+                side="sell",
+                close_side="buy",
+                pos_side="short",
+                size=Decimal("0.01"),
+                entry_price=Decimal("2000"),
+                entry_ts=1,
+            )
+        )
+        engine._build_local_protection_plan = lambda *args, **kwargs: object()  # type: ignore[assignment]
+        engine._monitor_ema55_slope_short_local_exit = lambda *args, **kwargs: None  # type: ignore[assignment]
+        engine._wait_for_trade_settlement = lambda: False  # type: ignore[assignment]
+
+        config = StrategyConfig(
+            inst_id="ETH-USDT-SWAP", bar="1H", ema_period=21, trend_ema_period=55,
+            atr_period=10, atr_stop_multiplier=Decimal("2"), atr_take_multiplier=Decimal("4"),
+            order_size=Decimal("0.01"), trade_mode="cross", signal_mode="short_only",
+            position_mode="long_short", environment="demo", tp_sl_trigger_type="mark",
+            strategy_id=STRATEGY_EMA55_SLOPE_SHORT_ID, poll_seconds=1,
+            startup_chase_current_signal=True, startup_chase_window_seconds=0,
+            daily_filter_enabled=True, daily_filter_boundary="bjt_00",
+            daily_filter_mode="close_vs_ma", daily_filter_scope="both",
+            daily_filter_ma_type="ma", daily_filter_period=50,
+        )
+        instrument = Instrument(
+            inst_id="ETH-USDT-SWAP", inst_type="SWAP", tick_size=Decimal("0.01"),
+            lot_size=Decimal("0.01"), min_size=Decimal("0.01"), state="live",
+        )
+        credentials = Credentials("mock-key", "mock-secret", "mock-passphrase")
+
+        def evaluate(_candles, _config, **_kwargs):  # noqa: ANN001
+            return SignalDecision(
+                signal="short", reason="S273 current short signal", candle_ts=candles[-1].ts,
+                entry_reference=Decimal("2000"), atr_value=Decimal("10"), ema_value=Decimal("2010"),
+            )
+
+        with patch("okx_quant.engine.evaluate_ema55_slope_short_signal", new=evaluate):
+            engine._run_ema55_slope_short_local_strategy(credentials, config, instrument, instrument)
+
+        self.assertEqual(len(opened), 1)
+        self.assertEqual(opened[0]["signal"], "short")
+
+    def test_reapai_v2_recovered_long_gate_denies_submit_api(self) -> None:
+        candles = self._make_candles([str(2000 + index) for index in range(81)])
+        counters = {"cancel": 0, "submit_api": 0}
+
+        class _StopStub:
+            def __init__(self) -> None:
+                self.stopped = False
+
+            def is_set(self) -> bool:
+                return self.stopped
+
+            def wait(self, _timeout: float) -> bool:
+                self.stopped = True
+                return True
+
+        engine = StrategyEngine(object(), lambda _message: None)  # type: ignore[arg-type]
+        engine._stop_event = _StopStub()  # type: ignore[assignment]
+        engine._get_order_with_retry = lambda *args, **kwargs: OkxOrderStatus(  # type: ignore[assignment]
+            ord_id="ord-restored", state="live", side="buy", ord_type="limit",
+            price=Decimal("2300"), avg_price=None, size=Decimal("0.01"),
+            filled_size=Decimal("0"), raw={},
+        )
+        engine._get_candles_with_retry = lambda *args, **kwargs: candles  # type: ignore[assignment]
+
+        def deny_gate(_candles, _config, decision):  # noqa: ANN001
+            return SignalDecision(
+                signal=None, reason="daily gate denied", candle_ts=decision.candle_ts,
+                entry_reference=decision.entry_reference, atr_value=decision.atr_value,
+                ema_value=decision.ema_value,
+            )
+
+        engine._apply_live_daily_filter_to_decision = deny_gate  # type: ignore[assignment]
+
+        def cancel(*_args, **_kwargs):  # noqa: ANN001
+            counters["cancel"] += 1
+            return CancelActiveOrderResult("canceled")
+
+        engine._cancel_active_order = cancel  # type: ignore[assignment]
+        engine._evaluate_dynamic_signal_decision = lambda *_args, **_kwargs: SignalDecision(  # type: ignore[assignment]
+            signal="long", reason="new long signal", candle_ts=candles[-1].ts,
+            entry_reference=Decimal("2310"), atr_value=Decimal("10"), ema_value=Decimal("2315"),
+        )
+        engine._require_reapai_ma50_v2_hedge_mode = lambda *_args: None  # type: ignore[assignment]
+
+        def submit_api(*_args, **_kwargs):  # noqa: ANN001
+            counters["submit_api"] += 1
+            return OkxOrderResult(ord_id="ord-new", cl_ord_id="cl-new", s_code="0", s_msg="accepted", raw={})
+
+        engine._submit_order_with_recovery = submit_api  # type: ignore[assignment]
+        engine._next_client_order_id = lambda *, role: f"{role}-mock"  # type: ignore[assignment]
+        config = StrategyConfig(
+            inst_id="ETH-USDT-SWAP", bar="1H", ema_period=21, trend_ema_period=55,
+            big_ema_period=233, atr_period=10, atr_stop_multiplier=Decimal("2"),
+            atr_take_multiplier=Decimal("4"), order_size=Decimal("0.01"), trade_mode="cross",
+            signal_mode="long_only", position_mode="long_short", environment="demo",
+            tp_sl_trigger_type="mark", strategy_id=STRATEGY_DYNAMIC_LONG_ID, poll_seconds=1,
+            daily_filter_enabled=True, daily_filter_boundary="bjt_00", daily_filter_mode="close_vs_ma",
+            daily_filter_scope="both", daily_filter_ma_type="ma", daily_filter_period=50,
+        )
+        instrument = Instrument(
+            inst_id="ETH-USDT-SWAP", inst_type="SWAP", tick_size=Decimal("0.01"),
+            lot_size=Decimal("0.01"), min_size=Decimal("0.01"), state="live",
+        )
+        active_order = ManagedEntryOrder(
+            ord_id="ord-restored", cl_ord_id="cl-restored", candle_ts=candles[-2].ts,
+            entry_reference=Decimal("2300"), stop_loss=Decimal("2280"), take_profit=Decimal("2340"),
+            stop_loss_algo_cl_ord_id=None, size=Decimal("0.01"), side="buy", signal="long",
+        )
+
+        engine._resume_dynamic_exchange_pending_order_loop(
+            None, config, instrument, active_order=active_order,  # type: ignore[arg-type]
+        )
+
+        self.assertEqual(counters["cancel"], 1)
+        self.assertEqual(counters["submit_api"], 0)
+
     def test_load_daily_filter_confirmed_candles_uses_hourly_history_for_bjt_boundary(self) -> None:
         requested: list[tuple[str, str, int, int]] = []
 
@@ -3422,6 +3695,7 @@ class StrategyEngineTest(TestCase):
         result = engine._submit_dynamic_limit_entry_order(
             None,  # type: ignore[arg-type]
             config,
+            trade_instrument=Instrument("ETH-USDT-SWAP", "SWAP", Decimal("0.1"), Decimal("0.01"), Decimal("0.01"), "live"),
             plan=plan,
             dynamic_stop_only=True,
             trader_virtual_stop_loss_enabled=False,
@@ -3487,6 +3761,7 @@ class StrategyEngineTest(TestCase):
         result = engine._submit_dynamic_limit_entry_order(
             None,  # type: ignore[arg-type]
             config,
+            trade_instrument=Instrument("DOGE-USDT-SWAP", "SWAP", Decimal("0.00001"), Decimal("1"), Decimal("1"), "live"),
             plan=plan,
             dynamic_stop_only=True,
             trader_virtual_stop_loss_enabled=False,
