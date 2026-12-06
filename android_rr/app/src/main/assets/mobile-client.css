@@ -75,6 +75,10 @@ button:focus-visible,input:focus-visible,select:focus-visible {outline:2px solid
 .pair-search-toggle {display:grid;place-items:center;padding:6px;width:34px;min-height:32px;}
 #search { width:100%;margin:0 0 8px;}
 #pairs {max-height:calc(100dvh - 190px);overflow-y:auto;}
+.pair-entry {display:grid;grid-template-columns:minmax(0,1fr) 30px;align-items:stretch;gap:2px;}
+.pair-entry .pair {min-width:0;}
+.pair-favorite {align-self:center;min-height:32px;padding:2px;color:var(--mint);background:transparent;border:0;font-size:17px;}
+.pair-empty {padding:9px;color:var(--dim);font-size:11px;}
 .pair {width:100%;padding:9px 7px;min-height:53px;display:grid;grid-template-columns:minmax(0,1fr) auto;gap:3px 4px;align-items:center;text-align:left;color:var(--paper);background:transparent;border:1px solid transparent;}
 .pair.active {background:#1a302c;border-color:#2d5045;}
 .pair strong {font-size:13px;overflow-wrap:anywhere;}.pair small {grid-column:1/-1;font-size:10px;color:var(--dim);overflow-wrap:anywhere;}
@@ -88,6 +92,7 @@ button:focus-visible,input:focus-visible,select:focus-visible {outline:2px solid
 .market-meta b {color:var(--paper);}.market-meta button {display:block;margin-left:auto;margin-top:2px;padding:2px 4px;min-height:29px;background:transparent;border:0;color:#adc2ce;font-size:11px;}
 .card,dialog {background:var(--surface);border:1px solid var(--line);border-radius:10px;}
 .chart-card {overflow:hidden;}.chart-top {padding:5px 9px;border-bottom:1px solid var(--line);}
+#mainChartSlot {display:contents;}
 .timeframes {display:flex;gap:2px;}.timeframes button,#expandChart {font-size:11px;min-height:34px;padding:4px 9px;border:0;background:transparent;color:var(--dim);font-weight:650;}
 .timeframes .active {color:var(--mint);background:#223b34;}#expandChart {padding:4px;color:#d0dbe6;}
 .chart-wrap {position:relative;height:clamp(255px,47dvh,660px);}
@@ -191,6 +196,13 @@ dl {display:grid;grid-template-columns:auto 1fr;gap:7px;margin:12px 0;}dt {color
 }
 /* Unified order book and limit order workspace */
 #orderbookView {max-width:1120px;}
+.book-chart-toolbar {display:flex;gap:7px;align-items:center;}
+.book-chart-pane {min-width:0;overflow:hidden;}
+.book-chart-pane #bookChartSlot {min-width:0;}
+.book-chart-pane #bookChartSlot .chart-card {margin:0;border:0;border-radius:0;}
+.book-chart-pane #bookChartSlot .chart-wrap {height:clamp(240px,38dvh,500px);}
+#orderbookView.book-chart-maximized .book-chart-pane #bookChartSlot .chart-wrap {height:min(70dvh,850px);}
+#orderbookView.book-chart-maximized .trade-workspace,#orderbookView.book-chart-maximized .trade-account {display:none;}
 .trade-header {grid-template-columns:minmax(0,1fr) minmax(100px,175px);gap:10px;padding:14px 16px;border-bottom:1px solid var(--line);background:var(--panel-soft);border-radius:inherit;}
 .trade-header label,.plain-ticket .fields label {min-width:0;color:var(--dim);}
 .trade-header #plainInstId {font-weight:700;}

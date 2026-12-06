@@ -9,6 +9,7 @@ import json
 import os
 import re
 import threading
+import weakref
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import time
@@ -488,6 +489,8 @@ class OkxAccountConfig:
 class OkxRestClient:
     base_url = "https://www.okx.com"
     _OPTION_TICK_BAND_CACHE_TTL_S = 600.0
+    _instances_lock = threading.Lock()
+    _instances: weakref.WeakSet[OkxRestClient] = weakref.WeakSet()
 
     def __init__(self, *, logger: Callable[[str], None] | None = None) -> None:
         self._logger = logger or (lambda _message: None)
@@ -508,6 +511,25 @@ class OkxRestClient:
         self._instrument_cache_by_id: dict[str, Instrument] = {}
         self._option_tick_band_cache_lock = threading.Lock()
         self._option_tick_band_cache: dict[str, tuple[tuple[OptionTickBand, ...], float]] = {}
+        with self._instances_lock:
+            self._instances.add(self)
+
+    @classmethod
+    def reconnect_public_market_data_connections(cls) -> int:
+        """Reconnect instantiated public ticker and candle streams only."""
+        with cls._instances_lock:
+            clients = tuple(cls._instances)
+        connections: set[object] = set()
+        for client in clients:
+            with client._public_ws_lock:
+                connections.update(client._public_ws_connections.values())
+            with client._candle_ws_lock:
+                connections.update(client._candle_ws_connections.values())
+        for connection in connections:
+            reconnect = getattr(connection, "request_reconnect", None)
+            if callable(reconnect):
+                reconnect()
+        return len(connections)
 
     def detach_profile_websockets(self, credentials: Credentials, *, environment: str) -> tuple[object, ...]:
         """Detach private WS connections for one API profile without waiting for them.

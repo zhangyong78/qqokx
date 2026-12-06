@@ -57,6 +57,7 @@ from roll_terminal_qt.profile_access import ensure_profile_unlocked, load_profil
 from roll_terminal_qt.runtime import load_runtime
 from roll_terminal_qt.smart_order_window import SmartOrderQtWindow
 from roll_terminal_qt.orderbook_trading_page import OrderBookTradingPage
+from roll_terminal_qt.network_recovery import NetworkRecoveryDispatcher, NetworkRecoveryMonitor
 from okx_quant.shape_signal_monitor import ShapeSignalMonitor
 from okx_quant.area_shape_monitor import AreaShapeMonitor
 from okx_quant.area_shape_execution_monitor import AreaShapeDemoExecutionMonitor
@@ -971,6 +972,21 @@ class LauncherWindow(QMainWindow):
         healthy = public_online and (private_online or not self._active_profile_name)
         self._workspace_header.set_connection_text(f"{market_text} · {account_text}", healthy)
 
+    @Slot(str)
+    def _on_network_recovered(self, reason: str) -> None:
+        if reason.startswith("网络恢复检查失败"):
+            self.statusBar().showMessage(reason, 8000)
+            return
+        for page in tuple(self._pages.values()):
+            recover = getattr(page, "on_network_recovered", None)
+            if callable(recover):
+                recover()
+        for window in tuple(self._child_windows):
+            recover = getattr(window, "on_network_recovered", None)
+            if callable(recover):
+                recover()
+        self.statusBar().showMessage(f"{reason}，正在恢复行情读取", 5000)
+
     def _begin_shutdown(self) -> None:
         started_at = datetime.now()
         self._shutdown_started_at = started_at
@@ -1030,6 +1046,9 @@ class LauncherWindow(QMainWindow):
             return
         if not bool(getattr(self, "_shutdown_services_requested", False)):
             self._shutdown_services_requested = True
+            monitor = getattr(self, "_network_recovery_monitor", None)
+            if monitor is not None:
+                monitor.stop_monitoring()
             self._shape_signal_monitor.stop()
             self._area_shape_monitor.stop()
             self._area_shape_execution_monitor.stop()
@@ -1037,7 +1056,11 @@ class LauncherWindow(QMainWindow):
         history_running = getattr(self._history_sync_manager, "has_running_threads", lambda: False)
         monitors = (self._shape_signal_monitor, self._area_shape_monitor, self._area_shape_execution_monitor)
         monitors_running = any(getattr(monitor, "is_running", lambda: False)() for monitor in monitors)
-        if history_running() or monitors_running:
+        network_monitor_running = bool(
+            getattr(self, "_network_recovery_monitor", None)
+            and self._network_recovery_monitor.isRunning()
+        )
+        if history_running() or monitors_running or network_monitor_running:
             # Keep Qt and its owner objects alive after the bounded stop wait.
             # A slow REST response must not cause a running QThread to be deleted.
             QTimer.singleShot(50, self._finish_shutdown)
@@ -1670,6 +1693,25 @@ def run(argv: Iterable[str] | None = None) -> int:
     app.aboutToQuit.connect(stop_background_worker)
     app.setStyleSheet(APP_STYLE)
     window = create_root_window(args.module)
+    monitor = NetworkRecoveryMonitor(window)
+    window._network_recovery_monitor = monitor
+    dispatcher = NetworkRecoveryDispatcher(window, window)
+    window._network_recovery_dispatcher = dispatcher
+    button = QPushButton("重连行情", window)
+    button.setToolTip("刷新系统代理并重连公共行情与K线订阅")
+    button.clicked.connect(monitor.request_recovery)
+    status_bar = getattr(window, "statusBar", None)
+    if callable(status_bar):
+        status_bar().addPermanentWidget(button)
+
+    monitor.recovered.connect(dispatcher.dispatch, Qt.ConnectionType.QueuedConnection)
+
+    def stop_network_monitor() -> None:
+        monitor.stop_monitoring()
+        monitor.wait(1500)
+
+    app.aboutToQuit.connect(stop_network_monitor)
+    monitor.start()
     apply_qt_window_icon(window)
     window.show()
     return app.exec()

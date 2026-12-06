@@ -111,6 +111,24 @@ class OkxCandleWsConnection:
         if thread is not None:
             thread.join(timeout=3.0)
 
+    def request_reconnect(self) -> None:
+        """Close the current candle socket; its loop restores active listeners."""
+        loop = self._loop
+        socket = self._socket
+        if loop is None or socket is None or loop.is_closed() or self._stop_event.is_set():
+            return
+        try:
+            loop.call_soon_threadsafe(lambda: asyncio.create_task(self._close_socket(socket)))
+        except RuntimeError:
+            return
+
+    @staticmethod
+    async def _close_socket(socket: Any) -> None:
+        try:
+            await socket.close()
+        except Exception:  # noqa: BLE001
+            return
+
     def watch(self, key: CandleStreamKey, listener: Callable[[Candle, bool], None]) -> Callable[[], None]:
         with self._lock:
             listeners = self._listeners.setdefault(key, set())

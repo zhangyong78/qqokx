@@ -8014,6 +8014,7 @@ class KlineAnalysisWindow(QMainWindow):
                 "ema114": False,
                 "ema233": False,
                 "ema_custom_master": True,
+                "bare_k": False,
                 # These chart overlays are independently controlled per pane.
                 # Keep their existing startup defaults when a pane is first used.
                 "wenhua_formula": True,
@@ -8179,6 +8180,11 @@ class KlineAnalysisWindow(QMainWindow):
         QTimer.singleShot(100, self.refresh_global_font)
         self._apply_default_splitter_sizes()
         self._schedule_chart_layout_refresh(80)
+        if getattr(self, "_network_recovery_pending_read", False):
+            self._network_recovery_pending_read = False
+            self.on_network_recovered()
+        if getattr(self, "_network_recovery_pending_failure", False):
+            self._schedule_network_recovery_retry()
         if self._initial_load_requested:
             return
         self._initial_load_requested = True
@@ -8296,6 +8302,11 @@ class KlineAnalysisWindow(QMainWindow):
             if self._load_request_timer.isActive():
                 self._load_request_timer.stop()
             return
+        if getattr(self, "_network_recovery_pending_read", False):
+            self._network_recovery_pending_read = False
+            self.on_network_recovered()
+        if getattr(self, "_network_recovery_pending_failure", False):
+            self._schedule_network_recovery_retry()
         if self._auto_refresh_btn.isChecked():
             self._refresh_timer.start()
         if self._pending_payload is not None and self._page_ready:
@@ -8780,6 +8791,7 @@ class KlineAnalysisWindow(QMainWindow):
                 "swing_higher_context": self._swing_higher_context_check,
                 "wenhua_formula": self._wenhua_formula_check,
                 "xzzb_ma": self._xzzb_ma_check,
+                "bare_k": self._bare_k_check,
             }.items()},
         }
 
@@ -8846,6 +8858,7 @@ class KlineAnalysisWindow(QMainWindow):
                     self._show_history_trades_check, self._swing_breakout_check, self._swing_atr_buffers_check,
                     self._swing_ema60_check, self._swing_higher_context_check, self._wenhua_formula_check,
                     self._xzzb_ma_check]
+        widgets.append(self._bare_k_check)
         old = [widget.blockSignals(True) for widget in widgets]
         try:
             for widget, value in zip(widgets[:4], view.get("symbols", [])): widget.setCurrentText(str(value))
@@ -8857,7 +8870,7 @@ class KlineAnalysisWindow(QMainWindow):
             self._limit_spin.setValue(max(50, min(5000, int(view.get("limit", 1200)))))
             self._prefer_local_checkbox.setChecked(bool(view.get("local", False)))
             opts = view.get("options", {})
-            for key, widget in zip(("ema15", "sma50", "ema21_55", "ema114", "ema233", "atr10", "best", "average", "primary_average_secondary_normal", "reverse", "day_separators", "shape1h", "shape4h", "shape1d", "shape1w", "shape_ma_touch", "history_trades", "swing_breakout", "swing_atr_buffers", "swing_ema60", "swing_higher_context", "wenhua_formula", "xzzb_ma"), widgets[13:]):
+            for key, widget in zip(("ema15", "sma50", "ema21_55", "ema114", "ema233", "atr10", "best", "average", "primary_average_secondary_normal", "reverse", "day_separators", "shape1h", "shape4h", "shape1d", "shape1w", "shape_ma_touch", "history_trades", "swing_breakout", "swing_atr_buffers", "swing_ema60", "swing_higher_context", "wenhua_formula", "xzzb_ma", "bare_k"), widgets[13:]):
                 widget.setChecked(bool(opts.get(key, widget.isChecked())))
             self._secondary_layout_mode_value = str(view.get("layout", "horizontal"))
             self._secondary_chart_kind_mode = str(view.get("kind", "kline"))
@@ -8879,6 +8892,7 @@ class KlineAnalysisWindow(QMainWindow):
             options["reverse"] = bool(saved.get("reverse", legacy_options.get("reverse", False)))
             for key, fallback in (("ema15", True), ("sma50", True), ("ema21_55", False), ("ema114", False), ("ema233", False), ("ema_custom_master", True)):
                 options[key] = bool(saved.get(key, legacy_options.get(key, fallback)))
+            options["bare_k"] = bool(saved.get("bare_k", legacy_options.get("bare_k", False)))
             # Newer presets store indicator state per chart. Older presets only
             # stored a single global checkbox state; retain that as the fallback.
             options["wenhua_formula"] = bool(saved.get("wenhua_formula", legacy_options.get("wenhua_formula", True)))
@@ -9060,6 +9074,11 @@ class KlineAnalysisWindow(QMainWindow):
         ma_group_layout.setContentsMargins(10, 3, 10, 3)
         ma_group_layout.setSpacing(8)
         ma_group_layout.addWidget(QLabel("均线"))
+        self._bare_k_check = QCheckBox("裸K")
+        self._bare_k_check.setToolTip("只显示原始K线和成交量；隐藏均线、ATR、公式着色、结构指标及策略信号，保留委托、持仓和手绘交易线。")
+        self._bare_k_check.toggled.connect(lambda enabled: self._on_chart_indicator_toggled("bare_k", enabled))
+        ma_group_layout.addWidget(self._bare_k_check)
+
         self._ema9 = QCheckBox("EMA 15")
         self._ema9.setChecked(True)
         self._ema9.setToolTip("显示或隐藏 EMA 15 均线。")
@@ -9072,6 +9091,14 @@ class KlineAnalysisWindow(QMainWindow):
         self._ema21.toggled.connect(lambda enabled: self._on_chart_indicator_toggled("sma50", enabled))
         ma_group_layout.addWidget(self._ema21)
 
+        ma_group_layout.addSpacing(4)
+        ma_group_separator = QFrame()
+        ma_group_separator.setFrameShape(QFrame.Shape.VLine)
+        ma_group_separator.setFrameShadow(QFrame.Shadow.Sunken)
+        ma_group_separator.setFixedHeight(18)
+        ma_group_layout.addWidget(ma_group_separator)
+        ma_group_layout.addSpacing(4)
+
         self._ema21_55_check = QCheckBox("EMA 21/55")
         self._ema21_55_check.setToolTip("同时显示或隐藏 EMA 21 与 EMA 55。")
         self._ema21_55_check.toggled.connect(lambda enabled: self._on_chart_indicator_toggled("ema21_55", enabled))
@@ -9082,16 +9109,24 @@ class KlineAnalysisWindow(QMainWindow):
         self._ema114_check.toggled.connect(lambda enabled: self._on_chart_indicator_toggled("ema114", enabled))
         ma_group_layout.addWidget(self._ema114_check)
 
+        self._ema233_check = QCheckBox("EMA 233")
+        self._ema233_check.setToolTip("在当前选中的图表单独显示或隐藏 EMA 233。")
+        self._ema233_check.toggled.connect(lambda enabled: self._on_chart_indicator_toggled("ema233", enabled))
+        ma_group_layout.addWidget(self._ema233_check)
+
+        ma_group_layout.addSpacing(4)
+        custom_ma_separator = QFrame()
+        custom_ma_separator.setFrameShape(QFrame.Shape.VLine)
+        custom_ma_separator.setFrameShadow(QFrame.Shadow.Sunken)
+        custom_ma_separator.setFixedHeight(18)
+        ma_group_layout.addWidget(custom_ma_separator)
+        ma_group_layout.addSpacing(4)
+
         self._ema_custom_master_check = QCheckBox("EMA 1–4")
         self._ema_custom_master_check.setChecked(True)
         self._ema_custom_master_check.setToolTip("一键显示或隐藏均线设置中的 EMA 1–4；不影响 XZZB。")
         self._ema_custom_master_check.toggled.connect(lambda enabled: self._on_chart_indicator_toggled("ema_custom_master", enabled))
         ma_group_layout.addWidget(self._ema_custom_master_check)
-
-        self._ema233_check = QCheckBox("EMA 233")
-        self._ema233_check.setToolTip("在当前选中的图表单独显示或隐藏 EMA 233。")
-        self._ema233_check.toggled.connect(lambda enabled: self._on_chart_indicator_toggled("ema233", enabled))
-        ma_group_layout.addWidget(self._ema233_check)
 
         self._atr10_check = QCheckBox("ATR 10")
         self._atr10_check.setToolTip("在K线图下方显示或隐藏 Wilder ATR(10) 波动率曲线。")
@@ -11299,6 +11334,7 @@ class KlineAnalysisWindow(QMainWindow):
             (self._wenhua_formula_check, "wenhua_formula"),
             (self._xzzb_ma_check, "xzzb_ma"),
             (self._swing_breakout_check, "swing_breakout"),
+            (self._bare_k_check, "bare_k"),
         ):
             previous = widget.blockSignals(True)
             widget.setChecked(options[key])
@@ -11307,7 +11343,7 @@ class KlineAnalysisWindow(QMainWindow):
 
     def _on_chart_indicator_toggled(self, key: str, enabled: bool) -> None:
         """Keep XZZB/structure visibility independent for each chart pane."""
-        if key not in {"ema15", "sma50", "ema21_55", "ema114", "ema233", "ema_custom_master", "wenhua_formula", "xzzb_ma", "swing_breakout"}:
+        if key not in {"ema15", "sma50", "ema21_55", "ema114", "ema233", "ema_custom_master", "wenhua_formula", "xzzb_ma", "swing_breakout", "bare_k"}:
             return
         self._chart_display_options[self._active_chart_target][key] = bool(enabled)
         settings = self._chart_ma_settings.get(self._active_chart_target)
@@ -13463,8 +13499,35 @@ class KlineAnalysisWindow(QMainWindow):
             elif not still_waiting and retry_timer.isActive():
                 retry_timer.stop()
 
+    def on_network_recovered(self) -> None:
+        """Retry the current active chart read after connectivity returns."""
+        if bool(getattr(self, "_shutdown_requested", False)):
+            return
+        if not self._network_retry_allowed():
+            self._network_recovery_pending_read = True
+            return
+        self._network_recovery_pending_read = False
+        loader = getattr(self, "_loader", None)
+        if loader is not None and loader.isRunning():
+            self._network_recovery_reload_pending = True
+            return
+        self._load_data(refresh_trade_history=False, enable_alerts=False, enable_shape_signals=False)
+
+    def _network_retry_allowed(self) -> bool:
+        if bool(getattr(self, "_shutdown_requested", False)) or not self._page_active or not self.isVisible():
+            return False
+        window = self.window()
+        return window is None or not window.isMinimized()
+
     @Slot()
-    def _load_data(self, *, refresh_linked_charts: bool = True) -> None:
+    def _load_data(
+        self,
+        *,
+        refresh_linked_charts: bool = True,
+        refresh_trade_history: bool = True,
+        enable_alerts: bool = True,
+        enable_shape_signals: bool | None = None,
+    ) -> None:
         if bool(getattr(self, "_shutdown_requested", False)) or not self._page_active:
             return
         symbol = self._selected_symbol()
@@ -13529,14 +13592,15 @@ class KlineAnalysisWindow(QMainWindow):
                 local_only=self._preview_mode or self._prefer_local_checkbox.isChecked(),
                 average_kline=self._primary_average_kline_enabled(),
                 workspace_entry=workspace_entry,
-                enable_alerts=not self._preview_mode,
-                enable_shape_signals=self.pattern_signals_enabled(),
+                enable_alerts=not self._preview_mode and enable_alerts,
+                enable_shape_signals=(self.pattern_signals_enabled() if enable_shape_signals is None
+                                      else bool(enable_shape_signals)),
             )
         self._loader.loaded.connect(self._on_data_loaded)
         self._loader.failed.connect(self._on_data_failed)
         self._loader.finished.connect(self._on_loader_finished)
         self._loader.start()
-        if not self._preview_mode:
+        if not self._preview_mode and refresh_trade_history:
             self._load_history_trades()
         if self._secondary_chart_check.isChecked() and self._use_native_chart:
             if refresh_linked_charts:
@@ -13559,6 +13623,18 @@ class KlineAnalysisWindow(QMainWindow):
     @Slot()
     def _on_loader_finished(self) -> None:
         self._release_finished_loader("_loader")
+        if getattr(self, "_network_recovery_reload_pending", False):
+            self._network_recovery_reload_pending = False
+            if self._network_retry_allowed():
+                QTimer.singleShot(
+                    0,
+                    lambda: self._load_data(
+                        refresh_trade_history=False,
+                        enable_alerts=False,
+                        enable_shape_signals=False,
+                    ),
+                )
+            return
         self._schedule_pending_reload_if_ready()
 
     def _retire_loader(self, attribute: str) -> None:
@@ -14027,6 +14103,11 @@ class KlineAnalysisWindow(QMainWindow):
             if self._active_primary_request_key != self._current_primary_request_key():
                 self._set_status("主图结果已过期，正在刷新最新选择...")
                 return
+            self._network_recovery_attempts = 0
+            self._network_recovery_pending_failure = False
+            retry_timer = getattr(self, "_network_recovery_retry_timer", None)
+            if retry_timer is not None:
+                retry_timer.stop()
             payload = self._mark_preview_signal(payload)
             self._pending_payload = payload
             self._loaded_primary_request_key = self._active_primary_request_key
@@ -14312,10 +14393,50 @@ class KlineAnalysisWindow(QMainWindow):
         if request_id != self._active_request_id:
             return
         self._set_status(f"加载失败：{message}")
+        if self._looks_like_network_failure(message):
+            self._schedule_network_recovery_retry()
         if self._page_active and self._use_native_chart and self._native_chart is not None:
             self._native_chart.setTitle(f"加载失败：{message}")
         elif self._page_active:
             self._run_js("window.handleChartWarning(%s);" % json.dumps(message))
+
+    @staticmethod
+    def _looks_like_network_failure(message: str) -> bool:
+        text = str(message or "").casefold()
+        return any(
+            marker in text
+            for marker in (
+                "urlopen", "timed out", "timeout", "connection", "proxy", "network", "winerror",
+                "10054", "10060", "10061", "远程主机", "网络", "连接", "代理",
+            )
+        )
+
+    def _schedule_network_recovery_retry(self) -> None:
+        attempts = int(getattr(self, "_network_recovery_attempts", 0))
+        self._network_recovery_pending_failure = True
+        if not self._network_retry_allowed():
+            return
+        timer = getattr(self, "_network_recovery_retry_timer", None)
+        if timer is None:
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(self._request_network_recovery_retry)
+            self._network_recovery_retry_timer = timer
+        if not timer.isActive():
+            timer.start(min(1500 * (2 ** min(attempts, 5)), 30000))
+
+    @Slot()
+    def _request_network_recovery_retry(self) -> None:
+        attempts = int(getattr(self, "_network_recovery_attempts", 0))
+        if not self._network_retry_allowed():
+            return
+        self._network_recovery_attempts = attempts + 1
+        self._network_recovery_pending_failure = True
+        loader = getattr(self, "_loader", None)
+        if loader is not None and loader.isRunning():
+            self._network_recovery_reload_pending = True
+            return
+        self._load_data(refresh_trade_history=False, enable_alerts=False, enable_shape_signals=False)
 
     @Slot(int, str)
     def _on_secondary_data_failed(self, request_id: int, message: str) -> None:
@@ -14490,8 +14611,9 @@ class KlineAnalysisWindow(QMainWindow):
             return
         display_payload = self._display_payload_for_chart(payload, is_secondary=False)
         period = self._period_combo.currentText().strip()
+        bare_k = bool(self._chart_display_options["primary"].get("bare_k", False))
         signal_markers = self._filter_replay_signal_markers_for_chart(
-            display_payload.signal_markers,
+            [] if bare_k else display_payload.signal_markers,
             period=period,
             is_secondary=False,
         )
@@ -14508,21 +14630,21 @@ class KlineAnalysisWindow(QMainWindow):
                 "ema55": _ema_chart_points(display_payload.candles, 55),
             },
             "show": {
-                "ema9": self._ema9.isChecked(),
-                "ema21": self._ema21.isChecked(),
-                "emaPair": self._ema21_55_check.isChecked() and not self._best_parameter_indicators_check.isChecked(),
-                "atr10": self._atr10_check.isChecked(),
+                "ema9": self._ema9.isChecked() and not bare_k,
+                "ema21": self._ema21.isChecked() and not bare_k,
+                "emaPair": self._ema21_55_check.isChecked() and not self._best_parameter_indicators_check.isChecked() and not bare_k,
+                "atr10": self._atr10_check.isChecked() and not bare_k,
             },
             "atr10": [
                 {"time": int(display_payload.candles[index]["time"]), "value": value}
                 for index, value in enumerate(_atr_chart_values(display_payload.candles, 10))
                 if value is not None
-            ] if self._atr10_check.isChecked() else [],
+            ] if self._atr10_check.isChecked() and not bare_k else [],
             "period": period,
-            "trend": trend_payload,
+            "trend": [] if bare_k else trend_payload,
             "signals": signal_markers,
             "boxes": self._visible_box_overlays(display_payload),
-            "channels": self._visible_channel_overlays(display_payload),
+            "channels": [] if bare_k else self._visible_channel_overlays(display_payload),
         }
         try:
             self._run_js(f"window.applyChartData({json.dumps(payload_map)});")
@@ -15084,20 +15206,21 @@ class KlineAnalysisWindow(QMainWindow):
         # XZZB and swing-structure overlays use the current pane's OHLC data,
         # so they can also be shown on DVOL/volatility candles.
         pane_options = self._chart_display_options[display_target]
-        show_wenhua_formula = pane_options["wenhua_formula"]
+        bare_k = bool(pane_options.get("bare_k", False))
+        show_wenhua_formula = pane_options["wenhua_formula"] and not bare_k
 
         min_price = min(float(item["low"]) for item in candles)
         max_price = max(float(item["high"]) for item in candles)
         candle_price_span = max_price - min_price
-        show_atr = self._atr10_check.isChecked() and not (is_secondary and self._all_charts_volatility_enabled())
+        show_atr = self._atr10_check.isChecked() and not bare_k and not (is_secondary and self._all_charts_volatility_enabled())
         atr_values = _atr_chart_values(candles, 10) if show_atr else []
         overlay_values: list[list[float]] = []
         indicator_series: list[dict[str, Any]] = []
         workspace_lines: list[dict[str, object]] = []
         workspace_rr_items: list[dict[str, object]] = []
-        trend_indicators = payload.trend_indicator if _supports_trend_indicator(period) else []
+        trend_indicators = payload.trend_indicator if _supports_trend_indicator(period) and not bare_k else []
         symbol = (display_symbol or self._selected_symbol()).strip().upper()
-        show_structure_overlay = pane_options["swing_breakout"]
+        show_structure_overlay = pane_options["swing_breakout"] and not bare_k
         show_atr_buffers = show_structure_overlay and self._swing_atr_buffers_check.isChecked()
         show_ema60_context = show_structure_overlay and self._swing_ema60_check.isChecked()
         show_higher_context = show_structure_overlay and self._swing_higher_context_check.isChecked()
@@ -15211,7 +15334,7 @@ class KlineAnalysisWindow(QMainWindow):
         elif candle_series is not None:
             chart.addSeries(candle_series)
 
-        if not is_secondary and self._best_parameter_indicators_check.isChecked():
+        if not bare_k and not is_secondary and self._best_parameter_indicators_check.isChecked():
             best_closes = [float(item["close"]) for item in candles]
             line_specs = tuple(
                 (
@@ -15235,34 +15358,35 @@ class KlineAnalysisWindow(QMainWindow):
                 )
             )
         else:
+            custom_ma_master_enabled = bool(pane_options.get("ema_custom_master", True)) and not bare_k
             line_specs = (
-                ("EMA 15", payload.ema_9, pane_options["ema15"], _CHART_EMA15_COLOR, _EMA15_LINE_WIDTH),
-                ("SMA 50", payload.ema_21, pane_options["sma50"], _CHART_SMA50_COLOR, _SMA50_LINE_WIDTH),
+                ("EMA 15", payload.ema_9, pane_options["ema15"] and not bare_k, _CHART_EMA15_COLOR, _EMA15_LINE_WIDTH),
+                ("SMA 50", payload.ema_21, pane_options["sma50"] and not bare_k, _CHART_SMA50_COLOR, _SMA50_LINE_WIDTH),
                 (
                     "EMA 21",
                     _ema_chart_points(candles, 21),
-                    pane_options["ema21_55"],
+                    pane_options["ema21_55"] and custom_ma_master_enabled,
                     _CHART_EMA21_COLOR,
                     _EMA15_LINE_WIDTH,
                 ),
                 (
                     "EMA 55",
                     _ema_chart_points(candles, 55),
-                    pane_options["ema21_55"],
+                    pane_options["ema21_55"] and custom_ma_master_enabled,
                     _CHART_EMA55_COLOR,
                     _SMA50_LINE_WIDTH,
                 ),
                 (
                     "EMA 114",
                     _ema_chart_points(candles, 114),
-                    pane_options["ema114"],
+                    pane_options["ema114"] and custom_ma_master_enabled,
                     "#f59e0b",
                     1,
                 ),
                 (
                     "EMA 233",
                     _ema_chart_points(candles, 233),
-                    pane_options["ema233"],
+                    pane_options["ema233"] and custom_ma_master_enabled,
                     "#ec4899",
                     1,
                 ),
@@ -15271,12 +15395,12 @@ class KlineAnalysisWindow(QMainWindow):
             if isinstance(custom_ma, list) and len(custom_ma) == 4:
                 line_specs = line_specs[:2] + tuple(
                     (f"EMA {int(item['period'])}", _ema_chart_points(candles, int(item["period"])),
-                     bool(item["visible"]) and bool(pane_options["ema_custom_master"]), str(item["color"]), float(item["width"]))
+                     bool(item["visible"]) and bool(pane_options["ema_custom_master"]) and not bare_k, str(item["color"]), float(item["width"]))
                     for item in custom_ma
                 )
-        if pane_options["xzzb_ma"]:
+        if pane_options["xzzb_ma"] and not bare_k:
             line_specs = (*line_specs, *((label, points, True, color, 1) for label, points, color in _xzzb_ma_chart_specs(candles)))
-        if show_ema60_context:
+        if show_ema60_context and not bare_k:
             line_specs = (*line_specs, ("EMA60背景", _ema_chart_points(candles, 60), True, "#fb923c", 1))
         for line_index, (label, points, enabled, color, width) in enumerate(line_specs):
             if not enabled:
@@ -15542,10 +15666,10 @@ class KlineAnalysisWindow(QMainWindow):
                 show_atr=show_atr,
                 chart_note_lines=chart_note_lines,
                 trend_indicators=trend_indicators,
-                signal_markers=chart_signal_markers,
+                signal_markers=[] if bare_k else chart_signal_markers,
                 history_trade_markers=history_trade_markers,
                 box_overlays=self._visible_box_overlays(payload),
-                channel_overlays=self._visible_channel_overlays(payload),
+                channel_overlays=[] if bare_k else self._visible_channel_overlays(payload),
                 structure_overlay=structure_overlay,
                 workspace_lines=workspace_lines if show_workspace_lines else [],
                 workspace_rr_items=workspace_rr_items if include_workspace_lines else [],
@@ -15557,7 +15681,7 @@ class KlineAnalysisWindow(QMainWindow):
                 restore_state=restore_state,
             )
             if chart_view is self._native_chart_view:
-                if self._best_parameter_indicators_check.isChecked():
+                if self._best_parameter_indicators_check.isChecked() and not self._chart_display_options["primary"].get("bare_k", False):
                     future_ma_specs = [
                         (ma_type, line_period, color, 2)
                         for _label, ma_type, line_period, color in _best_parameter_indicator_specs(
@@ -15569,19 +15693,19 @@ class KlineAnalysisWindow(QMainWindow):
                 else:
                     future_ma_specs = []
                     primary_options = self._chart_display_options["primary"]
-                    if primary_options["ema15"]:
+                    if primary_options["ema15"] and not primary_options.get("bare_k", False):
                         future_ma_specs.append(("ema", 15, _CHART_EMA15_COLOR, _EMA15_LINE_WIDTH))
-                    if primary_options["sma50"]:
+                    if primary_options["sma50"] and not primary_options.get("bare_k", False):
                         future_ma_specs.append(("sma", 50, _CHART_SMA50_COLOR, _SMA50_LINE_WIDTH))
                     custom_ma = self._chart_ma_settings.get("primary")
                     if custom_ma:
-                        future_ma_specs.extend(("ema", int(item["period"]), str(item["color"]), float(item["width"])) for item in custom_ma if item["visible"] and primary_options["ema_custom_master"])
-                    elif primary_options["ema21_55"]:
+                        future_ma_specs.extend(("ema", int(item["period"]), str(item["color"]), float(item["width"])) for item in custom_ma if item["visible"] and primary_options["ema_custom_master"] and not primary_options.get("bare_k", False))
+                    elif primary_options["ema21_55"] and primary_options.get("ema_custom_master", True) and not primary_options.get("bare_k", False):
                         future_ma_specs.append(("ema", 21, _CHART_EMA21_COLOR, _EMA15_LINE_WIDTH))
                         future_ma_specs.append(("ema", 55, _CHART_EMA55_COLOR, _SMA50_LINE_WIDTH))
-                    if not custom_ma and primary_options["ema114"]:
+                    if not custom_ma and primary_options["ema114"] and primary_options.get("ema_custom_master", True) and not primary_options.get("bare_k", False):
                         future_ma_specs.append(("ema", 114, "#f59e0b", 1))
-                    if not custom_ma and primary_options["ema233"]:
+                    if not custom_ma and primary_options["ema233"] and primary_options.get("ema_custom_master", True) and not primary_options.get("bare_k", False):
                         future_ma_specs.append(("ema", 233, "#ec4899", 1))
                 chart_view.set_future_ma_specs(future_ma_specs)
                 self._restore_area_shape_projection(chart_view, symbol=symbol, period=period)

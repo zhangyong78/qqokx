@@ -97,10 +97,10 @@
   let equityCatalogPromise = null;
   let equityCatalogRows = null;
 
-  async function catalog() {
+  async function catalog(signal) {
     const [swaps, swapTickers] = await Promise.all([
-      request('/api/v5/public/instruments', { instType: 'SWAP' }),
-      request('/api/v5/market/tickers', { instType: 'SWAP' })
+      request('/api/v5/public/instruments', { instType: 'SWAP' }, signal),
+      request('/api/v5/market/tickers', { instType: 'SWAP' }, signal)
     ]);
     const swapTickerMap = new Map(swapTickers.map(ticker => [ticker.instId, ticker]));
     const rows = swaps
@@ -111,6 +111,18 @@
       });
 
     return rows.sort((a, b) => b.turnover - a.turnover);
+  }
+
+  async function spotCatalog() {
+    const [instruments, tickers] = await Promise.all([
+      request('/api/v5/public/instruments', { instType: 'SPOT' }),
+      request('/api/v5/market/tickers', { instType: 'SPOT' })
+    ]);
+    const tickerMap = new Map(tickers.map(ticker => [ticker.instId, ticker]));
+    return instruments
+      .filter(item => item.state === 'live')
+      .map(item => catalogRow(item, tickerMap.get(item.instId), false))
+      .sort((a, b) => b.turnover - a.turnover);
   }
 
   async function equities() {
@@ -163,35 +175,55 @@
     return Number.isFinite(limit) && limit > 0 ? Math.min(limit, 300) : 300;
   }
 
-  async function olderCandles(instId, tf, beforeTs, signal) {
+  function normalizeMarkCandles(rows, volumeRows, beforeTs, includeForming = false) {
+    const marks = normalizeCandles(rows.map(row => [row[0], row[1], row[2], row[3], row[4], '0', '0', '0', row[5]]), beforeTs, includeForming);
+    if (!volumeRows) return marks;
+    const volumes = new Map(normalizeCandles(volumeRows, beforeTs, includeForming).map(row => [row.ts, row.volume]));
+    return marks.map(row => ({ ...row, volume: volumes.get(row.ts) || 0 }));
+  }
+
+  async function olderCandles(instId, tf, beforeTs, signal, instType) {
     const before = Number(beforeTs);
     if (!instId || !tf || !Number.isFinite(before) || before <= 0) {
       throw new Error('历史K线参数无效');
     }
-    const rows = await request('/api/v5/market/history-candles', {
-      instId, bar: tf, after: String(Math.floor(before)), limit: '300'
+    const markPrice = instType === 'OPTION';
+    const rows = await request(markPrice ? '/api/v5/market/history-mark-price-candles' : '/api/v5/market/history-candles', {
+      instId, bar: tf, after: String(Math.floor(before)), limit: markPrice ? '100' : '300'
     }, signal);
-    return normalizeCandles(rows, before);
+    if (!markPrice) return normalizeCandles(rows, before);
+    const volumeRows = await request('/api/v5/market/history-candles', {
+      instId, bar: tf, after: String(Math.floor(before)), limit: '100'
+    }, signal);
+    return normalizeMarkCandles(rows, volumeRows, before);
   }
 
   async function chart(instId, instType, tf, options = {}) {
     const limit = candleLimit(options.limit);
-    const candleRequest = request('/api/v5/market/candles', { instId, bar: tf, limit: String(limit) }, options.signal);
+    const markPrice = instType === 'OPTION';
+    const markLimit = Math.min(limit, 100);
+    const candlePath = markPrice ? '/api/v5/market/mark-price-candles' : '/api/v5/market/candles';
+    const candleRequest = request(candlePath, { instId, bar: tf, limit: String(markPrice ? markLimit : limit) }, options.signal);
     if (options.includeMeta === false) {
-      return { candles: normalizeCandles(await candleRequest, undefined, true) };
+      const [rows, volumeRows] = await Promise.all([candleRequest, markPrice ? request('/api/v5/market/candles', { instId, bar: tf, limit: String(limit) }, options.signal) : Promise.resolve(null)]);
+      return { candles: markPrice ? normalizeMarkCandles(rows, volumeRows, undefined, true) : normalizeCandles(rows, undefined, true) };
     }
-    const [candleRows, marks, tickers] = await Promise.all([
+    const [candleRows, volumeRows, marks, tickers, underlyingRows] = await Promise.all([
       candleRequest,
-      request('/api/v5/public/mark-price', { instType, instId }, options.signal),
-      request('/api/v5/market/ticker', { instId }, options.signal)
+      markPrice ? request('/api/v5/market/candles', { instId, bar: tf, limit: String(limit) }, options.signal) : Promise.resolve(null),
+      instType === 'SPOT' ? Promise.resolve([]) : request('/api/v5/public/mark-price', { instType, instId }, options.signal),
+      request('/api/v5/market/ticker', { instId }, options.signal),
+      markPrice ? request('/api/v5/market/index-tickers', { instId: instId.split('-').slice(0, 2).join('-') }, options.signal) : Promise.resolve([])
     ]);
     const ticker = tickers[0] || null;
     const markValue = finitePositive(marks[0]?.markPx);
     return {
-      candles: normalizeCandles(candleRows, undefined, true),
+      candles: markPrice ? normalizeMarkCandles(candleRows, volumeRows, undefined, true) : normalizeCandles(candleRows, undefined, true),
       mark: markValue,
       last: finitePositive(ticker?.last),
-      change: percentChange(ticker)
+      change: percentChange(ticker),
+      underlyingFamily: markPrice ? instId.split('-').slice(0, 2).join('-') : null,
+      underlyingRef: finitePositive(underlyingRows[0]?.idxPx)
     };
   }
 
@@ -327,5 +359,5 @@
     return rate;
   }
 
-  window.RRMarket = { catalog, equities, chart, olderCandles, search, positionDetails, productSpecs, currencyRate };
+  window.RRMarket = { catalog, spotCatalog, equities, chart, olderCandles, search, positionDetails, productSpecs, currencyRate };
 })();

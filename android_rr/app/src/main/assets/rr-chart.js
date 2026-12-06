@@ -31,6 +31,7 @@
   let emaSource = null;
   let emaCache = new Map();
   let crosshairPoint = null;
+  let cursorInstrument = null;
   let displayOptions = { average: false, reverse: false, xzzb: false, structure: false, ema15ma50:false };
   let pendingCandles = null;
   const MIN_VISIBLE = 20, MAX_VISIBLE = 240;
@@ -55,8 +56,15 @@
     return element;
   }
 
+  function priceDigits(value) {
+    const [coefficient, exponentText] = String(Math.abs(Number(value))).toLowerCase().split('e');
+    const fractionDigits = (coefficient.split('.')[1] || '').length;
+    const exponent = Number(exponentText || 0);
+    return Math.max(0, Math.min(10, fractionDigits - exponent));
+  }
+
   function formatPrice(value) {
-    const digits = Math.max(0, Math.min(10, (String(tickSize).split('.')[1] || '').replace(/0+$/, '').length));
+    const digits = priceDigits(tickSize);
     return Number(value).toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits });
   }
 
@@ -151,7 +159,22 @@
     infoText.setAttribute('fill', colors.paper);
     const index = bounds.viewStart + localIndex;
     const volume = Number(candle.volume ?? candle.vol);
-    const rows = [
+    const optionReference = Number(cursorInstrument?.reference);
+    const isOptionChart = cursorInstrument?.type === 'OPTION';
+    const optionPrice = value => {
+      const premium = formatPrice(value);
+      return optionReference > 0 ? `${premium} ≈ ${(Number(value) * optionReference).toLocaleString('en-US',{maximumFractionDigits:4})} USDT` : premium;
+    };
+    const rows = isOptionChart ? [
+      `标记价格K线 · ${candle.closed === false ? '最新（未收盘）' : '已收盘'}`,
+      `开 ${optionPrice(candle.open)}`,
+      `高 ${optionPrice(candle.high)}`,
+      `低 ${optionPrice(candle.low)}`,
+      `收 ${optionPrice(candle.close)}`,
+      `游标 ${optionPrice(price)}`,
+      ...(optionReference > 0 ? [`基准 ${cursorInstrument.family || '标的'} ${optionReference.toLocaleString('en-US',{maximumFractionDigits:2})}（当前参考价）`] : []),
+      ...(Number.isFinite(volume) && volume > 0 ? [`成交量 ${volume.toLocaleString('en-US',{maximumFractionDigits:4})}`] : [])
+    ] : [
       `开 ${formatPrice(candle.open)}  高 ${formatPrice(candle.high)}`,
       `低 ${formatPrice(candle.low)}  收 ${formatPrice(candle.close)}${Number.isFinite(volume) ? `  量 ${volume.toLocaleString('en-US',{maximumFractionDigits:4})}` : ''}`
     ];
@@ -164,7 +187,7 @@
     if(displayOptions.ema15ma50){for(const [label,values] of [['EMA15',emaValues(15,emaCandlesSource)],['MA50',smaSeries(emaCandlesSource,50)]]){const value=values[index];if(value!=null&&Number.isFinite(value))activeEma.push(`${label} ${formatPrice(value)}`);}}
     for (let i = 0; i < activeEma.length; i += 2) rows.push(activeEma.slice(i, i + 2).join('  '));
     while (infoText.firstChild) infoText.removeChild(infoText.firstChild);
-    const infoX = bounds.plot.x + 4, infoY = bounds.plot.y + 22, infoWidth = Math.min(bounds.plot.w - 8, Math.max(140, Math.min(210, bounds.width - 30)));
+    const infoX = bounds.plot.x + 4, infoY = bounds.plot.y + 22, infoWidth = Math.min(bounds.plot.w - 8, Math.max(isOptionChart ? 240 : 140, Math.min(isOptionChart ? 360 : 210, bounds.width - 30)));
     const rowHeight = 11, infoHeight = rows.length * rowHeight + 8;
     infoBg.setAttribute('x', infoX); infoBg.setAttribute('y', infoY); infoBg.setAttribute('width', infoWidth); infoBg.setAttribute('height', infoHeight);
     rows.forEach((row, i) => infoText.appendChild(node('tspan', { x: infoX + 5, y: infoY + 13 + i * rowHeight }, row)));
@@ -495,7 +518,7 @@
 
   window.RRChart = {
     setDisplayOptions(options) { displayOptions = { ...displayOptions, ...(options || {}) }; queueRender(); },
-    draw(nextCandles, nextPlan, nextEmaPeriods, nextTick, onDrag, onViewportChange, orderRows, nextEmaSlots, nextPositions) {
+    draw(nextCandles, nextPlan, nextEmaPeriods, nextTick, onDrag, onViewportChange, orderRows, nextEmaSlots, nextPositions, nextCursorInstrument) {
       const next = Array.isArray(nextCandles) ? nextCandles : [];
       if (pointerGesture && candles.length && candles !== next) pendingCandles = next;
       else applyCandles(next);
@@ -504,6 +527,7 @@
         order && ['live', 'partially_filled'].includes(String(order.state || '').toLowerCase())
       ) : [];
       positionOverlays = Array.isArray(nextPositions) ? nextPositions.filter(position => position && Number(position.avgPx) > 0 && Number(position.pos) !== 0) : [];
+      cursorInstrument = nextCursorInstrument && typeof nextCursorInstrument === 'object' ? nextCursorInstrument : null;
       emaPeriods = Array.isArray(nextEmaPeriods) ? nextEmaPeriods.filter(value => Number(value) > 0) : [];
       emaSlots = Array.isArray(nextEmaSlots) ? nextEmaSlots : emaPeriods.map((_, index) => index);
       tickSize = Number(nextTick) || 0;

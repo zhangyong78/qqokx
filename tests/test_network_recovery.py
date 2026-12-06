@@ -2,10 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
+import time
 from unittest.mock import AsyncMock, Mock, patch
 from urllib.error import URLError
+import weakref
 
 import pytest
+from PySide6.QtCore import QCoreApplication
 
 from okx_quant import network_transport, websockets_compat
 from okx_quant.models import Credentials
@@ -14,6 +18,8 @@ from okx_quant.okx_candle_ws import CandleStreamKey, OkxCandleWsConnection
 from okx_quant.okx_client import OkxApiError, OkxRestClient
 from okx_quant.okx_private_ws import OkxPrivateWsConnection, OkxPrivateWsConnectionUnavailable
 from okx_quant.okx_public_ws import OkxPublicWsConnection
+from roll_terminal_qt.network_recovery import NetworkRecoveryMonitor
+from roll_terminal_qt.kline_analysis_window import KlineAnalysisWindow
 
 
 def test_http_transport_refreshes_proxy_changes_and_removal() -> None:
@@ -98,6 +104,132 @@ def test_half_open_websocket_times_out_when_ping_has_no_response() -> None:
     with pytest.raises(asyncio.TimeoutError):
         asyncio.run(websockets_compat.receive_okx_websocket(socket, idle_timeout=0.01, pong_timeout=0.01))
     socket.send.assert_awaited_once_with("ping")
+
+
+@pytest.mark.parametrize(
+    ("connection", "socket_attribute"),
+    [(OkxPublicWsConnection(environment="demo"), "_socket"),
+     (OkxCandleWsConnection(environment="demo"), "_socket")],
+)
+def test_market_stream_manual_reconnect_closes_socket_on_its_loop(connection, socket_attribute) -> None:
+    socket = AsyncMock()
+
+    class Loop:
+        def is_closed(self) -> bool:
+            return False
+
+        def call_soon_threadsafe(self, callback) -> None:
+            self.callback = callback
+
+    loop = Loop()
+    connection._loop = loop
+    setattr(connection, socket_attribute, socket)
+    connection.request_reconnect()
+
+    async def run_close() -> None:
+        loop.callback()
+        await asyncio.sleep(0)
+
+    asyncio.run(run_close())
+    socket.close.assert_awaited_once()
+
+
+def test_desktop_manual_recovery_refreshes_proxy_and_only_public_streams() -> None:
+    client = OkxRestClient()
+    public = Mock()
+    candle = Mock()
+    private = Mock()
+    client._public_ws_connections["demo"] = public
+    client._candle_ws_connections["demo"] = candle
+    client._private_ws_connections[("key", "profile", "demo")] = private
+    recovered = threading.Event()
+    reasons: list[str] = []
+    monitor = NetworkRecoveryMonitor()
+    monitor.recovered.connect(lambda reason: (reasons.append(reason), recovered.set()))
+    app = QCoreApplication.instance() or QCoreApplication([])
+    with (
+        patch.object(OkxRestClient, "_instances", weakref.WeakSet([client])),
+        patch("roll_terminal_qt.network_recovery.refresh_http_proxy_settings") as refresh_proxy,
+        patch.object(monitor, "_read_system_proxies", return_value=()),
+    ):
+        monitor.start()
+        monitor.request_recovery()
+        deadline = time.monotonic() + 2
+        while not recovered.is_set() and time.monotonic() < deadline:
+            app.processEvents()
+            recovered.wait(0.01)
+        assert recovered.is_set()
+        monitor.stop_monitoring()
+        assert monitor.wait(1500)
+    refresh_proxy.assert_called_once_with()
+    public.request_reconnect.assert_called_once_with()
+    candle.request_reconnect.assert_called_once_with()
+    private.request_reconnect.assert_not_called()
+    assert reasons == ["手动重连"]
+
+
+def test_desktop_route_notification_uses_shared_recovery_path() -> None:
+    callback_ready = threading.Event()
+    recovery_done = threading.Event()
+    callbacks: list[object] = []
+    app = QCoreApplication.instance() or QCoreApplication([])
+    monitor = NetworkRecoveryMonitor()
+
+    def register(callback) -> tuple[None, None]:  # noqa: ANN001
+        callbacks.append(callback)
+        callback_ready.set()
+        return None, None
+
+    with (
+        patch(
+            "roll_terminal_qt.network_recovery._register_route_change",
+            side_effect=register,
+        ),
+        patch.object(monitor, "_read_system_proxies", return_value=()),
+        patch("roll_terminal_qt.network_recovery.refresh_http_proxy_settings") as refresh_proxy,
+        patch.object(
+            OkxRestClient,
+            "reconnect_public_market_data_connections",
+            side_effect=lambda: recovery_done.set(),
+        ),
+    ):
+        monitor.start()
+        assert callback_ready.wait(1)
+        callbacks[0]()
+        deadline = time.monotonic() + 2
+        while not recovery_done.is_set() and time.monotonic() < deadline:
+            app.processEvents()
+            recovery_done.wait(0.01)
+        assert recovery_done.is_set()
+        monitor.stop_monitoring()
+        assert monitor.wait(1500)
+    refresh_proxy.assert_called_once_with()
+
+
+def test_kline_network_recovery_reloads_public_chart_without_private_history_or_alerts() -> None:
+    class ActiveChart:
+        _shutdown_requested = False
+        _page_active = True
+        _load_data = Mock()
+
+        def isVisible(self) -> bool:
+            return True
+
+        def window(self):
+            return self
+
+        def isMinimized(self) -> bool:
+            return False
+
+        _network_retry_allowed = KlineAnalysisWindow._network_retry_allowed
+
+    chart = ActiveChart()
+    KlineAnalysisWindow.on_network_recovered(chart)
+    chart._load_data.assert_called_once_with(
+        refresh_trade_history=False,
+        enable_alerts=False,
+        enable_shape_signals=False,
+    )
 
 
 @pytest.mark.parametrize("kind", ["private", "algo"])

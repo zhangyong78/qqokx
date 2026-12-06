@@ -180,7 +180,7 @@ test('chart display settings show current position cost line when the position p
   assert.match(chart, /持仓\$\{side\} 均价 \$\{formatPrice\(price\)\}/);
   assert.match(chart, /overlayLabel\.startsWith\('止损'\) \? '#e2555d'/);
   assert.match(chart, /overlayLabel\.startsWith\('止盈'\) \? '#37cf9d'/);
-  assert.match(chart, /draw\(nextCandles, nextPlan, nextEmaPeriods, nextTick, onDrag, onViewportChange, orderRows, nextEmaSlots, nextPositions\)/);
+  assert.match(chart, /draw\(nextCandles, nextPlan, nextEmaPeriods, nextTick, onDrag, onViewportChange, orderRows, nextEmaSlots, nextPositions, nextCursorInstrument\)/);
 });
 
 test('position page loads close-fee estimates on entry with a 15-second details cache',()=>{
@@ -218,13 +218,31 @@ test('account history views stay on demand and use account-scoped read-only hist
 
 test('OKX stock directory loads only when search opens and cannot block swap chart startup', () => {
   const market = read('market-data.js'), terminal = read('terminal.js');
-  const catalog = market.slice(market.indexOf('async function catalog()'), market.indexOf('async function equities()'));
+  const catalog = market.slice(market.indexOf('async function catalog'), market.indexOf('async function equities()'));
   assert.match(catalog, /instType: 'SWAP'/);
   assert.doesNotMatch(catalog, /instType: 'FUTURES'/);
   assert.match(market, /async function equities\(\)[\s\S]*?instType: 'FUTURES'[\s\S]*?equityCatalogRows/);
-  assert.match(terminal, /if\(searchOpen\)\{\$\('search'\)\.focus\(\);loadEquityCatalog\(\);\}/);
+  assert.match(terminal, /if\(searchOpen\)\{watchlistMode=false;\$\('search'\)\.focus\(\);loadEquityCatalog\(\);loadSpotCatalog\(\);\}/);
   assert.match(terminal, /equityCatalogLoading \? '正在加载 OKX 股票目录/);
-  assert.match(terminal, /const equities=catalog\.filter\(row=>row\.instType==='FUTURES'\)/);
+  assert.match(terminal, /const extras=catalog\.filter\(row=>\['FUTURES','SPOT','OPTION'\]\.includes\(row\.instType\)\)/);
+});
+
+test('Android public market recovery follows VPN network and lifecycle changes without private reads', () => {
+  const main = path.join(__dirname, '..', 'app', 'src', 'main');
+  const activity = fs.readFileSync(path.join(main, 'java', 'com', 'qqokx', 'rr', 'MainActivity.java'), 'utf8');
+  const terminal = read('terminal.js'), market = read('market-data.js');
+  assert.match(fs.readFileSync(path.join(main, 'AndroidManifest.xml'), 'utf8'), /ACCESS_NETWORK_STATE/);
+  assert.match(activity, /registerDefaultNetworkCallback/);
+  assert.match(activity, /onLinkPropertiesChanged/);
+  assert.match(activity, /networkRecoveryDispatch/);
+  assert.match(activity, /proxyPublic\(target/);
+  assert.match(market, /async function catalog\(signal\)/);
+  assert.match(terminal, /window\.onAndroidNetworkChanged/);
+  assert.match(terminal, /for\(let attempt=0;attempt<5;attempt\+\+\)/);
+  assert.match(terminal, /schedulePublicRecovery\('手动刷新',true\)/);
+  assert.match(terminal, /if \(!marketQuoteUsable \|\| !item\(\)\) recoverPublicMarket/);
+  assert.match(terminal, /historyRequest\?\.abort\(\)/);
+  assert.match(terminal, /latestRequest\?\.abort\(\)/);
 });
 
 test('chart position requests cache by instrument and never render a stale symbol response',()=>{
@@ -303,6 +321,75 @@ test('orders hide canceled by default and expose canceled/all filters', () => {
   assert.match(html, /option value="canceled"/);
   assert.match(orders, /this\.filter\?\.value==='all'/);
   assert.match(orders, /'mmp_canceled','canceled_by_user'/);
+});
+
+test('custom watchlist supports OKX spot, weekly candles, and book chart docking controls',()=>{
+  const html=read('index.html'),market=read('market-data.js'),terminal=read('terminal.js'),css=read('mobile-client.css');
+  assert.match(html,/id="toggleWatchlist"/);
+  assert.match(html,/id="showEma15Ma50"/);
+  assert.match(html,/data-tf="1W"/);
+  assert.match(market,/async function spotCatalog\(\)[\s\S]*?request\('\/api\/v5\/public\/instruments', \{ instType: 'SPOT' \}\)[\s\S]*?request\('\/api\/v5\/market\/tickers', \{ instType: 'SPOT' \}\)/);
+  assert.match(market,/instType === 'SPOT' \? Promise\.resolve\(\[\]\) : request\('\/api\/v5\/public\/mark-price'/);
+  assert.match(market,/window\.RRMarket = \{ catalog, spotCatalog,/);
+  assert.match(terminal,/localStorage\.getItem\('rrWatchlist'/);
+  assert.match(terminal,/localStorage\.setItem\('rrWatchlist'/);
+  assert.match(terminal,/loadEquityCatalog\(\);loadSpotCatalog\(\)/);
+  assert.match(terminal,/favorites\.some\(row=>row\.instType==='FUTURES'\)\)loadEquityCatalog\(\)/);
+  assert.match(terminal,/const timeframe = tf/);
+  assert.match(html,/id="toggleBookChart"/);
+  assert.match(html,/id="bookChartMaximize"/);
+  assert.match(html,/id="bookOpenMainChart"/);
+  assert.match(terminal,/syncBookInstrumentToChart\(\)/);
+  assert.match(terminal,/function openBookInstrumentInMain\(\)/);
+  assert.match(terminal,/next==='orderbook'&&bookChartShown\)dockChartInBook\(true\)/);
+  assert.match(terminal,/publicMarketVisible\(\)[\s\S]*?else if \(!\$\('review'\)\.open && !marketLoading && item\(\)\) loadChart\(true\)/);
+  assert.match(css,/#orderbookView\.book-chart-maximized \.book-chart-pane #bookChartSlot \.chart-wrap/);
+});
+
+test('option main chart shows its full instrument name and mark price prominently',()=>{
+  const html=read('index.html'),terminal=read('terminal.js'),market=read('market-data.js');
+  assert.match(html,/id="marketMetaLabel">标记价格/);
+  assert.match(terminal,/\$\('symbol'\)\.textContent=option\?symbol/);
+  assert.match(terminal,/\$\('product'\)\.textContent=option\?'期权 · 标记价'/);
+  assert.match(terminal,/\$\('price'\)\.textContent=display\(option\?data\?\.mark:data\?\.last\)/);
+  assert.match(terminal,/\$\('marketMetaLabel'\)\.textContent=option\?'最新价':'标记价格'/);
+  assert.match(market,/request\('\/api\/v5\/public\/mark-price', \{ instType, instId \}/);
+});
+
+test('option chart cursor uses instrument tick size and shows mark OHLC with current USDT reference',()=>{
+  const chart=read('rr-chart.js'),terminal=read('terminal.js'),market=read('market-data.js');
+  assert.match(terminal,/RRMarket\.productSpecs\('OPTION',\[id\],controller\.signal\)/);
+  assert.match(terminal,/\{type:'OPTION',family:data\?\.underlyingFamily,reference:data\?\.underlyingRef\}/);
+  assert.match(terminal,/instType === 'OPTION' \? 0\.000001 : 0\.01/);
+  assert.match(market,/\/api\/v5\/market\/index-tickers',[\s\S]*?underlyingRef: finitePositive\(underlyingRows\[0\]\?\.idxPx\)/);
+  assert.match(chart,/标记价格K线 · \$\{candle\.closed === false \? '最新（未收盘）' : '已收盘'\}/);
+  assert.match(chart,/游标 \$\{optionPrice\(price\)\}/);
+  assert.match(chart,/当前参考价/);
+  assert.match(chart,/Number\(value\) \* optionReference/);
+  assert.match(chart,/activeEma\.push\(`EMA\$\{period\} \$\{formatPrice\(value\)\}`\)/);
+});
+
+test('option chart uses OKX mark-price candles for current and historical data',()=>{
+  const market=read('market-data.js'),terminal=read('terminal.js');
+  assert.match(market,/const markPrice = instType === 'OPTION'/);
+  assert.match(market,/const markLimit = Math\.min\(limit, 100\)/);
+  assert.match(market,/markPrice \? '\/api\/v5\/market\/mark-price-candles' : '\/api\/v5\/market\/candles'/);
+  assert.match(market,/markPrice \? '\/api\/v5\/market\/history-mark-price-candles' : '\/api\/v5\/market\/history-candles'/);
+  assert.match(market,/function normalizeMarkCandles\(rows, volumeRows, beforeTs, includeForming = false\)/);
+  assert.match(market,/return marks\.map\(row => \(\{ \.\.\.row, volume: volumes\.get\(row\.ts\) \|\| 0 \}\)\)/);
+  assert.match(terminal,/olderCandles\(instId, timeframe, oldest, controller\.signal, item\(\)\?\.instType\)/);
+});
+
+test('chart price precision preserves decimal ticks written in scientific notation',()=>{
+  const chart=read('rr-chart.js');
+  const declaration=chart.match(/function priceDigits\(value\) \{[\s\S]*?\n  \}/)?.[0];
+  assert.ok(declaration,'priceDigits formatter must exist');
+  const priceDigits=new Function(`${declaration}; return priceDigits;`)();
+  assert.equal(priceDigits(1e-7),7);
+  assert.equal(priceDigits(1e-10),10);
+  assert.equal(priceDigits(0.0001),4);
+  assert.equal(priceDigits(0.25),2);
+  assert.match(chart,/const digits = priceDigits\(tickSize\)/);
 });
 
 test('theme button and RR same-side toggle clear only the plan draft', () => {

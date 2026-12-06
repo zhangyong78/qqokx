@@ -9,6 +9,9 @@
     // Keep the explicit Web fallback when the native bridge is unavailable.
   }
   const top = ['BTC','ETH','SOL','XRP','BNB','DOGE','ADA','TRX','LINK','LTC'];
+  let favorites=[];
+  try { favorites=JSON.parse(localStorage.getItem('rrWatchlist')||'[]').filter(row=>row&&typeof row.instId==='string'&&['SPOT','SWAP','FUTURES','OPTION'].includes(row.instType)); } catch {}
+  let watchlistMode=false, spotCatalogLoaded=false, spotCatalogLoading=false, spotCatalogError='';
   const defaults = {lookback:3, atr:0.5, offset:0, rr:2, risk:10, ema:[21,55], emaPeriods:[21,55,114,233]};
   let settings = {...defaults};
   try { settings = {...defaults, ...JSON.parse(localStorage.getItem('rrClientParams') || '{}')}; } catch {}
@@ -21,9 +24,48 @@
   const warmupCandles = () => Math.min(maxChartCandles, Math.max(1440, ...settings.ema.map(period => period * 6)));
   const maxChartCandles = 12000;
   let latestRequest = null;
+  let catalogRequest = null, publicRecoverySeq = 0, publicRecoveryRunning = false, networkRecoveryTimer = null;
+  let scheduledDirectoryRefresh = false;
   let bookTimer=null, bookSeq=0, bookController=null, bookPrivateTimer=null, bookPrivateBusy=false, bookForeground=true;
+  const chartCard=document.querySelector('.chart-card'), mainChartSlot=$('mainChartSlot'), bookChartSlot=$('bookChartSlot');
+  let bookChartShown=false, bookChartMaximized=false;
   let bookSelection={instId:"BTC-USDT-SWAP",instType:"SWAP"};
   const bookReads=new Map();
+  function dockChartInBook(show){
+    bookChartShown=!!show;
+    if(bookChartShown){syncBookInstrumentToChart();bookChartSlot.append(chartCard);chartCard.hidden=false;$('bookChartPane').hidden=false;}
+    else{mainChartSlot.append(chartCard);$('bookChartPane').hidden=true;}
+    $('toggleBookChart').textContent=bookChartShown?'隐藏K线':'显示K线';
+    $('toggleBookChart').setAttribute('aria-expanded',String(bookChartShown));
+    document.getElementById('orderbookView').classList.toggle('book-chart-maximized',bookChartShown&&bookChartMaximized);
+    $('bookChartMaximize').textContent=bookChartMaximized?'缩小K线':'放大K线';
+    $('bookChartMaximize').setAttribute('aria-pressed',String(bookChartMaximized));
+  }
+  function syncBookInstrumentToChart(){
+    const {instId,instType}=bookSelection;
+    if(!instId)return;
+    if(!catalog.some(row=>row.instId===instId))catalog.unshift({instId,instType,code:instId.split('-')[0],name:instId,tickSz:'',equity:false,tradable:false});
+    if(symbol!==instId){resetQuickPosition();resetChartOrders();symbol=instId;renderPairs();loadChart(false);}
+  }
+  async function openBookInstrumentInMain(){
+    const {instId,instType}=bookSelection;
+    let row=catalog.find(item=>item.instId===instId);
+    if(!row){
+      try{const spec=(await RRMarket.productSpecs(instType,[instId]))[0];row={instId,instType,code:instId.split('-')[0],name:instId,tickSz:spec?.tickSz||'',equity:false,tradable:false};}
+      catch{row={instId,instType,code:instId.split('-')[0],name:instId,tickSz:'',equity:false,tradable:false};}
+      catalog=[row,...catalog.filter(item=>item.instId!==instId)];
+    }
+    watchlistMode=false;searchOpen=false;expanded=false;
+    $('search').hidden=true;$('search').value='';renderPairs();
+    if(chartCard.parentElement!==mainChartSlot)mainChartSlot.append(chartCard);
+    bookChartShown=false;bookChartMaximized=false;$('bookChartPane').hidden=true;$('toggleBookChart').textContent='显示K线';$('toggleBookChart').setAttribute('aria-expanded','false');
+    document.getElementById('orderbookView').classList.remove('book-chart-maximized');
+    document.querySelector('[data-tab="market"]').click();
+    select(instId);
+  }
+  $('toggleBookChart').onclick=()=>dockChartInBook(!bookChartShown);
+  $('bookChartMaximize').onclick=()=>{bookChartMaximized=!bookChartMaximized;dockChartInBook(bookChartShown);};
+  $('bookOpenMainChart').onclick=openBookInstrumentInMain;
   let selectedBookPosition=null;
   let historyRequest = null;
   let historyExhausted = false;
@@ -40,8 +82,8 @@
   let quickPositionRows=[]; const quickPositionCache=new Map();
   const prices = ['entry','stop','target'];
   const item = () => catalog.find(row => row.instId === symbol);
-  const tick = () => Number(item()?.tickSz) || 0.01;
-  const decimals = () => Math.max(0, Math.min(14, (String(item()?.tickSz || '0.01').replace(/0+$/,'').split('.')[1] || '').length));
+  const tick = () => Number(item()?.tickSz) || (item()?.instType === 'OPTION' ? 0.000001 : 0.01);
+  const decimals = () => Math.max(0, Math.min(14, (String(item()?.tickSz || (item()?.instType === 'OPTION' ? '0.000001' : '0.01')).replace(/0+$/,'').split('.')[1] || '').length));
   const snap = n => +(Math.round(n/tick()) * tick()).toFixed(decimals());
   const display = n => Number.isFinite(n) ? n.toLocaleString('en-US', {maximumFractionDigits: decimals()}) : '—';
   const pending = new Map();
@@ -76,19 +118,26 @@
   function fmtChange(n) {return Number.isFinite(n) ? (n>=0?'+':'') + n.toFixed(2)+'%' : '—';}
   function renderPairs() {
     const pairs=$('pairs'); pairs.replaceChildren();
-    const rows = searchOpen ? RRMarket.search(catalog,$('search').value) : top.slice(0,expanded?10:3).map(code => catalog.find(r=>r.instId===code+'-USDT-SWAP') || {code,instId:code+'-USDT-SWAP'});
+    const rows = searchOpen ? RRMarket.search(catalog,$('search').value) : watchlistMode
+      ? favorites.map(favorite=>catalog.find(row=>row.instId===favorite.instId)||{...favorite,code:favorite.instId.split('-')[0],last:null,change:null})
+      : top.slice(0,expanded?10:3).map(code => catalog.find(r=>r.instId===code+'-USDT-SWAP') || {code,instId:code+'-USDT-SWAP'});
     for(const row of rows) {
+      const entry=make('div',undefined,'pair-entry');
       const button=make('button',undefined,'pair'+(symbol===row.instId?' active':''));
       button.dataset.inst=row.instId;
       button.append(make('strong',row.code), make('span',fmtChange(row.change),'change '+(row.change<0?'down':'up')));
-      const sub = searchOpen ? (row.name && row.name!==row.code ? row.name+' · ' : '') + row.instId : (Number.isFinite(row.last)?row.last.toLocaleString('en-US',{maximumFractionDigits:10}):'—');
-      button.append(make('small',sub)); button.onclick=()=>select(row.instId);
-      pairs.append(button);
+      const sub = searchOpen ? (row.instType==='SPOT'?'现货 · ':'')+(row.name && row.name!==row.code ? row.name+' · ' : '') + row.instId : (Number.isFinite(row.last)?row.last.toLocaleString('en-US',{maximumFractionDigits:10}):row.instType==='SPOT'?'现货 · 加载报价':'—');
+      button.append(make('small',sub)); button.onclick=()=>{if(!catalog.some(item=>item.instId===row.instId))catalog.push(row);select(row.instId);}; entry.append(button);
+      if(searchOpen||watchlistMode){const fav=make('button',favorites.some(item=>item.instId===row.instId)?'★':'＋','pair-favorite');fav.type='button';fav.setAttribute('aria-label',favorites.some(item=>item.instId===row.instId)?'从自选移除':'加入自选');fav.onclick=event=>{event.stopPropagation();toggleFavorite(row);};entry.append(fav);}
+      pairs.append(entry);
     }
-    if (!rows.length) pairs.append(make('p',searchOpen && equityCatalogLoading ? '正在加载 OKX 股票目录…' : searchOpen && equityCatalogError ? '股票目录读取失败 · '+equityCatalogError : catalog.length?'没有匹配的合约':'行情目录尚未加载','empty'));
-    $('morePairs').hidden=searchOpen;
+    if (!rows.length) pairs.append(make('p',watchlistMode?'自选为空。点放大镜搜索永续、交割、现货或股票后，点击＋添加。':searchOpen && spotCatalogLoading?'正在加载 OKX 现货目录…':searchOpen && spotCatalogError?'现货目录读取失败 · '+spotCatalogError:searchOpen && equityCatalogLoading ? '正在加载 OKX 股票目录…' : searchOpen && equityCatalogError ? '股票目录读取失败 · '+equityCatalogError : catalog.length?'没有匹配的合约':'行情目录尚未加载','pair-empty'));
+    $('morePairs').hidden=searchOpen||watchlistMode;
     $('morePairs').textContent=expanded?'收起 ▴':'展开其余 7 个 ▾'; $('morePairs').setAttribute('aria-expanded',String(expanded));
+    $('sideHeading').textContent=watchlistMode?'自选':searchOpen?'搜索结果':'热门永续';
+    $('toggleWatchlist').setAttribute('aria-pressed',String(watchlistMode));
   }
+  function toggleFavorite(row){const exists=favorites.some(item=>item.instId===row.instId);favorites=exists?favorites.filter(item=>item.instId!==row.instId):[...favorites,{instId:row.instId,instType:row.instType}];localStorage.setItem('rrWatchlist',JSON.stringify(favorites));renderPairs();}
   function select(id) {
     if (id !== symbol) {
       resetQuickPosition();
@@ -99,6 +148,7 @@
     if (chartDisplay.position && activeAccountRevision != null) refreshQuickPosition();
   }
   const bookIsActive = () => bookForeground && !document.hidden && !$('orderbookView').hidden && !!bookSelection.instId;
+  const publicMarketVisible = () => !document.hidden && (!$('marketView').hidden || (bookChartShown && !$('orderbookView').hidden));
   const bookInstrument = () => bookSelection.instId;
   const bookPositionKey = row => [row.posId,row.instType,row.instId,row.posSide,Math.sign(Number(row.pos)),row.mgnMode||row.marginMode,row.ccy].join('|');
   const bookDerivative = type => ['SWAP','FUTURES'].includes(type);
@@ -224,6 +274,7 @@
     $('bookOrders').textContent=instId?'等待读取本合约委托。':'请先选择合约。';
     $('bookPositions').textContent=instId?'等待读取本合约持仓。':'请先选择合约。';
     resetPlainDraft();
+    if(bookChartShown){if(instId)syncBookInstrumentToChart();else dockChartInBook(false);}
     return true;
   }
   window.rrOpenTrade=(instId,instType,price)=>{
@@ -421,8 +472,9 @@
       $('plainInstId').focus();
       return;
     }
-    const id=type==='SPOT'?(symbol.startsWith('ETH-')?'ETH-USDT':'BTC-USDT'):
-      (symbol.endsWith('-USDT-SWAP')?symbol:'BTC-USDT-SWAP');
+    const [base]=symbol.split('-');
+    const id=type==='SPOT'?(item()?.instType==='SPOT'?symbol:(base+'-USDT')):
+      (symbol.endsWith('-USDT-SWAP')?symbol:(base+'-USDT-SWAP'));
     if(setBookInstrument(id,type))reloadBook();
   };
   function stopBookPrivate(){clearTimeout(bookPrivateTimer);bookPrivateTimer=null;}
@@ -440,11 +492,12 @@
   window.onBookForegroundChanged=visible=>{
     bookForeground=!!visible;
     if(!visible){stopBook();stopBookPrivate();if($('plainReview').open)$('plainReview').close();}
-    else reloadBook();
+    else loadBook();
   };
   window.onPlainOrderChanged=pollBookPrivate;
   async function loadEquityCatalog() {
-    if (equityCatalogLoaded || equityCatalogLoading) return;
+    if (equityCatalogLoaded) return true;
+    if (equityCatalogLoading) return false;
     equityCatalogLoading = true;
     equityCatalogError = '';
     renderPairs();
@@ -453,21 +506,38 @@
       const known = new Set(catalog.map(row => row.instId));
       catalog = catalog.concat(rows.filter(row => !known.has(row.instId)));
       equityCatalogLoaded = true;
+      return true;
     } catch (error) {
       equityCatalogError = error.message || '网络请求失败';
+      return false;
     } finally {
       equityCatalogLoading = false;
       renderPairs();
     }
   }
-  $('searchToggle').onclick=()=>{searchOpen=!searchOpen; $('search').hidden=!searchOpen; $('searchToggle').setAttribute('aria-expanded',String(searchOpen)); if(searchOpen){$('search').focus();loadEquityCatalog();} renderPairs();};
+  async function loadSpotCatalog() {
+    if(spotCatalogLoaded)return true;
+    if(spotCatalogLoading)return false;
+    spotCatalogLoading=true;spotCatalogError='';renderPairs();
+    try{
+      const rows=await RRMarket.spotCatalog(),known=new Set(catalog.map(row=>row.instId));
+      catalog=catalog.concat(rows.filter(row=>!known.has(row.instId)));spotCatalogLoaded=true;return true;
+    }catch(error){spotCatalogError=error.message||'网络请求失败';return false;}
+    finally{spotCatalogLoading=false;renderPairs();}
+  }
+  $('toggleWatchlist').onclick=()=>{watchlistMode=!watchlistMode;searchOpen=false;$('search').hidden=true;$('search').value='';renderPairs();};
+  $('searchToggle').onclick=()=>{searchOpen=!searchOpen; $('search').hidden=!searchOpen; $('searchToggle').setAttribute('aria-expanded',String(searchOpen)); if(searchOpen){watchlistMode=false;$('search').focus();loadEquityCatalog();loadSpotCatalog();} renderPairs();};
   $('search').oninput=renderPairs; $('morePairs').onclick=()=>{expanded=!expanded;renderPairs();};
   function paintQuote() {
     const row=item(), unit=row?.instType==='FUTURES'?'USD':'USDT';
-    $('symbol').textContent=(row?.code||symbol.split('-')[0])+' / '+unit;
-    $('product').textContent=row?.instType==='FUTURES'?'X-Perp':(row?.equity?'股票永续':'永续合约');
-    marketTrade.hidden=!/-USDT-SWAP$/.test(symbol);
-    $('price').textContent=display(data?.last); $('mark').textContent=display(data?.mark);
+    const quoteCcy=row?.instType==='SPOT'?symbol.split('-')[1]||'USDT':unit;
+    const option=row?.instType==='OPTION';
+    $('symbol').textContent=option?symbol:(row?.code||symbol.split('-')[0])+' / '+quoteCcy;
+    $('product').textContent=option?'期权 · 标记价':row?.instType==='SPOT'?'现货':row?.instType==='FUTURES'?'X-Perp':row?.equity?'股票永续':'永续合约';
+    marketTrade.hidden=!row||!['SPOT','SWAP','FUTURES','OPTION'].includes(row.instType);
+    $('price').textContent=display(option?data?.mark:data?.last);
+    $('marketMetaLabel').textContent=option?'最新价':'标记价格';
+    $('mark').textContent=display(option?data?.last:data?.mark);
     $('change').textContent=fmtChange(data?.change); $('change').className=data?.change<0?'down':'up';
     const activeStudies=[];
     if(chartDisplay.ema!==false&&settings.ema.length)activeStudies.push('EMA '+settings.ema.join(' / '));
@@ -487,7 +557,7 @@
     $('ticketSide').textContent=plan?(plan.side==='buy'?'买入开多':'卖出开空'):'RR 计划';
     $('rrValue').textContent=plan?(valid?'预期收益 / 风险  '+(Math.abs(plan.target-plan.entry)/Math.abs(plan.entry-plan.stop)).toFixed(2)+' R':'请核对风险金额和三个价格的位置。'):'点击 RR 多或 RR 空生成计划。';
     RRChart.setDisplayOptions(chartDisplay);
-    RRChart.draw(data?.candles || [], valid?plan:null,settings.ema,tick(),adjust,chartViewChanged,chartDisplay.orders?chartOrders:[],settings.ema.map(period=>settings.emaPeriods.indexOf(period)),chartDisplay.position?currentChartPositions():[]);
+    RRChart.draw(data?.candles || [], valid?plan:null,settings.ema,tick(),adjust,chartViewChanged,chartDisplay.orders?chartOrders:[],settings.ema.map(period=>settings.emaPeriods.indexOf(period)),chartDisplay.position?currentChartPositions():[],item()?.instType==='OPTION'?{type:'OPTION',family:data?.underlyingFamily,reference:data?.underlyingRef}:null);
   }
   function currentChartPositions(){const cache=quickPositionCache.get(String(activeAccountRevision)+'/'+symbol);const rows=cache?cache.rows:positionSnapshot;return rows.filter(row=>row.instId===symbol&&Number(row.avgPx)>0&&Number(row.pos)!==0);}
   function validPlan() {
@@ -533,7 +603,7 @@
     try {
       do {
         const oldest = data.candles[0].ts;
-        const page = await RRMarket.olderCandles(instId, timeframe, oldest, controller.signal);
+        const page = await RRMarket.olderCandles(instId, timeframe, oldest, controller.signal, item()?.instType);
         if (historyRequest !== controller) return;
         const older = page.filter(bar => bar.ts < data.candles[0].ts);
         if (!older.length) {
@@ -556,7 +626,7 @@
   }
 
   function warmHistory() {
-    if (!historyFailed && !plan && data?.candles.length < warmupCandles()) loadOlderCandles(true);
+    if (marketQuoteUsable && !historyFailed && !plan && data?.candles.length < warmupCandles()) loadOlderCandles(true);
   }
 
   function chartViewChanged(view) {
@@ -588,10 +658,15 @@
       resetHistory();
     }
     updateHistoryStatus();
-    if(!row){marketLoading=false; paintQuote();renderPlan();return;}
+    if(!row){marketLoading=false; paintQuote();renderPlan();return false;}
     if(!preserve) $('marketStatus').textContent='读取 '+id+' 行情…';
     paintQuote(); renderPlan();
     try {
+      if (row.instType === 'OPTION' && !(Number(row.tickSz) > 0)) {
+        const spec=(await RRMarket.productSpecs('OPTION',[id],controller.signal))[0];
+        if(revision!==marketSeq)return;
+        if(spec?.tickSz){row.tickSz=spec.tickSz;renderPairs();}
+      }
       const timeframe = tf;
       const limit = preserve && data?.candles.length ? 30 : 300;
       const options = { limit, signal: controller.signal };
@@ -615,11 +690,13 @@
       data=result;
       marketQuoteUsable = true;
       $('marketStatus').textContent='OKX · '+new Date().toLocaleTimeString()+' 更新'+(row.tradable?'':' · 此合约可查看行情');
+      return true;
     } catch(e) {
-      if(revision!==marketSeq)return;
+      if(revision!==marketSeq)return false;
       marketQuoteUsable = false;
       if (!preserve) {data=null; plan=null; preview=null;}
       $('marketStatus').textContent='行情读取失败 · '+e.message;
+      return false;
     } finally {
       if (revision===marketSeq) {
         latestRequest=null;
@@ -632,11 +709,73 @@
     }
   }
   async function loadCatalog() {
-    const seq=++catalogSeq;
-    try {const rows=await RRMarket.catalog(); if(seq!==catalogSeq)return; const equities=catalog.filter(row=>row.instType==='FUTURES'); catalog=rows.concat(equities);renderPairs();await loadChart(Boolean(data));}
-    catch(e){if(seq!==catalogSeq)return; $('marketStatus').textContent='目录读取失败 · '+e.message; if(!data)marketQuoteUsable=false;paintQuote();renderPlan();}
+    catalogRequest?.abort();
+    const controller=new AbortController(),seq=++catalogSeq;
+    catalogRequest=controller;
+    try {
+      const rows=await RRMarket.catalog(controller.signal);
+      if(seq!==catalogSeq)return false;
+      const extras=catalog.filter(row=>['FUTURES','SPOT','OPTION'].includes(row.instType));
+      catalog=rows.concat(extras.filter(row=>!rows.some(item=>item.instId===row.instId)));
+      renderPairs();
+      await loadChart(Boolean(data));
+      return seq===catalogSeq&&marketQuoteUsable;
+    } catch(e) {
+      if(seq!==catalogSeq)return false;
+      $('marketStatus').textContent='目录读取失败 · '+e.message;
+      if(!data)marketQuoteUsable=false;
+      paintQuote();renderPlan();
+      return false;
+    } finally {
+      if(catalogRequest===controller)catalogRequest=null;
+    }
   }
-  $('refresh').onclick = () => {loadCatalog(); refreshChartOrders(true);};
+  async function recoverPublicMarket(reason='网络恢复',refreshDirectory=false) {
+    const seq=++publicRecoverySeq;
+    if(catalogRequest){catalogRequest.abort();catalogRequest=null;++catalogSeq;}
+    latestRequest?.abort();
+    if(latestRequest){latestRequest=null;++marketSeq;marketLoading=false;}
+    historyRequest?.abort();historyRequest=null;updateHistoryStatus();
+    if(!publicMarketVisible()){publicRecoveryRunning=false;return;}
+    publicRecoveryRunning=true;
+    try {
+      marketQuoteUsable=false;
+      paintQuote();renderPlan();
+      $('marketStatus').textContent=reason+'，正在恢复公开行情…';
+      const delays=[1000,2000,4000,8000];
+      let needsDirectory=refreshDirectory||!catalog.length||!item();
+      for(let attempt=0;attempt<5;attempt++) {
+        if(seq!==publicRecoverySeq||!publicMarketVisible())return;
+        if(attempt>0)$('marketStatus').textContent='公开行情读取失败，'+(attempt+1)+' / 5 次自动重试…';
+        const recovered=needsDirectory?await loadCatalog():await loadChart(Boolean(data));
+        if(seq!==publicRecoverySeq)return;
+        if(recovered) {
+          const optional=[];
+          if(favorites.some(row=>row.instType==='SPOT'&&!spotCatalogLoaded))optional.push(loadSpotCatalog());
+          if(favorites.some(row=>row.instType==='FUTURES'&&!equityCatalogLoaded))optional.push(loadEquityCatalog());
+          if((await Promise.all(optional)).every(Boolean))return;
+        }
+        needsDirectory=!catalog.length||!item();
+        if(attempt<delays.length)await new Promise(resolve=>setTimeout(resolve,delays[attempt]));
+      }
+      if(seq===publicRecoverySeq&&publicMarketVisible()) {
+        $('marketStatus').textContent+=' · 暂无可用行情，将继续自动重试，也可点“刷新”';
+      }
+    } finally {
+      if(seq===publicRecoverySeq)publicRecoveryRunning=false;
+    }
+  }
+  function schedulePublicRecovery(reason='网络恢复',refreshDirectory=false) {
+    scheduledDirectoryRefresh=scheduledDirectoryRefresh||refreshDirectory;
+    clearTimeout(networkRecoveryTimer);
+    networkRecoveryTimer=setTimeout(()=>{
+      const forceDirectory=scheduledDirectoryRefresh;
+      scheduledDirectoryRefresh=false;
+      recoverPublicMarket(reason,forceDirectory);
+    },250);
+  }
+  $('refresh').onclick = () => {schedulePublicRecovery('手动刷新',true);refreshChartOrders(true);};
+  window.onAndroidNetworkChanged=()=>schedulePublicRecovery('网络已恢复');
   document.querySelectorAll('[data-tf]').forEach(button=>button.onclick=()=>{
     tf=button.dataset.tf; document.querySelectorAll('[data-tf]').forEach(b=>b.classList.toggle('active',b===button));loadChart(false);
   });
@@ -1199,6 +1338,8 @@
   };
   document.querySelectorAll('[data-tab]').forEach(b=>b.onclick=()=>{
     const next=b.dataset.tab;document.querySelectorAll('[data-tab]').forEach(n=>{if(n===b)n.setAttribute('aria-current','page');else n.removeAttribute('aria-current');});
+    if(!$('orderbookView').hidden&&next!=='orderbook'&&chartCard.parentElement===bookChartSlot){mainChartSlot.append(chartCard);$('bookChartPane').hidden=true;document.getElementById('orderbookView').classList.remove('book-chart-maximized');}
+    if(next==='orderbook'&&bookChartShown)dockChartInBook(true);
     for(const tab of ['market','orderbook','account','settings','options','volatility'])$(tab+'View').hidden=tab!==next;
     if (next !== 'market') stopHistory(); else warmHistory();
     if(next==='orderbook'){loadBook();pollBookPrivate();} else {stopBook();stopBookPrivate();}
@@ -1215,7 +1356,7 @@
     } else {
       cancelPositionDetails();
       cancelPositionSpecs();
-      if (next === 'market') refreshChartOrders();
+      if (next === 'market') {refreshChartOrders();schedulePublicRecovery('返回行情页');}
     }
     window.scrollTo(0,0);
   });
@@ -1229,14 +1370,18 @@
     } else {
       warmHistory();
       if(!$('orderbookView').hidden&&bookForeground){loadBook();pollBookPrivate();}
+      if(publicMarketVisible())schedulePublicRecovery('应用返回前台');
       refreshOrderViews();
     }
   });
-  summary();syncPanels();renderPairs();paintQuote();renderPlan();loadCatalog();
+  summary();syncPanels();renderPairs();paintQuote();renderPlan();recoverPublicMarket('应用启动',true);if(favorites.some(row=>row.instType==='SPOT'))loadSpotCatalog();if(favorites.some(row=>row.instType==='FUTURES'))loadEquityCatalog();
   refreshActiveAccount();
   setInterval(() => {
-    if (!document.hidden && !$('marketView').hidden) {
-      if (!$('review').open && !marketLoading && !plan && item()) loadChart(true);
+    if (publicMarketVisible()) {
+      if(!publicRecoveryRunning) {
+        if (!marketQuoteUsable || !item()) recoverPublicMarket('行情轮询恢复',!item());
+        else if (!$('review').open && !marketLoading && item()) loadChart(true);
+      }
       if (chartDisplay.orders && chartOrders.length) refreshChartOrders();
     }
   }, 30000);
