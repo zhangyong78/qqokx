@@ -325,6 +325,7 @@ test('orders hide canceled by default and expose canceled/all filters', () => {
 
 test('custom watchlist supports OKX spot, weekly candles, and book chart docking controls',()=>{
   const html=read('index.html'),market=read('market-data.js'),terminal=read('terminal.js'),css=read('mobile-client.css');
+  const native=fs.readFileSync(path.join(__dirname,'..','app','src','main','java','com','qqokx','rr','MainActivity.java'),'utf8');
   assert.match(html,/id="toggleWatchlist"/);
   assert.match(html,/id="showEma15Ma50"/);
   assert.match(html,/data-tf="1W"/);
@@ -333,6 +334,18 @@ test('custom watchlist supports OKX spot, weekly candles, and book chart docking
   assert.match(market,/window\.RRMarket = \{ catalog, spotCatalog,/);
   assert.match(terminal,/localStorage\.getItem\('rrWatchlist'/);
   assert.match(terminal,/localStorage\.setItem\('rrWatchlist'/);
+  const defaultOrder=['BTC-USDT-SWAP','ETH-USDT-SWAP','SOL-USDT-SWAP','DOGE-USDT-SWAP','BNB-USDT-SWAP','OKB-USDT-SWAP','ETH-BTC','SOL-BTC'];
+  let lastIndex=-1;
+  for(const instId of defaultOrder){const index=terminal.indexOf(`instId:'${instId}'`);assert.ok(index>lastIndex,`${instId} stays in the requested default order`);lastIndex=index;}
+  assert.match(terminal,/savedFavorites===null\?defaultFavorites:JSON\.parse\(savedFavorites\)/);
+  assert.match(css,/\.pair-name strong \{min-width:0;max-width:100%[^}]*overflow-wrap:anywhere/);
+  assert.match(css,/\.pair-product \{[^}]*white-space:nowrap/);
+  assert.match(css,/\.pair \.change \{grid-column:1\/-1/);
+  assert.match(terminal,/function pairDisplayName\(row\)/);
+  assert.match(terminal,/function pairProductLabel\(row\)/);
+  assert.match(terminal,/name\.append\(make\('strong',pairDisplayName\(row\)\),make\('em',pairProductLabel\(row\),'pair-product'\)\)/);
+  assert.match(native,/setDomStorageEnabled\(true\)/);
+  assert.match(native,/loadUrl\("https:\/\/appassets\.androidplatform\.net\/index\.html"\)/);
   assert.match(terminal,/loadEquityCatalog\(\);loadSpotCatalog\(\)/);
   assert.match(terminal,/favorites\.some\(row=>row\.instType==='FUTURES'\)\)loadEquityCatalog\(\)/);
   assert.match(terminal,/const timeframe = tf/);

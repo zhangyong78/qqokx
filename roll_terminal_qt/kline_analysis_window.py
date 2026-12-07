@@ -6549,7 +6549,11 @@ if QChartView is not None:
                     continue
                 pen = QPen(QColor(color), width)
                 pen.setCosmetic(True)
-                pen.setStyle(Qt.PenStyle.DashLine)
+                pen.setStyle(
+                    Qt.PenStyle.DotLine
+                    if (ma_type == "ema" and period == 15) or (ma_type == "sma" and period == 50)
+                    else Qt.PenStyle.DashLine
+                )
                 painter.setPen(pen)
                 # Keep a visible empty interval between historical and future MAs.
                 previous: QPointF | None = None
@@ -15438,7 +15442,9 @@ class KlineAnalysisWindow(QMainWindow):
             line_pen = QPen(QColor(color))
             line_pen.setWidthF(float(width))
             custom_ma = self._chart_ma_settings.get(display_target, [])
-            if label == "EMA 233" or (
+            if label in {"EMA 15", "SMA 50"}:
+                line_pen.setStyle(Qt.PenStyle.DotLine)
+            elif label == "EMA 233" or (
                 not self._best_parameter_indicators_check.isChecked() and len(custom_ma) == 4
                 and 2 <= line_index < 6 and custom_ma[line_index - 2].get("style") == "dash"
             ):
@@ -21312,13 +21318,13 @@ class KlineAnalysisWindow(QMainWindow):
                       'ema9',
                       emaData.ema9,
                       safePayload.show?.ema9,
-                      { color: '#ff4d6d', lineWidth: 2, title: 'EMA 15', priceLineVisible: false, lastValueVisible: false }
+                      { color: '#ff4d6d', lineWidth: 2, lineStyle: 1, title: 'EMA 15', priceLineVisible: false, lastValueVisible: false }
                     );
                     syncLineSeries(
                       'ema21',
                       emaData.ema21,
                       safePayload.show?.ema21,
-                      { color: '#58c66d', lineWidth: 3, title: 'SMA 50', priceLineVisible: false, lastValueVisible: false }
+                      { color: '#58c66d', lineWidth: 3, lineStyle: 1, title: 'SMA 50', priceLineVisible: false, lastValueVisible: false }
                     );
                     syncLineSeries(
                       'ema21Fast',

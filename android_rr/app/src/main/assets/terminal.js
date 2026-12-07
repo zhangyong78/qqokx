@@ -9,8 +9,23 @@
     // Keep the explicit Web fallback when the native bridge is unavailable.
   }
   const top = ['BTC','ETH','SOL','XRP','BNB','DOGE','ADA','TRX','LINK','LTC'];
+  const defaultFavorites=[
+    {instId:'BTC-USDT-SWAP',instType:'SWAP'},
+    {instId:'ETH-USDT-SWAP',instType:'SWAP'},
+    {instId:'SOL-USDT-SWAP',instType:'SWAP'},
+    {instId:'DOGE-USDT-SWAP',instType:'SWAP'},
+    {instId:'BNB-USDT-SWAP',instType:'SWAP'},
+    {instId:'OKB-USDT-SWAP',instType:'SWAP'},
+    {instId:'ETH-BTC',instType:'SPOT'},
+    {instId:'SOL-BTC',instType:'SPOT'}
+  ];
   let favorites=[];
-  try { favorites=JSON.parse(localStorage.getItem('rrWatchlist')||'[]').filter(row=>row&&typeof row.instId==='string'&&['SPOT','SWAP','FUTURES','OPTION'].includes(row.instType)); } catch {}
+  try {
+    const savedFavorites=localStorage.getItem('rrWatchlist');
+    favorites=savedFavorites===null?defaultFavorites:JSON.parse(savedFavorites);
+    favorites=favorites.filter(row=>row&&typeof row.instId==='string'&&['SPOT','SWAP','FUTURES','OPTION'].includes(row.instType));
+    if(savedFavorites===null)localStorage.setItem('rrWatchlist',JSON.stringify(favorites));
+  } catch {}
   let watchlistMode=false, spotCatalogLoaded=false, spotCatalogLoading=false, spotCatalogError='';
   const defaults = {lookback:3, atr:0.5, offset:0, rr:2, risk:10, ema:[21,55], emaPeriods:[21,55,114,233]};
   let settings = {...defaults};
@@ -116,6 +131,9 @@
     return el;
   }
   function fmtChange(n) {return Number.isFinite(n) ? (n>=0?'+':'') + n.toFixed(2)+'%' : '—';}
+  function pairProduct(row){return row.instType||(/-SWAP$/.test(row.instId)?'SWAP':'');}
+  function pairDisplayName(row){const parts=String(row.instId||'').split('-'),type=pairProduct(row);return ['SWAP','SPOT','FUTURES'].includes(type)&&parts.length>=2?`${parts[0]}/${parts[1]}`:row.code||row.instId;}
+  function pairProductLabel(row){return ({SWAP:'永续',SPOT:'现货',FUTURES:'交割',OPTION:'期权'})[pairProduct(row)]||'合约';}
   function renderPairs() {
     const pairs=$('pairs'); pairs.replaceChildren();
     const rows = searchOpen ? RRMarket.search(catalog,$('search').value) : watchlistMode
@@ -125,7 +143,9 @@
       const entry=make('div',undefined,'pair-entry');
       const button=make('button',undefined,'pair'+(symbol===row.instId?' active':''));
       button.dataset.inst=row.instId;
-      button.append(make('strong',row.code), make('span',fmtChange(row.change),'change '+(row.change<0?'down':'up')));
+      button.title=row.instId+' · '+pairProductLabel(row);
+      const name=make('div',undefined,'pair-name');name.append(make('strong',pairDisplayName(row)),make('em',pairProductLabel(row),'pair-product'));
+      button.append(name, make('span',fmtChange(row.change),'change '+(row.change<0?'down':'up')));
       const sub = searchOpen ? (row.instType==='SPOT'?'现货 · ':'')+(row.name && row.name!==row.code ? row.name+' · ' : '') + row.instId : (Number.isFinite(row.last)?row.last.toLocaleString('en-US',{maximumFractionDigits:10}):row.instType==='SPOT'?'现货 · 加载报价':'—');
       button.append(make('small',sub)); button.onclick=()=>{if(!catalog.some(item=>item.instId===row.instId))catalog.push(row);select(row.instId);}; entry.append(button);
       if(searchOpen||watchlistMode){const fav=make('button',favorites.some(item=>item.instId===row.instId)?'★':'＋','pair-favorite');fav.type='button';fav.setAttribute('aria-label',favorites.some(item=>item.instId===row.instId)?'从自选移除':'加入自选');fav.onclick=event=>{event.stopPropagation();toggleFavorite(row);};entry.append(fav);}

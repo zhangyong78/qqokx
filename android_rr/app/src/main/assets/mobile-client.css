@@ -81,8 +81,8 @@ button:focus-visible,input:focus-visible,select:focus-visible {outline:2px solid
 .pair-empty {padding:9px;color:var(--dim);font-size:11px;}
 .pair {width:100%;padding:9px 7px;min-height:53px;display:grid;grid-template-columns:minmax(0,1fr) auto;gap:3px 4px;align-items:center;text-align:left;color:var(--paper);background:transparent;border:1px solid transparent;}
 .pair.active {background:#1a302c;border-color:#2d5045;}
-.pair strong {font-size:13px;overflow-wrap:anywhere;}.pair small {grid-column:1/-1;font-size:10px;color:var(--dim);overflow-wrap:anywhere;}
-.pair .change {font-size:10px;}.up {color:var(--mint);}.down {color:var(--red);}
+.pair-name {grid-column:1/-1;display:flex;align-items:center;flex-wrap:wrap;gap:4px;min-width:0;max-width:100%;}.pair-name strong {min-width:0;max-width:100%;font-size:12px;line-height:1.2;white-space:normal;overflow-wrap:anywhere;word-break:break-word;}.pair-product {flex:none;padding:1px 4px;border:1px solid var(--line);border-radius:4px;color:var(--dim);font-size:9px;font-style:normal;line-height:1.2;white-space:nowrap;}.pair small {grid-column:1/-1;min-width:0;font-size:10px;color:var(--dim);white-space:normal;overflow-wrap:anywhere;word-break:break-word;}
+.pair .change {grid-column:1/-1;justify-self:start;font-size:10px;}.up {color:var(--mint);}.down {color:var(--red);}
 .pair-expand {width:100%;font-size:11px;background:transparent;border:0;color:#a4b9b1;}
 .main {grid-column:2; padding:16px;display:grid;align-content:start;gap:11px;min-width:0;}
 .market-head {padding:2px 0 5px;}.symbol-title {font-size:clamp(17px,2.3vw,24px);font-weight:700;}
