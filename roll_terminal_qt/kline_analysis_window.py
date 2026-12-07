@@ -984,6 +984,90 @@ def _atr_chart_values(candles: list[dict[str, Any]], period: int = 10) -> list[f
     return values
 
 
+def _build_volume_profile(
+    candles: list[dict[str, Any]],
+    *,
+    row_count: int = 24,
+    value_area_ratio: float = 0.70,
+) -> dict[str, Any] | None:
+    """Build an OHLCV-based, up/down volume-at-price histogram.
+
+    Each candle's volume is spread uniformly over its low/high range. This
+    conserves the candle's total volume but is an approximation of tick-level
+    traded volume at each price.
+    """
+    valid: list[tuple[float, float, float, float, float]] = []
+    for candle in candles:
+        try:
+            low = float(candle["low"])
+            high = float(candle["high"])
+            open_price = float(candle["open"])
+            close = float(candle["close"])
+            volume = float(candle.get("volume", 0.0) or 0.0)
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not all(math.isfinite(value) for value in (low, high, open_price, close, volume)):
+            continue
+        if high < low or volume <= 0:
+            continue
+        valid.append((low, high, open_price, close, volume))
+    if not valid:
+        return None
+
+    row_count = max(4, min(200, int(row_count)))
+    low_price = min(item[0] for item in valid)
+    high_price = max(item[1] for item in valid)
+    if high_price <= low_price:
+        return None
+    step = (high_price - low_price) / row_count
+    rows = [{"low": low_price + index * step, "high": low_price + (index + 1) * step,
+             "up": 0.0, "down": 0.0} for index in range(row_count)]
+
+    for candle_low, candle_high, open_price, close, volume in valid:
+        side = "up" if close >= open_price else "down"
+        span = candle_high - candle_low
+        if span <= 0:
+            index = int(_clamp((close - low_price) / step, 0.0, float(row_count - 1)))
+            rows[index][side] += volume
+            continue
+        first = max(0, min(row_count - 1, int((candle_low - low_price) / step)))
+        last = max(0, min(row_count - 1, int(math.nextafter((candle_high - low_price) / step, -math.inf))))
+        for index in range(first, last + 1):
+            row = rows[index]
+            overlap = max(0.0, min(candle_high, row["high"]) - max(candle_low, row["low"]))
+            if overlap > 0:
+                row[side] += volume * overlap / span
+
+    totals = [row["up"] + row["down"] for row in rows]
+    total_volume = sum(totals)
+    if total_volume <= 0:
+        return None
+    poc_index = max(range(row_count), key=totals.__getitem__)
+    target_volume = total_volume * _clamp(float(value_area_ratio), 0.5, 0.95)
+    first_va = last_va = poc_index
+    accumulated = totals[poc_index]
+    while accumulated < target_volume and (first_va > 0 or last_va < row_count - 1):
+        above = totals[first_va - 1] if first_va > 0 else -1.0
+        below = totals[last_va + 1] if last_va < row_count - 1 else -1.0
+        if above >= below and first_va > 0:
+            first_va -= 1
+            accumulated += totals[first_va]
+        elif last_va < row_count - 1:
+            last_va += 1
+            accumulated += totals[last_va]
+        else:
+            break
+    return {
+        "rows": rows,
+        "total_volume": total_volume,
+        "poc_index": poc_index,
+        "poc": (rows[poc_index]["low"] + rows[poc_index]["high"]) / 2.0,
+        "vah": rows[last_va]["high"],
+        "val": rows[first_va]["low"],
+        "max_row_volume": max(totals),
+    }
+
+
 def _axis_y_label_format(min_price: float, max_price: float) -> str:
     reference_price = max(abs(float(min_price)), abs(float(max_price)))
     if reference_price < 0.1:
@@ -4190,6 +4274,7 @@ if QChartView is not None:
         chartPointerMoved = Signal(float, float)
         chartPointerReleased = Signal(float, float)
         accountProtectionLineDropped = Signal(object, float)
+        volumeProfileRangeSelected = Signal(int, int)
 
         def __init__(self, chart: QChart, parent: QWidget | None = None) -> None:
             super().__init__(chart, parent)
@@ -4224,6 +4309,13 @@ if QChartView is not None:
             self._dragging_account_protection_line: dict[str, object] | None = None
             self._dragging_account_protection_price: float | None = None
             self._account_protection_line_dragged = False
+            self._volume_profile_visible_enabled = False
+            self._volume_profile_fixed_enabled = False
+            self._volume_profile_fixed_range: tuple[int, int] | None = None
+            self._volume_profile_selection_enabled = False
+            self._volume_profile_selection_start: int | None = None
+            self._volume_profile_selection_current: int | None = None
+            self._volume_profile_cache: dict[tuple[Any, ...], dict[str, Any] | None] = {}
             self._workspace_rr_items: list[dict[str, object]] = []
             self._signal_markers: list[dict[str, Any]] = []
             self._history_trade_markers: list[dict[str, Any]] = []
@@ -4269,6 +4361,48 @@ if QChartView is not None:
             self._press_pos = None
             self._dragging = False
             self._apply_cursor_mode("crosshair" if enabled else "default")
+
+        def set_volume_profile_state(
+            self,
+            *,
+            visible_enabled: bool,
+            fixed_enabled: bool,
+            fixed_range: tuple[int, int] | None,
+        ) -> None:
+            normalized_range = None
+            if fixed_range is not None and len(fixed_range) == 2:
+                try:
+                    normalized_range = tuple(sorted((int(fixed_range[0]), int(fixed_range[1]))))
+                except (TypeError, ValueError):
+                    normalized_range = None
+            next_state = (bool(visible_enabled), bool(fixed_enabled), normalized_range)
+            current_state = (
+                self._volume_profile_visible_enabled,
+                self._volume_profile_fixed_enabled,
+                self._volume_profile_fixed_range,
+            )
+            if next_state == current_state:
+                return
+            self._volume_profile_visible_enabled = next_state[0]
+            self._volume_profile_fixed_enabled = next_state[1]
+            self._volume_profile_fixed_range = next_state[2]
+            self._volume_profile_cache.clear()
+            self.viewport().update()
+
+        def set_volume_profile_selection_enabled(self, enabled: bool) -> None:
+            self._volume_profile_selection_enabled = bool(enabled)
+            self._volume_profile_selection_start = None
+            self._volume_profile_selection_current = None
+            if self._volume_profile_selection_enabled:
+                self._pan_anchor_x = None
+                self._right_padding_drag = None
+                self._apply_cursor_mode("crosshair")
+            else:
+                self._apply_cursor_mode(_resolve_interaction_cursor_mode(
+                    "default", interaction_locked=self._interaction_locked,
+                    draw_mode_enabled=self._draw_mode_enabled,
+                ))
+            self.viewport().update()
 
         def set_interaction_locked(self, locked: bool) -> None:
             self._interaction_locked = bool(locked)
@@ -4465,6 +4599,7 @@ if QChartView is not None:
             self._axis_x = axis_x
             self._axis_y = axis_y
             self._candles = list(candles)
+            self._volume_profile_cache.clear()
             self._overlay_values = [list(item) for item in overlay_values]
             self._display_times_ms = list(display_times_ms)
             self._period = period.strip() or "15m"
@@ -4743,6 +4878,34 @@ if QChartView is not None:
             plot_area = self.chart().plotArea()
             if event.button() == Qt.MouseButton.LeftButton and plot_area.contains(event.position()):
                 self.chartActivated.emit()
+                if self._volume_profile_selection_enabled and self._candles and not self._interaction_locked:
+                    point = self.chart().mapToValue(event.position())
+                    candle_index = self.nearest_candle_index_for_x_value(float(point.x()))
+                    candle_time = int(self._candles[candle_index].get("time", 0) or 0)
+                    self._volume_profile_selection_start = candle_time
+                    self._volume_profile_selection_current = candle_time
+                    self._press_pos = QPointF(event.position())
+                    self._pan_anchor_x = None
+                    self._right_padding_drag = None
+                    self.viewport().setCursor(Qt.CursorShape.CrossCursor)
+                    self.viewport().update()
+                    event.accept()
+                    return
+                # Drag the handles at the top of an existing fixed range to resize it.
+                if (self._volume_profile_fixed_enabled and self._volume_profile_fixed_range
+                        and self._candles and not self._interaction_locked
+                        and float(event.position().y()) <= float(plot_area.top()) + 24.0):
+                    start, end = self._volume_profile_fixed_range
+                    for moving, anchor in ((start, end), (end, start)):
+                        x = self._x_for_index(self._index_for_candle_time(moving), plot_area)
+                        if abs(float(event.position().x()) - x) <= 9.0:
+                            self._volume_profile_selection_start = anchor
+                            self._volume_profile_selection_current = moving
+                            self._pan_anchor_x = None
+                            self._right_padding_drag = None
+                            self.viewport().setCursor(Qt.CursorShape.SizeHorCursor)
+                            event.accept()
+                            return
                 protection_line = self._account_protection_line_at(event.position(), plot_area)
                 if protection_line is not None:
                     self._dragging_account_protection_line = protection_line
@@ -4776,6 +4939,13 @@ if QChartView is not None:
                 event.accept()
                 return
             plot_area = self.chart().plotArea()
+            if self._volume_profile_selection_start is not None and event.buttons() & Qt.MouseButton.LeftButton:
+                point = self.chart().mapToValue(event.position())
+                candle_index = self.nearest_candle_index_for_x_value(float(point.x()))
+                self._volume_profile_selection_current = int(self._candles[candle_index].get("time", 0) or 0)
+                self.viewport().update()
+                event.accept()
+                return
             if self._dragging_account_protection_line is not None and event.buttons() & Qt.MouseButton.LeftButton:
                 if self._press_pos is not None and abs(float(event.position().y()) - float(self._press_pos.y())) >= 3.0:
                     self._account_protection_line_dragged = True
@@ -4862,6 +5032,23 @@ if QChartView is not None:
                 self._area_replay_label_pressed = False
                 event.accept()
                 return
+            if event.button() == Qt.MouseButton.LeftButton and self._volume_profile_selection_start is not None:
+                point = self.chart().mapToValue(event.position())
+                candle_index = self.nearest_candle_index_for_x_value(float(point.x()))
+                end_time = int(self._candles[candle_index].get("time", 0) or 0)
+                start_time = int(self._volume_profile_selection_start)
+                self._volume_profile_selection_start = None
+                self._volume_profile_selection_current = None
+                self._volume_profile_selection_enabled = False
+                self._press_pos = None
+                self._apply_cursor_mode(_resolve_interaction_cursor_mode(
+                    "default", interaction_locked=self._interaction_locked,
+                    draw_mode_enabled=self._draw_mode_enabled,
+                ))
+                self.volumeProfileRangeSelected.emit(start_time, end_time)
+                self.viewport().update()
+                event.accept()
+                return
             plot_area = self.chart().plotArea()
             if event.button() == Qt.MouseButton.LeftButton and self._dragging_account_protection_line is not None:
                 line = self._dragging_account_protection_line
@@ -4932,6 +5119,7 @@ if QChartView is not None:
                     return
                 painter = QPainter(self.viewport())
                 painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                self._draw_volume_profiles(painter, plot_area)
                 self._draw_latest_price_indicator(painter, plot_area)
                 self._draw_account_order_position_lines(painter, plot_area)
                 self._draw_visible_extrema(painter, plot_area)
@@ -5706,6 +5894,124 @@ if QChartView is not None:
                     trend_color.setAlpha(_DAILY_TREND_BAND_ALPHA)
                     painter.setBrush(trend_color)
                     painter.drawRect(QRectF(x_left, trend_band_top, bar_width, float(plot_area.bottom()) - trend_band_top))
+
+        def _draw_volume_profiles(self, painter: QPainter, plot_area: QRectF) -> None:
+            if not self._candles or not (self._volume_profile_visible_enabled or self._volume_profile_fixed_enabled):
+                self._draw_volume_profile_selection_preview(painter, plot_area)
+                return
+            if self._volume_profile_visible_enabled:
+                left_index, right_index = self._visible_index_range()
+                self._draw_volume_profile(painter, plot_area, left_index, right_index, mode="visible")
+            if self._volume_profile_fixed_enabled and self._volume_profile_fixed_range is not None:
+                start_time, end_time = self._volume_profile_fixed_range
+                start_index = self._index_for_candle_time(start_time)
+                end_index = self._index_for_candle_time(end_time)
+                self._draw_volume_profile(painter, plot_area, start_index, end_index, mode="fixed")
+            self._draw_volume_profile_selection_preview(painter, plot_area)
+
+        def _draw_volume_profile(
+            self, painter: QPainter, plot_area: QRectF, start_index: int, end_index: int, *, mode: str,
+        ) -> None:
+            if not self._candles:
+                return
+            first = max(0, min(len(self._candles) - 1, int(min(start_index, end_index))))
+            last = max(first, min(len(self._candles) - 1, int(max(start_index, end_index))))
+            key = (mode, first, last, len(self._candles), int(self._candles[-1].get("time", 0) or 0))
+            if key not in self._volume_profile_cache:
+                if len(self._volume_profile_cache) >= 8:
+                    self._volume_profile_cache.clear()
+                self._volume_profile_cache[key] = _build_volume_profile(self._candles[first:last + 1])
+            profile = self._volume_profile_cache[key]
+            if not profile:
+                return
+
+            max_width = min(240.0, max(90.0, float(plot_area.width()) * 0.20))
+            if mode == "visible":
+                right_edge = float(plot_area.right()) - 2.0
+                left_edge = right_edge - max_width
+            else:
+                anchor_x = self._x_for_index(first, plot_area)
+                end_x = self._x_for_index(last, plot_area)
+                left_edge = anchor_x
+                max_width = min(max_width, max(2.0, end_x - anchor_x))
+                right_edge = left_edge + max_width
+
+            painter.save()
+            painter.setClipRect(plot_area)
+            if mode == "fixed":
+                range_start = self._x_for_index(first, plot_area)
+                range_end = self._x_for_index(last, plot_area)
+                painter.fillRect(QRectF(range_start, plot_area.top(), max(2.0, range_end - range_start), plot_area.height()), QColor(59, 130, 246, 10))
+                painter.setPen(QPen(QColor(96, 165, 250, 200), 1.0, Qt.PenStyle.DashLine))
+                for x in (range_start, range_end):
+                    painter.drawLine(QPointF(x, plot_area.top()), QPointF(x, plot_area.bottom()))
+                    painter.setBrush(QColor("#60a5fa"))
+                    painter.drawEllipse(QPointF(x, float(plot_area.top()) + 10.0), 5.0, 5.0)
+            rows = profile["rows"]
+            max_volume = max(float(profile.get("max_row_volume", 0.0) or 0.0), 1e-12)
+            value_low = float(profile["val"])
+            value_high = float(profile["vah"])
+            down_color = QColor("#ec5a98")
+            up_color = QColor("#39c6d4")
+            for row in rows:
+                row_low = float(row["low"])
+                row_high = float(row["high"])
+                y_top = self._y_for_value(row_high, plot_area)
+                y_bottom = self._y_for_value(row_low, plot_area)
+                top = min(y_top, y_bottom)
+                height = max(1.0, abs(y_bottom - y_top) - 0.4)
+                up_volume = max(0.0, float(row["up"]))
+                down_volume = max(0.0, float(row["down"]))
+                row_total = up_volume + down_volume
+                if row_total <= 0:
+                    continue
+                width = max_width * min(1.0, row_total / max_volume)
+                in_value_area = row_high > value_low and row_low < value_high
+                down_color.setAlpha(110 if in_value_area else 55)
+                up_color.setAlpha(110 if in_value_area else 55)
+                x = right_edge - width if mode == "visible" else left_edge
+                down_width = width * down_volume / row_total
+                up_width = max(0.0, width - down_width)
+                if down_width > 0:
+                    painter.fillRect(QRectF(x, top, down_width, height), down_color)
+                if up_width > 0:
+                    painter.fillRect(QRectF(x + down_width, top, up_width, height), up_color)
+
+            profile_left = left_edge if mode == "fixed" else right_edge - max_width
+            profile_right = right_edge
+            painter.setPen(QPen(QColor(148, 163, 184, 150), 0.8, Qt.PenStyle.DashLine))
+            for boundary in (value_low, value_high):
+                y = self._y_for_value(boundary, plot_area)
+                painter.drawLine(QPointF(profile_left, y), QPointF(profile_right, y))
+            poc_y = self._y_for_value(float(profile["poc"]), plot_area)
+            painter.setPen(QPen(QColor("#fbbf24"), 1.2, Qt.PenStyle.DashLine))
+            painter.drawLine(QPointF(float(plot_area.left()), poc_y), QPointF(float(plot_area.right()), poc_y))
+            painter.setPen(QColor("#fbbf24"))
+            painter.drawText(
+                QPointF(max(float(plot_area.left()) + 4.0, profile_left + 3.0),
+                        _clamp(poc_y - 3.0, float(plot_area.top()) + 10.0, float(plot_area.bottom()) - 3.0)),
+                f"{'VRVP' if mode == 'visible' else '固定VP'} POC {self._format_hover_value(float(profile['poc']))}",
+            )
+            if mode == "fixed":
+                painter.setPen(QPen(QColor(59, 130, 246, 130), 0.8, Qt.PenStyle.DotLine))
+                for index in (first, last):
+                    x = self._x_for_index(index, plot_area)
+                    painter.drawLine(QPointF(x, plot_area.top()), QPointF(x, plot_area.bottom()))
+            painter.restore()
+
+        def _draw_volume_profile_selection_preview(self, painter: QPainter, plot_area: QRectF) -> None:
+            if self._volume_profile_selection_start is None or self._volume_profile_selection_current is None:
+                return
+            first = self._index_for_candle_time(self._volume_profile_selection_start)
+            last = self._index_for_candle_time(self._volume_profile_selection_current)
+            x1, x2 = sorted((self._x_for_index(first, plot_area), self._x_for_index(last, plot_area)))
+            painter.save()
+            painter.setClipRect(plot_area)
+            painter.fillRect(QRectF(x1, plot_area.top(), max(2.0, x2 - x1), plot_area.height()), QColor(59, 130, 246, 14))
+            painter.setPen(QPen(QColor(96, 165, 250, 190), 1.0, Qt.PenStyle.DashLine))
+            painter.drawLine(QPointF(x1, plot_area.top()), QPointF(x1, plot_area.bottom()))
+            painter.drawLine(QPointF(x2, plot_area.top()), QPointF(x2, plot_area.bottom()))
+            painter.restore()
 
         def _atr_overlay_geometry(self, plot_area: QRectF) -> tuple[float, float, float, float, float, float] | None:
             if not self._show_atr or not self._atr_values or not self._candles:
@@ -8021,6 +8327,9 @@ class KlineAnalysisWindow(QMainWindow):
                 "bare_k": False,
                 # New chart panes start with the advanced overlay row hidden.
                 "hide_advanced_indicators": True,
+                "visible_volume_profile": False,
+                "fixed_volume_profile": False,
+                "volume_profile_fixed_range": None,
                 # These chart overlays are independently controlled per pane.
                 # Keep their existing startup defaults when a pane is first used.
                 "wenhua_formula": True,
@@ -8900,6 +9209,16 @@ class KlineAnalysisWindow(QMainWindow):
                 options[key] = bool(saved.get(key, legacy_options.get(key, fallback)))
             options["bare_k"] = bool(saved.get("bare_k", legacy_options.get("bare_k", False)))
             options["hide_advanced_indicators"] = bool(saved.get("hide_advanced_indicators", True))
+            options["visible_volume_profile"] = bool(saved.get("visible_volume_profile", False))
+            options["fixed_volume_profile"] = bool(saved.get("fixed_volume_profile", False))
+            saved_profile_range = saved.get("volume_profile_fixed_range")
+            if isinstance(saved_profile_range, (list, tuple)) and len(saved_profile_range) == 2:
+                try:
+                    options["volume_profile_fixed_range"] = [int(saved_profile_range[0]), int(saved_profile_range[1])]
+                except (TypeError, ValueError):
+                    options["volume_profile_fixed_range"] = None
+            else:
+                options["volume_profile_fixed_range"] = None
             # Newer presets store indicator state per chart. Older presets only
             # stored a single global checkbox state; retain that as the fallback.
             options["wenhua_formula"] = bool(saved.get("wenhua_formula", legacy_options.get("wenhua_formula", True)))
@@ -9585,6 +9904,20 @@ class KlineAnalysisWindow(QMainWindow):
         self._hide_advanced_indicators_check.toggled.connect(
             lambda enabled: self._on_chart_indicator_toggled("hide_advanced_indicators", enabled)
         )
+        self._volume_profile_visible_check = QCheckBox("可视区VP")
+        self._volume_profile_visible_check.setToolTip("按当前屏幕可见K线范围计算成交量分布；缩放和平移时自动更新。")
+        self._volume_profile_visible_check.toggled.connect(
+            lambda enabled: self._on_chart_indicator_toggled("visible_volume_profile", enabled)
+        )
+        self._volume_profile_fixed_check = QCheckBox("固定区间VP")
+        self._volume_profile_fixed_check.setToolTip("显示手动选定区间的成交量分布。")
+        self._volume_profile_fixed_check.toggled.connect(
+            lambda enabled: self._on_chart_indicator_toggled("fixed_volume_profile", enabled)
+        )
+        self._volume_profile_select_button = QPushButton("画区间")
+        self._volume_profile_select_button.setCheckable(True)
+        self._volume_profile_select_button.setToolTip("点击后在当前图表按住左键拖选时间范围；松开完成。拖动区间顶部圆点可调整两端。")
+        self._volume_profile_select_button.toggled.connect(self._on_volume_profile_select_toggled)
         ma_group = QWidget()
         ma_group.setStyleSheet(
             "QFrame#IndicatorGroup { background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 6px; }"
@@ -9610,6 +9943,13 @@ class KlineAnalysisWindow(QMainWindow):
                 )),
                 ("波动", (self._atr10_check,)),
                 ("XZZB", (self._wenhua_formula_check, self._xzzb_ma_check)),
+            ),
+            (
+                ("成交量分布", (
+                    self._volume_profile_visible_check,
+                    self._volume_profile_fixed_check,
+                    self._volume_profile_select_button,
+                )),
             ),
         )
         self._advanced_indicator_sections: list[QFrame] = []
@@ -11358,6 +11698,8 @@ class KlineAnalysisWindow(QMainWindow):
             (self._swing_breakout_check, "swing_breakout"),
             (self._bare_k_check, "bare_k"),
             (self._hide_advanced_indicators_check, "hide_advanced_indicators"),
+            (self._volume_profile_visible_check, "visible_volume_profile"),
+            (self._volume_profile_fixed_check, "fixed_volume_profile"),
         ):
             previous = widget.blockSignals(True)
             widget.setChecked(options[key])
@@ -11371,6 +11713,7 @@ class KlineAnalysisWindow(QMainWindow):
         if key not in {
             "ema15", "sma50", "ema21_55", "ema114", "ema233", "ema_custom_master",
             "wenhua_formula", "xzzb_ma", "swing_breakout", "bare_k", "hide_advanced_indicators",
+            "visible_volume_profile", "fixed_volume_profile",
         }:
             return
         self._chart_display_options[self._active_chart_target][key] = bool(enabled)
@@ -11380,7 +11723,67 @@ class KlineAnalysisWindow(QMainWindow):
                 settings[index]["visible"] = bool(enabled)
         if key in {"bare_k", "hide_advanced_indicators"}:
             self._sync_chart_display_controls()
+        if key == "fixed_volume_profile" and not enabled:
+            view = {
+                "primary": self._native_chart_view,
+                "secondary": self._secondary_native_chart_view,
+                "tertiary": self._tertiary_native_chart_view,
+                "quaternary": self._quaternary_native_chart_view,
+            }.get(self._active_chart_target)
+            if isinstance(view, InteractiveKlineChartView):
+                view.set_volume_profile_selection_enabled(False)
+            self._volume_profile_select_button.blockSignals(True)
+            self._volume_profile_select_button.setChecked(False)
+            self._volume_profile_select_button.blockSignals(False)
         self._sync_chart_options()
+        if key == "fixed_volume_profile" and enabled:
+            fixed_range = self._chart_display_options[self._active_chart_target].get("volume_profile_fixed_range")
+            if not fixed_range and not self._volume_profile_select_button.isChecked():
+                self._volume_profile_select_button.setChecked(True)
+
+    @Slot(bool)
+    def _on_volume_profile_select_toggled(self, enabled: bool) -> None:
+        target = self._active_chart_target
+        options = self._chart_display_options[target]
+        view = {
+            "primary": self._native_chart_view,
+            "secondary": self._secondary_native_chart_view,
+            "tertiary": self._tertiary_native_chart_view,
+            "quaternary": self._quaternary_native_chart_view,
+        }.get(target)
+        if enabled:
+            if not options.get("fixed_volume_profile", False):
+                options["fixed_volume_profile"] = True
+                self._volume_profile_fixed_check.blockSignals(True)
+                self._volume_profile_fixed_check.setChecked(True)
+                self._volume_profile_fixed_check.blockSignals(False)
+                self._sync_chart_options()
+            if isinstance(view, InteractiveKlineChartView):
+                view.set_volume_profile_selection_enabled(True)
+                self._set_status("在当前图表上拖动，选择固定区间成交量分布范围。")
+            else:
+                self._volume_profile_select_button.blockSignals(True)
+                self._volume_profile_select_button.setChecked(False)
+                self._volume_profile_select_button.blockSignals(False)
+                self._set_status("固定区间成交量分布需要本地 K 线图表。")
+        elif isinstance(view, InteractiveKlineChartView):
+            view.set_volume_profile_selection_enabled(False)
+
+    def _on_native_volume_profile_range_selected(self, target: str, start_time: int, end_time: int) -> None:
+        options = self._chart_display_options.get(target)
+        if options is None:
+            return
+        options["volume_profile_fixed_range"] = [int(min(start_time, end_time)), int(max(start_time, end_time))]
+        options["fixed_volume_profile"] = True
+        if target == self._active_chart_target:
+            self._volume_profile_fixed_check.blockSignals(True)
+            self._volume_profile_fixed_check.setChecked(True)
+            self._volume_profile_fixed_check.blockSignals(False)
+            self._volume_profile_select_button.blockSignals(True)
+            self._volume_profile_select_button.setChecked(False)
+            self._volume_profile_select_button.blockSignals(False)
+        self._sync_chart_options()
+        self._set_status("固定区间成交量分布已更新。")
 
     def _open_chart_ma_settings(self) -> None:
         target = self._active_chart_target
@@ -11733,6 +12136,19 @@ class KlineAnalysisWindow(QMainWindow):
             self._sync_primary_period_buttons()
             self._refresh_symbol_tab_selection()
             return
+        old_view = {
+            "primary": self._native_chart_view,
+            "secondary": self._secondary_native_chart_view,
+            "tertiary": self._tertiary_native_chart_view,
+            "quaternary": self._quaternary_native_chart_view,
+        }.get(self._active_chart_target)
+        if isinstance(old_view, InteractiveKlineChartView):
+            old_view.set_volume_profile_selection_enabled(False)
+        select_button = getattr(self, "_volume_profile_select_button", None)
+        if select_button is not None and select_button.isChecked():
+            select_button.blockSignals(True)
+            select_button.setChecked(False)
+            select_button.blockSignals(False)
         self._active_chart_target = resolved
         self._sync_chart_display_controls()
         self._refresh_chart_selection_visuals()
@@ -15006,6 +15422,16 @@ class KlineAnalysisWindow(QMainWindow):
             title="正在准备第四图...",
             allow_draw_clicks=False,
         )
+        for target, view in (
+            ("primary", self._native_chart_view),
+            ("secondary", self._secondary_native_chart_view),
+            ("tertiary", self._tertiary_native_chart_view),
+            ("quaternary", self._quaternary_native_chart_view),
+        ):
+            if isinstance(view, InteractiveKlineChartView):
+                view.volumeProfileRangeSelected.connect(
+                    lambda start, end, target=target: self._on_native_volume_profile_range_selected(target, start, end)
+                )
         quaternary_layout.addWidget(self._quaternary_native_chart_view, 1)
         self._quaternary_chart_frame = quaternary_frame
         chart_splitter.addWidget(quaternary_frame)
@@ -15237,6 +15663,15 @@ class KlineAnalysisWindow(QMainWindow):
         # XZZB and swing-structure overlays use the current pane's OHLC data,
         # so they can also be shown on DVOL/volatility candles.
         pane_options = self._chart_display_options[display_target]
+        fixed_volume_profile_range = pane_options.get("volume_profile_fixed_range")
+        if not (isinstance(fixed_volume_profile_range, (list, tuple)) and len(fixed_volume_profile_range) == 2):
+            fixed_volume_profile_range = None
+        if isinstance(chart_view, InteractiveKlineChartView):
+            chart_view.set_volume_profile_state(
+                visible_enabled=bool(pane_options.get("visible_volume_profile", False)),
+                fixed_enabled=bool(pane_options.get("fixed_volume_profile", False)),
+                fixed_range=tuple(fixed_volume_profile_range) if fixed_volume_profile_range is not None else None,
+            )
         bare_k = bool(pane_options.get("bare_k", False))
         show_advanced_indicators = self._advanced_indicators_enabled(display_target)
         show_wenhua_formula = pane_options["wenhua_formula"] and show_advanced_indicators
