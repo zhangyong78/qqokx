@@ -1399,6 +1399,11 @@ class OkxRestClient:
             return
         connection.watch_inst_id(inst_id)
 
+    def ensure_public_ws_ticker_watch(self, inst_id: str, *, environment: str) -> None:
+        connection = self._public_ws_connection_for(environment=environment)
+        if connection is not None:
+            connection.watch_inst_id(inst_id, include_order_book=False)
+
     def get_cached_public_ticker(
         self,
         inst_id: str,
@@ -2020,6 +2025,44 @@ class OkxRestClient:
             )
         positions.sort(key=lambda item: (item.inst_type, item.inst_id, item.pos_side))
         return positions
+
+    def get_funding_account_balances(
+        self,
+        credentials: Credentials,
+        *,
+        environment: str,
+    ) -> list[dict[str, Any]]:
+        """Return raw funding-account asset rows for read-only balance checks."""
+        payload = self._request(
+            "GET",
+            "/api/v5/asset/balances",
+            auth=True,
+            credentials=credentials,
+            simulated=environment == "demo",
+        )
+        rows = payload.get("data")
+        if not isinstance(rows, list) or any(not isinstance(item, dict) for item in rows):
+            raise ValueError("余额接口返回数据格式异常")
+        return [dict(item) for item in rows]
+
+    def get_simple_earn_balances(
+        self,
+        credentials: Credentials,
+        *,
+        environment: str,
+    ) -> list[dict[str, Any]]:
+        """Return raw Simple Earn balance rows; callers must honor redeemability fields."""
+        payload = self._request(
+            "GET",
+            "/api/v5/finance/savings/balance",
+            auth=True,
+            credentials=credentials,
+            simulated=environment == "demo",
+        )
+        rows = payload.get("data")
+        if not isinstance(rows, list) or any(not isinstance(item, dict) for item in rows):
+            raise ValueError("余额接口返回数据格式异常")
+        return [dict(item) for item in rows]
 
     def get_account_overview(
         self,

@@ -34,6 +34,7 @@ from okx_quant.app_paths import ai_snapshots_dir_path, config_dir_path, data_roo
 from okx_quant.log_utils import append_log_line
 from roll_terminal_qt.account_positions_home import AccountPositionsHomeWidget
 from roll_terminal_qt.account_settings_dialog import AccountSettingsDialog
+from roll_terminal_qt.debt_reminder import DebtReminderDialog, DebtReminderMonitor
 from roll_terminal_qt.history_sync_manager import HISTORY_SYNC_SOURCES, get_history_sync_manager
 from roll_terminal_qt.daily_trade_report_window import DailyTradeReportWidget
 from roll_terminal_qt.app_icon import apply_qt_application_identity, apply_qt_window_icon
@@ -507,6 +508,7 @@ class LauncherWindow(QMainWindow):
         self._ai_snapshot_contents_dialog: AISnapshotContentsDialog | None = None
         self._history_sync_dialog: HistorySyncDialog | None = None
         self._history_sync_manager = get_history_sync_manager()
+        self._debt_reminder_monitor = DebtReminderMonitor(self)
         self._shutdown_in_progress = False
         self._home_shutdown_started = False
         self._shutdown_pending_page_keys: set[str] = set()
@@ -1049,13 +1051,14 @@ class LauncherWindow(QMainWindow):
             monitor = getattr(self, "_network_recovery_monitor", None)
             if monitor is not None:
                 monitor.stop_monitoring()
+            self._debt_reminder_monitor.stop()
             self._shape_signal_monitor.stop()
             self._area_shape_monitor.stop()
             self._area_shape_execution_monitor.stop()
             self._history_sync_manager.shutdown()
         history_running = getattr(self._history_sync_manager, "has_running_threads", lambda: False)
         monitors = (self._shape_signal_monitor, self._area_shape_monitor, self._area_shape_execution_monitor)
-        monitors_running = any(getattr(monitor, "is_running", lambda: False)() for monitor in monitors)
+        monitors_running = any(getattr(monitor, "is_running", lambda: False)() for monitor in monitors) or self._debt_reminder_monitor.is_running()
         network_monitor_running = bool(
             getattr(self, "_network_recovery_monitor", None)
             and self._network_recovery_monitor.isRunning()
@@ -1294,6 +1297,9 @@ class LauncherWindow(QMainWindow):
             return
         if normalized == "paths":
             self._show_shared_data_dialog()
+            return
+        if normalized == "debt-reminder":
+            DebtReminderDialog(self._debt_reminder_monitor, self).exec()
             return
         if normalized == "position-mode":
             dialog = AccountSettingsDialog(profile_name=self._active_profile_name, parent=self)

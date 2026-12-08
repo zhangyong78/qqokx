@@ -85,6 +85,8 @@ from okx_quant.log_utils import (
     strategy_session_log_file_path,
 )
 from okx_quant.market_data_hub import MarketDataHub
+from okx_quant.market_price_alerts import DEFAULT_SPOT_PAIRS, DEFAULT_PRICE_THRESHOLD, PriceAlertRule, parse_price_threshold, send_price_alerts
+from okx_quant.debt_reminder import build_debt_reminder_rows, next_debt_check_delay_ms
 from okx_quant.network_proxy import (
     PROXY_MODE_OPTIONS, PROXY_RESTART_NOTE, load_network_proxy_settings,
     save_network_proxy_settings, validate_network_proxy_settings,
@@ -4020,6 +4022,15 @@ class QuantApp(UiPositionsMixin, UiProtectionMixin, UiBacktestEntryMixin, UiStra
         self._credential_profiles: dict[str, dict[str, str]] = {}
         self._locked_credential_profiles: set[str] = set()
         self._credential_access_granted_profiles: set[str] = set()
+        self._alert_center_window: Toplevel | None = None
+        self._alert_center_config_path = data_root() / "state" / "alert_center.json"
+        self._alert_center_config = self._load_alert_center_config()
+        self._alert_center_price_lines = ["价格提醒：尚未检查"]
+        self._alert_center_debt_lines = ["还债提醒：尚未检查"]
+        self._alert_center_mail_status = ""
+        self._alert_center_checking = False
+        self._alert_center_check_pending = False
+        self._alert_center_client = OkxRestClient()
         self._header_credential_profile_combo: ttk.Combobox | None = None
         self._credential_profile_combo: ttk.Combobox | None = None
         self._loaded_credential_profile_name = DEFAULT_CREDENTIAL_PROFILE_NAME
@@ -4106,6 +4117,8 @@ class QuantApp(UiPositionsMixin, UiProtectionMixin, UiBacktestEntryMixin, UiStra
         self.root.after(900, self._attempt_auto_restore_recoverable_sessions)
         self.root.after(5000, self._run_market_condition_scheduler)
         self.root.after(1200, self._refresh_positions_periodic)
+        self.root.after(8000, self._schedule_alert_center_check)
+        self.root.after(9000, self._schedule_alert_price_check)
         self._start_strategy_status_email_scheduler()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
@@ -4366,6 +4379,7 @@ class QuantApp(UiPositionsMixin, UiProtectionMixin, UiBacktestEntryMixin, UiStra
 
         settings_menu = Menu(menu_bar, tearoff=False)
         settings_menu.add_command(label="API 与通知设置", command=self.open_settings_window)
+        settings_menu.add_command(label="交易机会邮件提醒", command=self.open_alert_center_window)
         settings_menu.add_command(label="网络代理设置", command=self.open_network_proxy_settings_window)
         menu_bar.add_cascade(label="设置", menu=settings_menu)
 
@@ -7943,6 +7957,321 @@ class QuantApp(UiPositionsMixin, UiProtectionMixin, UiBacktestEntryMixin, UiStra
 
 
 
+    def _load_alert_center_config(self) -> dict[str, object]:
+        try:
+            payload = json.loads(self._alert_center_config_path.read_text(encoding="utf-8"))
+            if not isinstance(payload, dict):
+                return {}
+        except (OSError, ValueError, TypeError):
+            return {}
+        if "price_default_version" not in payload:
+            rules = payload.get("price_rules")
+            if isinstance(rules, dict):
+                for inst_id in DEFAULT_SPOT_PAIRS:
+                    rule = rules.get(inst_id)
+                    if isinstance(rule, dict) and str(rule.get("threshold", "")).rstrip("0") == "0.999":
+                        rule["threshold"] = DEFAULT_PRICE_THRESHOLD
+            payload["price_default_version"] = 1
+        return payload
+
+    def _save_alert_center_config(self) -> None:
+        try:
+            self._alert_center_config_path.parent.mkdir(parents=True, exist_ok=True)
+            self._alert_center_config_path.write_text(
+                json.dumps(self._alert_center_config, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+        except OSError as exc:
+            self._enqueue_log(f"保存提醒中心设置失败：{exc}")
+
+    def _schedule_alert_center_check(self) -> None:
+        was_checking = self._alert_center_checking
+        self._run_alert_center_check(include_prices=False, include_debt=True)
+        try:
+            self.root.after(next_debt_check_delay_ms(was_checking), self._schedule_alert_center_check)
+        except TclError:
+            pass
+
+    def _schedule_alert_price_check(self) -> None:
+        self._run_alert_center_check(include_prices=True, include_debt=False)
+        try:
+            self.root.after(15000, self._schedule_alert_price_check)
+        except TclError:
+            pass
+
+    def _alert_center_status_text(self) -> str:
+        lines = self._alert_center_price_lines + [""] + self._alert_center_debt_lines
+        if self._alert_center_mail_status:
+            lines += ["", self._alert_center_mail_status]
+        if self._alert_center_checking:
+            lines += ["", "检查中…"]
+        return "\n".join(lines)
+
+    def _refresh_alert_center_status(self) -> None:
+        window = self._alert_center_window
+        if window is None or not window.winfo_exists():
+            return
+        widget = self._alert_center_status_widget
+        widget.configure(state="normal")
+        widget.delete("1.0", END)
+        widget.insert("1.0", self._alert_center_status_text())
+        widget.configure(state="disabled")
+
+    def _run_alert_center_check(self, *, include_prices: bool = True, include_debt: bool = True) -> None:
+        config = self._alert_center_config
+        if self._alert_center_checking:
+            if include_prices and include_debt:
+                self._alert_center_check_pending = True
+            return
+        rules = []
+        saved_rules = config.get("price_rules", {})
+        if include_prices and isinstance(saved_rules, dict):
+            for inst_id in DEFAULT_SPOT_PAIRS:
+                rule = saved_rules.get(inst_id, {})
+                if not isinstance(rule, dict) or not rule.get("enabled", True):
+                    continue
+                try:
+                    threshold_value = parse_price_threshold(rule.get("threshold", DEFAULT_PRICE_THRESHOLD))
+                except (InvalidOperation, TypeError, ValueError):
+                    continue
+                if threshold_value.is_finite() and threshold_value > 0:
+                    rules.append(PriceAlertRule(inst_id, threshold_value, True))
+        rules = tuple(rules)
+        debt_enabled = include_debt and bool(config.get("debt_enabled", True))
+        if include_prices and not rules:
+            self._alert_center_price_lines = ["价格提醒：没有启用且已设置有效触发价的交易对"]
+        if include_debt and not debt_enabled:
+            self._alert_center_debt_lines = ["还债提醒：已关闭"]
+        if not rules and not debt_enabled:
+            self._refresh_alert_center_status()
+            return
+        debt_names = [str(item).strip() for item in str(config.get("accounts", "")).split(",") if str(item).strip()]
+        if debt_enabled and not debt_names:
+            debt_names = self._credential_profile_names()
+        profiles: dict[str, tuple[Credentials, str]] = {}
+        blocked = []
+        if debt_enabled:
+            for name in debt_names:
+                profile = self._credential_profiles.get(name, {})
+                if self._credential_profile_requires_switch_password(name) and not self._credential_profile_access_granted(name):
+                    blocked.append(f"{name} | 账户已锁定，跳过查询")
+                    continue
+                key, secret, phrase = (str(profile.get(k, "")).strip() for k in ("api_key", "secret_key", "passphrase"))
+                env = str(profile.get("environment", "")).strip().lower()
+                if not (key and secret and phrase and env in {"live", "demo"}):
+                    blocked.append(f"{name} | API凭证或环境未配置，跳过查询")
+                    continue
+                profiles[name] = (Credentials(key, secret, phrase, profile_name=name), env)
+        sent_state = dict(config.get("sent_at", {})) if isinstance(config.get("sent_at", {}), dict) else {}
+        recipient = str(config.get("recipient", "conystar@126.com")).strip()
+        client = self._alert_center_client
+        notifier = None
+        try:
+            email_config = self._collect_notification_config(validate_if_enabled=False, use_global_sender=True)
+            if not email_config.enabled:
+                self._alert_center_mail_status = "邮件通知未启用，请检查「API 与通知设置」。"
+            elif not email_config.smtp_host or not (email_config.sender_email or email_config.smtp_username) or not recipient:
+                self._alert_center_mail_status = "邮件设置不完整，请检查 SMTP、发件邮箱和提醒收件邮箱。"
+            else:
+                notifier = EmailNotifier(email_config, logger=self._enqueue_log)
+                self._alert_center_mail_status = ""
+        except Exception as exc:
+            self._alert_center_mail_status = f"邮件设置读取失败：{exc}"
+
+        def worker() -> tuple[dict, list[str], list[str]]:
+            price_lines: list[str] = []
+            debt_lines = list(blocked)
+            ticker_cache: dict[str, Decimal] = {}
+            price_sources: dict[str, str] = {}
+            for rule in rules:
+                try:
+                    client.ensure_public_ws_ticker_watch(rule.inst_id, environment="live")
+                    cached = client.get_cached_public_ticker_with_age(rule.inst_id, environment="live")
+                    if cached is not None and cached[2] <= 30 and cached[1].last is not None:
+                        ticker_cache[rule.inst_id] = cached[1].last
+                        price_sources[rule.inst_id] = "WS"
+                    else:
+                        price = client.get_ticker(rule.inst_id).last
+                        if price is not None:
+                            ticker_cache[rule.inst_id] = price
+                            price_sources[rule.inst_id] = "REST"
+                except Exception as exc:
+                    price_lines.append(f"{rule.inst_id} | 行情查询失败：{exc}")
+            def send_email(subject: str, body: str) -> bool:
+                return bool(notifier and notifier.send_message_sync(subject, body, recipients=(recipient,)))
+            next_state = dict(sent_state)
+            if rules:
+                next_price_state, price_status = send_price_alerts(
+                    rules, ticker_cache, {k[6:]: v for k, v in sent_state.items() if k.startswith("price:")}, send_email
+                )
+                next_state = {k: v for k, v in next_state.items() if not k.startswith("price:")}
+                next_state.update({f"price:{k}": v for k, v in next_price_state.items()})
+                price_lines[:0] = [
+                    f"{inst_id} | 最新价 {ticker_cache[inst_id]}（{price_sources[inst_id]}） | {status}"
+                    if inst_id in ticker_cache else f"{inst_id} | {status}"
+                    for inst_id, status in price_status.items()
+                ]
+            if debt_enabled:
+                for name, (credentials, environment) in profiles.items():
+                    try:
+                        overview = client.get_account_overview(credentials, environment=environment, prefer_cache=False)
+                        funding = client.get_funding_account_balances(credentials, environment=environment)
+                        debt_items = [dict(item.raw or {}, ccy=item.ccy) for item in overview.details]
+                        rows = build_debt_reminder_rows(debt_items, funding, {})
+                        if all(row.liability is not None and row.liability <= 0 for row in rows):
+                            debt_lines.append(f"{name} | 交易账户未发现正数币种负债")
+                        unresolved_or_active_currencies = {
+                            row.currency for row in rows
+                            if row.liability is None or row.liability > 0
+                        }
+                        debt_prefix = f"debt:{name}:{environment}:"
+                        for old_key in tuple(next_state):
+                            if old_key.startswith(debt_prefix) and old_key[len(debt_prefix):] not in unresolved_or_active_currencies:
+                                next_state.pop(old_key, None)
+                        for row in rows:
+                            key = f"debt:{name}:{environment}:{row.currency}"
+                            if row.liability is None or not row.liability.is_finite() or row.funding_available is None:
+                                debt_lines.append(f"{name} | {row.currency} | 负债或资金账户余额未知，暂不提醒")
+                                continue
+                            if row.liability <= 0:
+                                next_state.pop(key, None)
+                                continue
+                            if row.funding_available <= 0:
+                                next_state.pop(key, None)
+                                debt_lines.append(f"{name} | {row.currency} 负债 {row.liability} | 资金账户同币种可用余额为 0")
+                                continue
+                            previous = float(next_state.get(key, 0))
+                            now = time.time()
+                            balance_text = f"{name} | 交易账户负债 {row.liability} {row.currency} | 资金账户可用 {row.funding_available} {row.currency}"
+                            if now - previous >= 1800:
+                                subject = f"[QQOKX] 交易机会邮件提醒 | 可还债资金 {name} {row.currency}"
+                                body = (f"账户：{name} ({environment})\n币种：{row.currency}\n交易账户负债：{row.liability} {row.currency}\n"
+                                        f"资金账户可用：{row.funding_available} {row.currency}\n请核对后处理还债。")
+                                try:
+                                    sent_ok = send_email(subject, body)
+                                except Exception:
+                                    sent_ok = False
+                                if sent_ok:
+                                    next_state[key] = now
+                                    debt_lines.append(f"{balance_text} | 邮件已发送")
+                                else:
+                                    debt_lines.append(f"{balance_text} | 邮件未发出，下轮重试")
+                            else:
+                                debt_lines.append(f"{balance_text} | 30分钟冷却中")
+                    except Exception as exc:
+                        debt_lines.append(f"{name} | 账户查询失败：{exc}")
+            return next_state, price_lines, debt_lines
+
+        results: queue.SimpleQueue[tuple[dict, list[str], list[str]]] = queue.SimpleQueue()
+
+        def guarded_worker() -> None:
+            try:
+                results.put(worker())
+            except Exception as exc:
+                failure = [f"检查异常：{exc}"]
+                results.put((sent_state, failure, failure))
+
+        def apply_result() -> None:
+            try:
+                next_state, price_lines, debt_lines = results.get_nowait()
+            except queue.Empty:
+                self.root.after(250, apply_result)
+                return
+            self._alert_center_checking = False
+            completed_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            if rules:
+                self._alert_center_price_lines = [f"价格提醒 · {completed_at}", *price_lines]
+            if debt_enabled:
+                self._alert_center_debt_lines = [f"还债提醒 · {completed_at}", *(debt_lines or ["没有可检查的账户"])]
+            if next_state != sent_state:
+                config["sent_at"] = next_state
+                self._save_alert_center_config()
+            self._refresh_alert_center_status()
+            if self._alert_center_check_pending:
+                self._alert_center_check_pending = False
+                self._run_alert_center_check()
+
+        self._alert_center_checking = True
+        self._refresh_alert_center_status()
+        threading.Thread(target=guarded_worker, name="server-alert-center", daemon=True).start()
+        self.root.after(250, apply_result)
+
+    def open_alert_center_window(self) -> None:
+        if self._alert_center_window is not None and self._alert_center_window.winfo_exists():
+            self._alert_center_window.focus_force()
+            return
+        window = Toplevel(self.root)
+        window.title("交易机会邮件提醒（服务器发送端）")
+        window.geometry("760x620")
+        window.transient(self.root)
+        self._alert_center_window = window
+        cfg = self._alert_center_config
+        debt_enabled = BooleanVar(value=bool(cfg.get("debt_enabled", True)))
+        ttk.Checkbutton(window, text="启用还债机会提醒", variable=debt_enabled).pack(anchor="w", padx=12, pady=(12, 4))
+        form = ttk.Frame(window)
+        form.pack(fill="x", padx=12)
+        ttk.Label(form, text="监控账户（逗号分隔，留空为全部已配置账户）").grid(row=0, column=0, sticky="w")
+        accounts = ttk.Entry(form)
+        accounts.insert(0, str(cfg.get("accounts", "")))
+        accounts.grid(row=1, column=0, sticky="ew", pady=(2, 8))
+        ttk.Label(form, text="提醒收件邮箱").grid(row=2, column=0, sticky="w")
+        recipient = ttk.Entry(form)
+        recipient.insert(0, str(cfg.get("recipient", "conystar@126.com")))
+        recipient.grid(row=3, column=0, sticky="ew", pady=(2, 8))
+        form.columnconfigure(0, weight=1)
+        ttk.Label(window, text="还债检测：每30分钟检查一次。交易账户某币种负债大于 0，且资金账户同币种可用余额大于 0 时提醒；不设最低数量或 USDT 门槛。赚币账户不参与检测。持续符合条件时每30分钟重发，负债或资金余额归零后停止提醒。", wraplength=720).pack(anchor="w", padx=12, pady=(4, 4))
+        ttk.Label(window, text="现货价格机会提醒（最新成交价 ≤ 阈值；每15秒检查最新WS快照，过期/无快照时REST回退；持续低价每30分钟重发）").pack(anchor="w", padx=12, pady=(6, 2))
+        rules_vars = {}
+        rule_cfg = cfg.get("price_rules", {}) if isinstance(cfg.get("price_rules", {}), dict) else {}
+        for inst_id in DEFAULT_SPOT_PAIRS:
+            row = ttk.Frame(window)
+            row.pack(fill="x", padx=12, pady=2)
+            rule = rule_cfg.get(inst_id, {}) if isinstance(rule_cfg.get(inst_id, {}), dict) else {}
+            enabled = BooleanVar(value=bool(rule.get("enabled", True)))
+            ttk.Checkbutton(row, text=f"监控 {inst_id}", variable=enabled).pack(side="left")
+            ttk.Label(row, text="触发价").pack(side="left", padx=(10, 3))
+            threshold = ttk.Entry(row, width=18)
+            threshold.insert(0, str(rule.get("threshold", DEFAULT_PRICE_THRESHOLD)))
+            def insert_decimal_point(event):
+                entry = event.widget
+                try:
+                    entry.delete("sel.first", "sel.last")
+                except TclError:
+                    pass
+                entry.insert("insert", ".")
+                return "break"
+            for key in ("<KeyPress-period>", "<KeyPress-KP_Decimal>", "<KeyPress-comma>"):
+                threshold.bind(key, insert_decimal_point)
+            threshold.pack(side="left")
+            rules_vars[inst_id] = (enabled, threshold)
+        ttk.Label(window, text="价格每15秒只取一次WS快照，因此两次检查之间的短暂越线仍可能漏检；REST也不可用时无法判断。\n服务器与本地提醒状态独立；请只在一个实例启用邮件提醒，以免跨机器重复发送。", wraplength=720).pack(anchor="w", padx=12, pady=8)
+        status = Text(window, height=10, wrap="word")
+        status.pack(fill="both", expand=True, padx=12, pady=6)
+        status.insert("1.0", self._alert_center_status_text())
+        status.configure(state="disabled")
+        self._alert_center_status_widget = status
+        footer = ttk.Frame(window)
+        footer.pack(fill="x", padx=12, pady=10)
+        def save() -> None:
+            try:
+                normalized_rules = {}
+                for inst_id, (enabled, entry) in rules_vars.items():
+                    raw = entry.get().strip()
+                    value = parse_price_threshold(raw)
+                    # Keep the user-entered fixed-point precision (e.g. 0.9980)
+                    # when saving and reopening the server-side settings.
+                    normalized_rules[inst_id] = {"enabled": enabled.get(), "threshold": format(value, "f")}
+            except (InvalidOperation, ValueError):
+                messagebox.showerror("提醒设置", "触发价必须是非负有效数字。", parent=window)
+                return
+            self._alert_center_config.update({"debt_enabled": debt_enabled.get(), "accounts": accounts.get().strip(),
+                                               "recipient": recipient.get().strip() or "conystar@126.com",
+                                               "price_rules": normalized_rules, "price_default_version": 1})
+            self._save_alert_center_config()
+            self._run_alert_center_check()
+            messagebox.showinfo("提醒设置", "设置已保存。现货价格每15秒检查，还债机会每30分钟检查。", parent=window)
+        ttk.Button(footer, text="保存设置", command=save).pack(side="right", padx=4)
+        ttk.Button(footer, text="立即检查", command=self._run_alert_center_check).pack(side="right", padx=4)
+
     def open_settings_window(self) -> None:
         if self._settings_window is not None and self._settings_window.winfo_exists():
             self._settings_window.focus_force()
@@ -10889,6 +11218,7 @@ class QuantApp(UiPositionsMixin, UiProtectionMixin, UiBacktestEntryMixin, UiStra
             session.engine.stop()
             session.engine.wait_stopped(timeout=1.5)
         self.market_data_hub.stop()
+        self._alert_center_client.close()
         self._protection_manager.stop_all()
         self._close_strategy_history_window()
         self._close_strategy_book_window()

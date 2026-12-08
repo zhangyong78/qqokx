@@ -95,6 +95,7 @@ class WorkspaceHeader(QFrame):
         ("tool:sample-prediction", "样本预测"),
         ("settings:paths", "数据目录与路径"),
         ("settings:position-mode", "API 与通知设置"),
+        ("settings:debt-reminder", "交易机会邮件提醒"),
         ("settings:history-sync", "历史数据同步"),
         ("settings:logs", "日志"),
         ("settings:version", "版本信息"),

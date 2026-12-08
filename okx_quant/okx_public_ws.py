@@ -55,6 +55,7 @@ class OkxPublicWsConnection:
         self._last_error_logged = ""
         self._version = 0
         self._watched_inst_ids: set[str] = set()
+        self._order_book_watch_inst_ids: set[str] = set()
         self._subscribed_channels: set[tuple[str, str]] = set()
         self._ticker_by_inst_id: dict[str, OkxPublicWsRecord] = {}
         self._order_book_by_inst_id: dict[str, OkxPublicWsRecord] = {}
@@ -119,12 +120,18 @@ class OkxPublicWsConnection:
         except Exception:  # noqa: BLE001
             return
 
-    def watch_inst_id(self, inst_id: str) -> None:
+    def watch_inst_id(self, inst_id: str, *, include_order_book: bool = True) -> None:
         normalized = inst_id.strip().upper()
         if not normalized:
             return
         with self._lock:
             self._watched_inst_ids.add(normalized)
+            if include_order_book:
+                self._order_book_watch_inst_ids.add(normalized)
+            if ("tickers", normalized) in self._subscribed_channels and (
+                not include_order_book or ("books5", normalized) in self._subscribed_channels
+            ):
+                return
             loop = self._loop
             connected = self._connected
         if connected and loop is not None:
@@ -287,13 +294,14 @@ class OkxPublicWsConnection:
         if socket is None:
             return
         args: list[dict[str, str]] = []
-        for channel in ("tickers", "books5"):
-            key = (channel, inst_id)
-            with self._lock:
+        with self._lock:
+            channels = ("tickers", "books5") if inst_id in self._order_book_watch_inst_ids else ("tickers",)
+            for channel in channels:
+                key = (channel, inst_id)
                 if key in self._subscribed_channels:
                     continue
                 self._subscribed_channels.add(key)
-            args.append({"channel": channel, "instId": inst_id})
+                args.append({"channel": channel, "instId": inst_id})
         if not args:
             return
         payload = {"op": "subscribe", "args": args}
