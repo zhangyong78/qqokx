@@ -1,11 +1,13 @@
 [project]
 name = "okx-quant-mvp"
-version = "0.7.164"
+version = "0.7.165"
 description = "Desktop MVP for OKX EMA signal trading with ATR-based TP/SL"
 requires-python = ">=3.11"
 dependencies = [
     "numpy>=1.26",
     "pandas>=2.2",
+    "beautifulsoup4>=4.12",
+    "requests>=2.32",
     "websockets>=15.0.1,<18",
 ]
 

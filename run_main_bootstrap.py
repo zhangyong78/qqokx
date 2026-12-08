@@ -14,7 +14,7 @@ ENTRYPOINT = ROOT / "main.py"
 
 
 def _dependencies_ready() -> bool:
-    return all(importlib.util.find_spec(name) is not None for name in ("numpy", "pandas", "websockets"))
+    return all(importlib.util.find_spec(name) is not None for name in ("numpy", "pandas", "websockets", "requests", "bs4"))
 
 
 def main() -> int:

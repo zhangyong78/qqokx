@@ -16,6 +16,8 @@ def _dependencies_ready() -> bool:
     return (
         importlib.util.find_spec("PySide6") is not None
         and importlib.util.find_spec("websockets") is not None
+        and importlib.util.find_spec("requests") is not None
+        and importlib.util.find_spec("bs4") is not None
     )
 
 

@@ -86,6 +86,7 @@ from okx_quant.log_utils import (
 )
 from okx_quant.market_data_hub import MarketDataHub
 from okx_quant.market_price_alerts import DEFAULT_SPOT_PAIRS, DEFAULT_PRICE_THRESHOLD, PriceAlertRule, parse_price_threshold, send_price_alerts
+from okx_quant.market_opportunity_alerts import check_market_opportunities
 from okx_quant.debt_reminder import build_debt_reminder_rows, next_debt_check_delay_ms
 from okx_quant.network_proxy import (
     PROXY_MODE_OPTIONS, PROXY_RESTART_NOTE, load_network_proxy_settings,
@@ -4027,9 +4028,11 @@ class QuantApp(UiPositionsMixin, UiProtectionMixin, UiBacktestEntryMixin, UiStra
         self._alert_center_config = self._load_alert_center_config()
         self._alert_center_price_lines = ["价格提醒：尚未检查"]
         self._alert_center_debt_lines = ["还债提醒：尚未检查"]
+        self._alert_center_opportunity_lines = ["闪赚 / 可转债提醒：尚未检查"]
         self._alert_center_mail_status = ""
         self._alert_center_checking = False
         self._alert_center_check_pending = False
+        self._alert_center_opportunity_check_pending = False
         self._alert_center_client = OkxRestClient()
         self._header_credential_profile_combo: ttk.Combobox | None = None
         self._credential_profile_combo: ttk.Combobox | None = None
@@ -4119,6 +4122,7 @@ class QuantApp(UiPositionsMixin, UiProtectionMixin, UiBacktestEntryMixin, UiStra
         self.root.after(1200, self._refresh_positions_periodic)
         self.root.after(8000, self._schedule_alert_center_check)
         self.root.after(9000, self._schedule_alert_price_check)
+        self.root.after(10000, self._schedule_alert_opportunity_check)
         self._start_strategy_status_email_scheduler()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
@@ -7985,21 +7989,28 @@ class QuantApp(UiPositionsMixin, UiProtectionMixin, UiBacktestEntryMixin, UiStra
 
     def _schedule_alert_center_check(self) -> None:
         was_checking = self._alert_center_checking
-        self._run_alert_center_check(include_prices=False, include_debt=True)
+        self._run_alert_center_check(include_prices=False, include_debt=True, include_opportunities=False)
         try:
             self.root.after(next_debt_check_delay_ms(was_checking), self._schedule_alert_center_check)
         except TclError:
             pass
 
     def _schedule_alert_price_check(self) -> None:
-        self._run_alert_center_check(include_prices=True, include_debt=False)
+        self._run_alert_center_check(include_prices=True, include_debt=False, include_opportunities=False)
         try:
             self.root.after(15000, self._schedule_alert_price_check)
         except TclError:
             pass
 
+    def _schedule_alert_opportunity_check(self) -> None:
+        self._run_alert_center_check(include_prices=False, include_debt=False, include_opportunities=True)
+        try:
+            self.root.after(900000, self._schedule_alert_opportunity_check)
+        except TclError:
+            pass
+
     def _alert_center_status_text(self) -> str:
-        lines = self._alert_center_price_lines + [""] + self._alert_center_debt_lines
+        lines = self._alert_center_price_lines + [""] + self._alert_center_debt_lines + [""] + self._alert_center_opportunity_lines
         if self._alert_center_mail_status:
             lines += ["", self._alert_center_mail_status]
         if self._alert_center_checking:
@@ -8016,11 +8027,14 @@ class QuantApp(UiPositionsMixin, UiProtectionMixin, UiBacktestEntryMixin, UiStra
         widget.insert("1.0", self._alert_center_status_text())
         widget.configure(state="disabled")
 
-    def _run_alert_center_check(self, *, include_prices: bool = True, include_debt: bool = True) -> None:
+    def _run_alert_center_check(self, *, include_prices: bool = True, include_debt: bool = True,
+                                include_opportunities: bool = True) -> None:
         config = self._alert_center_config
         if self._alert_center_checking:
             if include_prices and include_debt:
                 self._alert_center_check_pending = True
+            if include_opportunities:
+                self._alert_center_opportunity_check_pending = True
             return
         rules = []
         saved_rules = config.get("price_rules", {})
@@ -8037,11 +8051,16 @@ class QuantApp(UiPositionsMixin, UiProtectionMixin, UiBacktestEntryMixin, UiStra
                     rules.append(PriceAlertRule(inst_id, threshold_value, True))
         rules = tuple(rules)
         debt_enabled = include_debt and bool(config.get("debt_enabled", True))
+        flash_enabled = include_opportunities and bool(config.get("flash_earn_enabled", True))
+        convertible_bond_enabled = include_opportunities and bool(config.get("convertible_bond_enabled", True))
+        opportunities_enabled = flash_enabled or convertible_bond_enabled
         if include_prices and not rules:
             self._alert_center_price_lines = ["价格提醒：没有启用且已设置有效触发价的交易对"]
         if include_debt and not debt_enabled:
             self._alert_center_debt_lines = ["还债提醒：已关闭"]
-        if not rules and not debt_enabled:
+        if include_opportunities and not flash_enabled and not convertible_bond_enabled:
+            self._alert_center_opportunity_lines = ["闪赚 / 可转债提醒：已关闭"]
+        if not rules and not debt_enabled and not opportunities_enabled:
             self._refresh_alert_center_status()
             return
         debt_names = [str(item).strip() for item in str(config.get("accounts", "")).split(",") if str(item).strip()]
@@ -8062,6 +8081,7 @@ class QuantApp(UiPositionsMixin, UiProtectionMixin, UiBacktestEntryMixin, UiStra
                     continue
                 profiles[name] = (Credentials(key, secret, phrase, profile_name=name), env)
         sent_state = dict(config.get("sent_at", {})) if isinstance(config.get("sent_at", {}), dict) else {}
+        opportunity_state = config.get("opportunity_state", {})
         recipient = str(config.get("recipient", "conystar@126.com")).strip()
         client = self._alert_center_client
         notifier = None
@@ -8077,7 +8097,7 @@ class QuantApp(UiPositionsMixin, UiProtectionMixin, UiBacktestEntryMixin, UiStra
         except Exception as exc:
             self._alert_center_mail_status = f"邮件设置读取失败：{exc}"
 
-        def worker() -> tuple[dict, list[str], list[str]]:
+        def worker() -> tuple[dict, list[str], list[str], dict, list[str]]:
             price_lines: list[str] = []
             debt_lines = list(blocked)
             ticker_cache: dict[str, Decimal] = {}
@@ -8159,20 +8179,30 @@ class QuantApp(UiPositionsMixin, UiProtectionMixin, UiBacktestEntryMixin, UiStra
                                 debt_lines.append(f"{balance_text} | 30分钟冷却中")
                     except Exception as exc:
                         debt_lines.append(f"{name} | 账户查询失败：{exc}")
-            return next_state, price_lines, debt_lines
+            opportunity_lines: list[str] = []
+            next_opportunity_state = opportunity_state if isinstance(opportunity_state, dict) else {}
+            if opportunities_enabled:
+                next_opportunity_state, opportunity_lines = check_market_opportunities(
+                    opportunity_state,
+                    send_email,
+                    recipient=recipient,
+                    flash_enabled=flash_enabled,
+                    convertible_bond_enabled=convertible_bond_enabled,
+                )
+            return next_state, price_lines, debt_lines, next_opportunity_state, opportunity_lines
 
-        results: queue.SimpleQueue[tuple[dict, list[str], list[str]]] = queue.SimpleQueue()
+        results: queue.SimpleQueue[tuple[dict, list[str], list[str], dict, list[str]]] = queue.SimpleQueue()
 
         def guarded_worker() -> None:
             try:
                 results.put(worker())
             except Exception as exc:
                 failure = [f"检查异常：{exc}"]
-                results.put((sent_state, failure, failure))
+                results.put((sent_state, failure, failure, opportunity_state if isinstance(opportunity_state, dict) else {}, failure))
 
         def apply_result() -> None:
             try:
-                next_state, price_lines, debt_lines = results.get_nowait()
+                next_state, price_lines, debt_lines, next_opportunity_state, opportunity_lines = results.get_nowait()
             except queue.Empty:
                 self.root.after(250, apply_result)
                 return
@@ -8182,11 +8212,18 @@ class QuantApp(UiPositionsMixin, UiProtectionMixin, UiBacktestEntryMixin, UiStra
                 self._alert_center_price_lines = [f"价格提醒 · {completed_at}", *price_lines]
             if debt_enabled:
                 self._alert_center_debt_lines = [f"还债提醒 · {completed_at}", *(debt_lines or ["没有可检查的账户"])]
-            if next_state != sent_state:
+            if opportunities_enabled:
+                self._alert_center_opportunity_lines = [f"市场机会 · {completed_at}", *opportunity_lines]
+            if next_state != sent_state or (opportunities_enabled and next_opportunity_state != opportunity_state):
                 config["sent_at"] = next_state
+                if opportunities_enabled:
+                    config["opportunity_state"] = next_opportunity_state
                 self._save_alert_center_config()
             self._refresh_alert_center_status()
-            if self._alert_center_check_pending:
+            if self._alert_center_opportunity_check_pending:
+                self._alert_center_opportunity_check_pending = False
+                self._run_alert_center_check(include_prices=False, include_debt=False, include_opportunities=True)
+            elif self._alert_center_check_pending:
                 self._alert_center_check_pending = False
                 self._run_alert_center_check()
 
@@ -8207,6 +8244,8 @@ class QuantApp(UiPositionsMixin, UiProtectionMixin, UiBacktestEntryMixin, UiStra
         cfg = self._alert_center_config
         debt_enabled = BooleanVar(value=bool(cfg.get("debt_enabled", True)))
         ttk.Checkbutton(window, text="启用还债机会提醒", variable=debt_enabled).pack(anchor="w", padx=12, pady=(12, 4))
+        flash_earn_enabled = BooleanVar(value=bool(cfg.get("flash_earn_enabled", True)))
+        convertible_bond_enabled = BooleanVar(value=bool(cfg.get("convertible_bond_enabled", True)))
         form = ttk.Frame(window)
         form.pack(fill="x", padx=12)
         ttk.Label(form, text="监控账户（逗号分隔，留空为全部已配置账户）").grid(row=0, column=0, sticky="w")
@@ -8218,6 +8257,10 @@ class QuantApp(UiPositionsMixin, UiProtectionMixin, UiBacktestEntryMixin, UiStra
         recipient.insert(0, str(cfg.get("recipient", "conystar@126.com")))
         recipient.grid(row=3, column=0, sticky="ew", pady=(2, 8))
         form.columnconfigure(0, weight=1)
+        opportunity_box = ttk.LabelFrame(window, text="市场机会提醒（服务器每15分钟检查）")
+        ttk.Checkbutton(opportunity_box, text="监控 OKX 闪赚活动（新活动、开始 / 结束倒计时、进行中提醒）", variable=flash_earn_enabled).pack(anchor="w", padx=8, pady=3)
+        ttk.Checkbutton(opportunity_box, text="监控 A 股可转债申购（申购日 10:00、14:00 邮件提醒）", variable=convertible_bond_enabled).pack(anchor="w", padx=8, pady=3)
+        opportunity_box.pack(fill="x", padx=12, pady=(8, 2))
         ttk.Label(window, text="还债检测：每30分钟检查一次。交易账户某币种负债大于 0，且资金账户同币种可用余额大于 0 时提醒；不设最低数量或 USDT 门槛。赚币账户不参与检测。持续符合条件时每30分钟重发，负债或资金余额归零后停止提醒。", wraplength=720).pack(anchor="w", padx=12, pady=(4, 4))
         ttk.Label(window, text="现货价格机会提醒（最新成交价 ≤ 阈值；每15秒检查最新WS快照，过期/无快照时REST回退；持续低价每30分钟重发）").pack(anchor="w", padx=12, pady=(6, 2))
         rules_vars = {}
@@ -8263,12 +8306,13 @@ class QuantApp(UiPositionsMixin, UiProtectionMixin, UiBacktestEntryMixin, UiStra
             except (InvalidOperation, ValueError):
                 messagebox.showerror("提醒设置", "触发价必须是非负有效数字。", parent=window)
                 return
-            self._alert_center_config.update({"debt_enabled": debt_enabled.get(), "accounts": accounts.get().strip(),
+            self._alert_center_config.update({"debt_enabled": debt_enabled.get(), "flash_earn_enabled": flash_earn_enabled.get(),
+                                               "convertible_bond_enabled": convertible_bond_enabled.get(), "accounts": accounts.get().strip(),
                                                "recipient": recipient.get().strip() or "conystar@126.com",
                                                "price_rules": normalized_rules, "price_default_version": 1})
             self._save_alert_center_config()
             self._run_alert_center_check()
-            messagebox.showinfo("提醒设置", "设置已保存。现货价格每15秒检查，还债机会每30分钟检查。", parent=window)
+            messagebox.showinfo("提醒设置", "设置已保存。现货价格每15秒、还债机会每30分钟、闪赚和可转债每15分钟检查。", parent=window)
         ttk.Button(footer, text="保存设置", command=save).pack(side="right", padx=4)
         ttk.Button(footer, text="立即检查", command=self._run_alert_center_check).pack(side="right", padx=4)
 

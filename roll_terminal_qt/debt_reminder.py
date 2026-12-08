@@ -13,6 +13,7 @@ from okx_quant.okx_client import OkxRestClient
 from roll_terminal_qt.runtime import load_runtime, profile_names
 from okx_quant.market_price_alerts import (DEFAULT_SPOT_PAIRS, DEFAULT_PRICE_THRESHOLD, PriceAlertRule,
     merge_price_cooldown_state, send_price_alerts)
+from okx_quant.market_opportunity_alerts import check_market_opportunities
 
 
 def _number(value):
@@ -24,14 +25,18 @@ def _number(value):
 
 
 class _Worker(QThread):
-    result_ready = Signal(object, object)
+    result_ready = Signal(object, object, object, object)
 
-    def __init__(self, names, last_sent, recipient, price_rules=(), price_sent=None, client=None, parent=None):
+    def __init__(self, names, last_sent, recipient, price_rules=(), price_sent=None,
+                 opportunity_state=None, flash_enabled=False, convertible_bond_enabled=False, client=None, parent=None):
         super().__init__(parent)
         self.names, self.last_sent = names, dict(last_sent)
         self.recipient = str(recipient or "").strip()
         self.price_rules = tuple(price_rules)
         self.price_sent = dict(price_sent or {})
+        self.opportunity_state = dict(opportunity_state or {})
+        self.flash_enabled = bool(flash_enabled)
+        self.convertible_bond_enabled = bool(convertible_bond_enabled)
         self.client = client or OkxRestClient()
 
     def run(self):
@@ -124,7 +129,14 @@ class _Worker(QThread):
                             continue
             except Exception as exc:
                 lines.append(f'{name} | 查询失败：{exc}')
-        self.result_ready.emit(lines, sent)
+        opportunity_state, opportunity_lines = check_market_opportunities(
+            self.opportunity_state,
+            lambda subject, body: bool(notifier and notifier.send_message_sync(subject, body, recipients=(self.recipient,))),
+            recipient=self.recipient,
+            flash_enabled=self.flash_enabled,
+            convertible_bond_enabled=self.convertible_bond_enabled,
+        ) if self.flash_enabled or self.convertible_bond_enabled else (self.opportunity_state, [])
+        self.result_ready.emit(lines, sent, opportunity_state, opportunity_lines)
 
 
 class DebtReminderMonitor(QObject):
@@ -148,7 +160,9 @@ class DebtReminderMonitor(QObject):
         self.worker = None
         self.client = OkxRestClient()
         self._debt_check_pending = False
+        self._opportunity_check_pending = False
         self.lines = ['等待检查；检测条件：交易账户有负债，且资金账户存在相同币种的可用余额（> 0）。']
+        self.opportunity_lines = ['闪赚 / 可转债提醒：已关闭']
         self.checked = ''
         try:
             self.sent = json.loads(str(self.settings.value('debt-reminder/sent', '{}')))
@@ -158,12 +172,16 @@ class DebtReminderMonitor(QObject):
             self.sent = {}
         self.timer = QTimer(self)
         self.timer.setInterval(1800000)
-        self.timer.timeout.connect(self.check)
+        self.timer.timeout.connect(lambda: self.check(include_prices=False, include_opportunities=False))
         self.timer.start()
         self.price_timer = QTimer(self)
         self.price_timer.setInterval(15000)
         self.price_timer.timeout.connect(self.check_prices)
         self.price_timer.start()
+        self.opportunity_timer = QTimer(self)
+        self.opportunity_timer.setInterval(900000)
+        self.opportunity_timer.timeout.connect(self.check_opportunities)
+        self.opportunity_timer.start()
         QTimer.singleShot(3000, self.check)
 
     def enabled(self):
@@ -181,14 +199,24 @@ class DebtReminderMonitor(QObject):
                 rules.append(PriceAlertRule(inst_id, threshold, True))
         return tuple(rules)
 
-    def check(self, include_prices=True, include_debt=True):
+    def flash_earn_enabled(self):
+        return str(self.settings.value('trade-opportunity/flash-enabled', 'false')).lower() in ('true', '1')
+
+    def convertible_bond_enabled(self):
+        return str(self.settings.value('trade-opportunity/convertible-bond-enabled', 'false')).lower() in ('true', '1')
+
+    def check(self, include_prices=True, include_debt=True, include_opportunities=True):
         price_rules = self.price_rules() if include_prices else ()
         debt_enabled = self.enabled() if include_debt else False
-        if not debt_enabled and not price_rules:
+        flash_enabled = include_opportunities and self.flash_earn_enabled()
+        convertible_bond_enabled = include_opportunities and self.convertible_bond_enabled()
+        if not debt_enabled and not price_rules and not flash_enabled and not convertible_bond_enabled:
             return
         if self.worker is not None and self.worker.isRunning():
             if debt_enabled:
                 self._debt_check_pending = True
+            if flash_enabled or convertible_bond_enabled:
+                self._opportunity_check_pending = True
             return
         available = profile_names() if debt_enabled else []
         selected = [s.strip() for s in str(self.settings.value('debt-reminder/accounts', '')).split(',') if s.strip()] if debt_enabled else []
@@ -196,29 +224,47 @@ class DebtReminderMonitor(QObject):
         recipient = str(self.settings.value('debt-reminder/recipient', 'conystar@126.com'))
         price_sent = {key[6:]: value for key, value in self.sent.items() if key.startswith('price:')}
         debt_sent = {key: value for key, value in self.sent.items() if not key.startswith('price:')}
-        self.worker = _Worker(names, debt_sent, recipient, price_rules, price_sent, self.client, self)
+        try:
+            opportunity_state = json.loads(str(self.settings.value('trade-opportunity/state', '{}')))
+            if not isinstance(opportunity_state, dict):
+                opportunity_state = {}
+        except (ValueError, TypeError):
+            opportunity_state = {}
+        self.worker = _Worker(names, debt_sent, recipient, price_rules, price_sent, opportunity_state,
+                              flash_enabled, convertible_bond_enabled, self.client, self)
         self.worker.result_ready.connect(self._receive)
         self.worker.finished.connect(self._after_worker_finished)
         self.worker.start()
 
     def check_prices(self):
-        self.check(include_prices=True, include_debt=False)
+        self.check(include_prices=True, include_debt=False, include_opportunities=False)
 
-    def _receive(self, lines, sent):
-        self.lines = lines or ['没有配置账户']
+    def check_opportunities(self):
+        self.check(include_prices=False, include_debt=False, include_opportunities=True)
+
+    def _receive(self, lines, sent, opportunity_state, opportunity_lines):
+        self.lines = lines or ['本轮未检查账户/价格提醒']
         self.checked = time.strftime('%Y-%m-%d %H:%M:%S')
         self.sent = dict(sent)
         self.settings.setValue('debt-reminder/sent', json.dumps(self.sent, ensure_ascii=False))
+        self.settings.sync()
+        if opportunity_lines:
+            self.opportunity_lines = list(opportunity_lines)
+        self.settings.setValue('trade-opportunity/state', json.dumps(opportunity_state, ensure_ascii=False))
         self.settings.sync()
         self.changed.emit()
     def _after_worker_finished(self):
         if self._debt_check_pending:
             self._debt_check_pending = False
             QTimer.singleShot(0, self.check)
+        elif self._opportunity_check_pending:
+            self._opportunity_check_pending = False
+            QTimer.singleShot(0, self.check_opportunities)
 
     def stop(self):
         self.timer.stop()
         self.price_timer.stop()
+        self.opportunity_timer.stop()
         if self.worker is not None and self.worker.isRunning():
             self.worker.wait(2000)
         self.client.close()
@@ -266,6 +312,16 @@ class DebtReminderDialog(QDialog):
         layout.addWidget(prices)
         layout.addWidget(QLabel('每15秒检查一次最新WS行情快照；无新鲜快照时使用REST。持续低价每30分钟重发；恢复后重新触发。两次检查之间的短暂越线、断网或程序退出期间都可能漏检。'))
         layout.addWidget(QLabel('本机与服务器分别保存提醒状态。请仅在一个运行实例启用邮件发送，避免跨机器重复邮件。'))
+        opportunity_box = QGroupBox('市场机会提醒（本地默认关闭，服务器为主要运行端）')
+        opportunity_layout = QVBoxLayout(opportunity_box)
+        self.flash_enabled_box = QCheckBox('监控 OKX 闪赚活动：新活动及开始 / 结束倒计时邮件提醒')
+        self.flash_enabled_box.setChecked(monitor.flash_earn_enabled())
+        self.convertible_bond_enabled_box = QCheckBox('监控 A 股可转债：申购日 10:00、14:00 邮件提醒')
+        self.convertible_bond_enabled_box.setChecked(monitor.convertible_bond_enabled())
+        opportunity_layout.addWidget(self.flash_enabled_box)
+        opportunity_layout.addWidget(self.convertible_bond_enabled_box)
+        opportunity_layout.addWidget(QLabel('每15分钟检查一次公开活动页和当日可转债数据；数据源暂不可用时会记录错误并在下轮重试。'))
+        layout.addWidget(opportunity_box)
         self.status = QTextEdit()
         self.status.setReadOnly(True)
         layout.addWidget(self.status)
@@ -280,13 +336,15 @@ class DebtReminderDialog(QDialog):
         self.refresh()
 
     def refresh(self):
-        self.status.setPlainText(f'上次检查：{self.monitor.checked or "尚未检查"}\n' + '\n'.join(self.monitor.lines))
+        self.status.setPlainText(f'上次检查：{self.monitor.checked or "尚未检查"}\n' + '\n'.join(self.monitor.lines + self.monitor.opportunity_lines))
 
     def save(self):
         s = self.monitor.settings
         s.setValue('debt-reminder/enabled', self.enabled_box.isChecked())
         s.setValue('debt-reminder/accounts', self.accounts.text().strip())
         s.setValue('debt-reminder/recipient', self.recipient.text().strip())
+        s.setValue('trade-opportunity/flash-enabled', self.flash_enabled_box.isChecked())
+        s.setValue('trade-opportunity/convertible-bond-enabled', self.convertible_bond_enabled_box.isChecked())
         for inst_id, (enabled, threshold) in self.price_inputs.items():
             s.setValue(f'price-alert/{inst_id}/enabled', enabled.isChecked())
             s.setValue(f'price-alert/{inst_id}/threshold', threshold.value())
