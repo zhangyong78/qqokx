@@ -1588,6 +1588,8 @@ class LauncherWindow(QMainWindow):
             return
         window = create_module_window(module_key, profile_name=self._active_profile_name)
         print(f"[launcher] open_module_window created | module={module_key} | type={type(window).__name__}", flush=True)
+        if isinstance(window, OptionStrategyQtWindow):
+            window.payoff_break_even_lines_requested.connect(self._show_option_break_even_lines_on_kline)
         self._child_windows.append(window)
         window.destroyed.connect(
             lambda *_args, target=window: self._child_windows.remove(target) if target in self._child_windows else None
@@ -1596,6 +1598,30 @@ class LauncherWindow(QMainWindow):
         print(f"[launcher] open_module_window shown | module={module_key}", flush=True)
         window.raise_()
         window.activateWindow()
+
+    @Slot(str, object)
+    def _show_option_break_even_lines_on_kline(self, symbol: str, prices: object) -> None:
+        self.show_page("kline")
+        page = self._pages.get("kline")
+        add_lines = getattr(page, "add_strategy_break_even_lines", None)
+        if not callable(add_lines):
+            QMessageBox.information(self, "盈亏平衡位", "当前本地版本无法打开 K 线画线工作区。")
+            return
+        try:
+            count = add_lines(symbol=symbol, prices=prices)
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(self, "盈亏平衡位", f"关联到 K 线失败：{exc}")
+            return
+        if count <= 0:
+            QMessageBox.information(self, "盈亏平衡位", "当前策略没有有效的盈亏平衡价，未添加到 K 线。")
+            return
+        # The strategy calculator and its chart are separate top-level
+        # windows. Bring the launcher forward as well as switching its page,
+        # otherwise the K-line chart can remain hidden behind those windows.
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        self.statusBar().showMessage(f"已将 {count} 个期权策略盈亏平衡位添加到 {symbol} K 线。", 6000)
 
 
 def create_module_window(module_key: str, *, profile_name: str = "") -> QWidget:

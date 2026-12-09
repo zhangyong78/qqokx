@@ -38,6 +38,7 @@ except Exception:  # pragma: no cover - fallback for environments without QtWebE
 from PySide6.QtWidgets import (
     QCheckBox,
     QButtonGroup,
+    QColorDialog,
     QComboBox,
     QDialog,
     QDialogButtonBox,
@@ -8754,6 +8755,73 @@ class KlineAnalysisWindow(QMainWindow):
         self.raise_()
         self.activateWindow()
 
+    def add_strategy_break_even_lines(self, *, symbol: str, prices: object) -> int:
+        """Add option-strategy break-even prices as display-only K-line levels."""
+        target_symbol = str(symbol or "").strip().upper()
+        if target_symbol not in KLINE_SYMBOL_OPTIONS:
+            raise ValueError(f"K 线窗口不支持交易对：{target_symbol or '空'}")
+        raw_prices = prices if isinstance(prices, (list, tuple, set)) else []
+        normalized_prices: list[float] = []
+        for raw_price in raw_prices:
+            value = _parse_rr_optional_decimal(raw_price)
+            if value is None or value <= 0:
+                continue
+            numeric = float(value)
+            if not any(abs(existing - numeric) <= max(abs(numeric) * 1e-10, 1e-8) for existing in normalized_prices):
+                normalized_prices.append(numeric)
+        if not normalized_prices:
+            return 0
+
+        # Strategy break-even prices belong to the underlying symbol. In a
+        # multi-chart layout the user may currently be focused on a different
+        # panel (or even a DVOL chart), so explicitly return to the primary
+        # price chart before choosing the target symbol.
+        self._set_active_chart_target("primary")
+        self._symbol_combo.blockSignals(True)
+        try:
+            self._symbol_combo.setCurrentText(target_symbol)
+        finally:
+            self._symbol_combo.blockSignals(False)
+        period = self._period_combo.currentText().strip()
+        all_periods = ["15m", "30m", "1H", "4H", "1D", "1W"]
+        entry = self._workspace_entry(symbol=target_symbol, period=period)
+        lines = entry.setdefault("lines", [])
+        if not isinstance(lines, list):
+            lines = []
+            entry["lines"] = lines
+        for index, price in enumerate(normalized_prices, start=1):
+            line = make_line_rule(
+                kind="horizontal",
+                label=f"策略盈亏平衡位-{index:02d}",
+                trigger="touch",
+                action="notify",
+                time_a=0,
+                price_a=price,
+                time_b=0,
+                price_b=price,
+                enabled=False,
+                color="#d97706",
+                email_enabled=False,
+            )
+            line["origin_period"] = period
+            line["visible_periods"] = list(all_periods)
+            line["strategy_break_even"] = True
+            lines.append(line)
+        self._save_workspace_snapshot()
+        self._workspace_lines_check.setChecked(True)
+        self._selected_line_index = len(lines) - 1
+        # Reload through the normal symbol-confirmation path so the symbol
+        # tabs, workspace controls, chart payload and line overlay all agree.
+        self._on_symbol_confirmed()
+        self._selected_line_index = len(lines) - 1
+        self._populate_line_table(selected_index=self._selected_line_index)
+        price_summary = "、".join(f"{price:,.8g}" for price in normalized_prices)
+        self._set_status(
+            f"已添加 {len(normalized_prices)} 个策略盈亏平衡位到主图 {target_symbol} {period}：{price_summary}。"
+            "仅显示，不触发提醒或交易。"
+        )
+        return len(normalized_prices)
+
     def _open_shape_subscription_dialog(self) -> None:
         monitor = self._shape_signal_monitor
         if monitor is None:
@@ -10392,6 +10460,21 @@ class KlineAnalysisWindow(QMainWindow):
         self._line_label_edit = QLineEdit()
         self._line_label_edit.setPlaceholderText("线条名称")
         drawing_layout.addWidget(self._line_label_edit)
+
+        line_style_row = QHBoxLayout()
+        self._line_color_button = QPushButton("线条颜色")
+        self._line_color_button.setToolTip("设置选中画线的颜色。")
+        self._line_color = "#1d4ed8"
+        self._line_color_button.clicked.connect(self._choose_line_color)
+        line_style_row.addWidget(self._line_color_button)
+        line_style_row.addWidget(QLabel("显示周期"))
+        self._line_period_checks: dict[str, QCheckBox] = {}
+        for line_period in ("15m", "30m", "1H", "4H", "1D", "1W"):
+            checkbox = QCheckBox(line_period)
+            checkbox.setToolTip("选择这条画线要显示的 K 线周期。")
+            self._line_period_checks[line_period] = checkbox
+            line_style_row.addWidget(checkbox)
+        drawing_layout.addLayout(line_style_row)
 
         line_price_row = QHBoxLayout()
         self._line_price_a_label = QLabel("价格")
@@ -15909,10 +15992,36 @@ class KlineAnalysisWindow(QMainWindow):
                 max_price = max(max_price, trade_price)
 
         if include_workspace_lines:
-            entry = self._workspace_entry()
+            target_line_symbol = str(display_symbol or self._selected_symbol()).strip().upper()
+            entry = self._workspace_entry(symbol=target_line_symbol, period=period)
             line_rules = entry.get("lines", [])
             records = list(line_rules) if isinstance(line_rules, list) else []
             workspace_lines = [dict(item) for item in records if isinstance(item, dict)]
+            local_line_ids = {str(item.get("id", "") or "") for item in workspace_lines}
+            display_period = str(period or "").strip()
+            for source_period in ("15m", "30m", "1H", "4H", "1D", "1W"):
+                if source_period == display_period:
+                    continue
+                source_entry = self._workspace_entry(symbol=target_line_symbol, period=source_period)
+                source_lines = source_entry.get("lines", [])
+                if not isinstance(source_lines, list):
+                    continue
+                for source_line in source_lines:
+                    if not isinstance(source_line, dict):
+                        continue
+                    line_id = str(source_line.get("id", "") or "")
+                    visible_periods = source_line.get("visible_periods", [])
+                    if isinstance(visible_periods, str):
+                        visible_periods = [visible_periods]
+                    if not isinstance(visible_periods, (list, tuple, set)):
+                        visible_periods = []
+                    if (
+                        display_period in visible_periods
+                        and line_id
+                        and line_id not in local_line_ids
+                    ):
+                        records.append(dict(source_line))
+                        local_line_ids.add(line_id)
             monitored_line_ids = {
                 line_id
                 for plan in self._area_shape_plans()
@@ -15941,12 +16050,12 @@ class KlineAnalysisWindow(QMainWindow):
                 series = QLineSeries()
                 series.setName(str(item.get("label", "线条") or "线条"))
                 color = QColor(str(item.get("color", "#1d4ed8") or "#1d4ed8"))
-                if not bool(item.get("enabled", True)):
+                if not bool(item.get("enabled", True)) and not bool(item.get("strategy_break_even", False)):
                     color = QColor("#94a3b8")
                 monitored = bool(workspace_lines[index].get("area_monitored", False)) if index < len(workspace_lines) else False
                 if monitored:
                     color = QColor("#fbbf24")
-                elif index == self._selected_line_index:
+                elif index == self._selected_line_index and not bool(item.get("strategy_break_even", False)):
                     color = QColor("#38bdf8")
                 pen = QPen(color)
                 pen.setWidth(2 if monitored else (4 if index == self._selected_line_index else 2))
@@ -18515,6 +18624,9 @@ class KlineAnalysisWindow(QMainWindow):
         self._selected_line_index = -1
         self._line_table.clearSelection()
         self._line_label_edit.clear()
+        self._set_line_color("#1d4ed8")
+        for line_period, checkbox in self._line_period_checks.items():
+            checkbox.setChecked(line_period == self._period_combo.currentText())
         self._line_price_a_edit.clear()
         self._line_price_b_edit.clear()
         self._refresh_line_price_controls(None)
@@ -18677,6 +18789,13 @@ class KlineAnalysisWindow(QMainWindow):
     def _apply_line_record_to_form(self, row: int, item: dict[str, object]) -> None:
         self._selected_line_index = row
         self._line_label_edit.setText(str(item.get("label", "") or ""))
+        self._set_line_color(str(item.get("color", "#1d4ed8") or "#1d4ed8"))
+        visible_periods = item.get("visible_periods")
+        if not isinstance(visible_periods, (list, tuple, set)):
+            visible_periods = [str(item.get("origin_period", self._period_combo.currentText()) or self._period_combo.currentText())]
+        normalized_visible_periods = {str(value).strip() for value in visible_periods}
+        for line_period, checkbox in self._line_period_checks.items():
+            checkbox.setChecked(line_period in normalized_visible_periods)
         price_increment = self._current_rr_price_increment(item)
         self._line_price_a_edit.setText(_format_rr_table_price(item.get("price_a", ""), price_increment))
         self._line_price_b_edit.setText(_format_rr_table_price(item.get("price_b", ""), price_increment))
@@ -18720,6 +18839,25 @@ class KlineAnalysisWindow(QMainWindow):
         self._line_price_a_edit.setPlaceholderText("起点价" if is_trend else ("射线价格" if is_ray else "价格"))
         self._line_price_b_label.setVisible(is_trend)
         self._line_price_b_edit.setVisible(is_trend)
+
+    def _set_line_color(self, color: str) -> None:
+        normalized = QColor(str(color or "#1d4ed8"))
+        if not normalized.isValid():
+            normalized = QColor("#1d4ed8")
+        self._line_color = normalized.name()
+        if hasattr(self, "_line_color_button"):
+            self._line_color_button.setStyleSheet(
+                f"QPushButton {{ border: 1px solid #94a3b8; background: {self._line_color}; color: {'white' if normalized.lightness() < 130 else 'black'}; }}"
+            )
+
+    @Slot()
+    def _choose_line_color(self) -> None:
+        color = QColorDialog.getColor(QColor(self._line_color), self, "选择线条颜色")
+        if color.isValid():
+            self._set_line_color(color.name())
+
+    def _selected_line_visible_periods(self) -> list[str]:
+        return [period for period, checkbox in self._line_period_checks.items() if checkbox.isChecked()]
 
     def _refresh_line_email_controls(self) -> None:
         self._line_email_enabled_check.setEnabled(True)
@@ -20294,6 +20432,9 @@ class KlineAnalysisWindow(QMainWindow):
                 email_enabled=self._line_email_enabled_check.isChecked(),
                 email_delivery_mode=str(self._line_email_delivery_mode_combo.currentData() or "once"),
             )
+            line["color"] = self._line_color
+            line["origin_period"] = self._period_combo.currentText().strip()
+            line["visible_periods"] = self._selected_line_visible_periods() or [self._period_combo.currentText().strip()]
             self._append_line_rule(line)
             if isinstance(self._native_chart_view, InteractiveKlineChartView):
                 self._native_chart_view.set_preview_line(None)
@@ -20324,6 +20465,9 @@ class KlineAnalysisWindow(QMainWindow):
             email_enabled=self._line_email_enabled_check.isChecked(),
             email_delivery_mode=str(self._line_email_delivery_mode_combo.currentData() or "once"),
         )
+        line["color"] = self._line_color
+        line["origin_period"] = self._period_combo.currentText().strip()
+        line["visible_periods"] = self._selected_line_visible_periods() or [self._period_combo.currentText().strip()]
         self._append_line_rule(line)
         self._pending_line_start = None
         if isinstance(self._native_chart_view, InteractiveKlineChartView):
@@ -20926,6 +21070,10 @@ class KlineAnalysisWindow(QMainWindow):
             item["price_b"] = float(price_b)
         else:
             item["price_b"] = float(price_a)
+        item["color"] = self._line_color
+        origin_period = str(item.get("origin_period", self._period_combo.currentText()) or self._period_combo.currentText()).strip()
+        item["origin_period"] = origin_period
+        item["visible_periods"] = sorted(set(self._selected_line_visible_periods()) | {origin_period})
         item["trigger"] = str(self._line_trigger_combo.currentData())
         was_trade_enabled = _rr_fee_offset_enabled(item.get("trade_enabled", False))
         item["action"] = str(self._line_action_combo.currentData())

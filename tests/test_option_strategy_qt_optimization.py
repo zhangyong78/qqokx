@@ -631,9 +631,13 @@ class OptionStrategyOptimizationTest(QtWidgetTestCase):
             self.assertEqual(recalculate.call_count, 1)
 
     def test_big_chart_payoff_controls_stay_linked_to_main_window(self):
+        self.assertEqual(self.window._display_ccy_combo.currentText(), "USDT")
+        self.assertEqual(self.window._combo_ccy_combo.currentText(), "USDT")
         self.window.open_big_chart_window()
         dialog = self.window._big_dialog
         self.assertIsInstance(dialog, OptionStrategyBigChartDialog)
+        self.assertEqual(dialog._payoff_display_ccy_combo.currentText(), "USDT")
+        self.assertEqual(dialog._combo_display_ccy_combo.currentText(), "USDT")
 
         self.window._payoff_time_slider.setValue(65)
         self.window._payoff_vol_slider.setValue(25)
@@ -651,6 +655,10 @@ class OptionStrategyOptimizationTest(QtWidgetTestCase):
 
     def test_payoff_price_modes_use_correct_side_and_share_controls(self):
         window = self.window
+        # This test validates quote source semantics in settlement units; the
+        # calculator now defaults its chart display currency to USDT.
+        window._display_ccy_combo.setCurrentText("结算币")
+        window._combo_ccy_combo.setCurrentText("结算币")
         buy_quote, sell_quote = quote(70000, "271225"), quote(80000, "271225")
         self.assertTrue(window.add_chain_quote(buy_quote, "buy"))
         self.assertTrue(window.add_chain_quote(sell_quote, "sell"))

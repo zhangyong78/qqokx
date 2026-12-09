@@ -319,6 +319,11 @@ def _evaluate_line_alert(candles: list[dict[str, Any]], line: dict[str, object])
 
 def _normalize_line_rule(item: object) -> dict[str, object]:
     raw = item if isinstance(item, dict) else {}
+    raw_visible_periods = raw.get("visible_periods")
+    visible_periods = [
+        value for value in (raw_visible_periods if isinstance(raw_visible_periods, (list, tuple, set)) else [])
+        if str(value).strip() in {"15m", "30m", "1H", "4H", "1D", "1W"}
+    ]
     kind = _safe_choice(raw.get("kind"), _LINE_KINDS, default="horizontal")
     time_a = _safe_int(raw.get("time_a"))
     price_a = _safe_float(raw.get("price_a"))
@@ -361,6 +366,9 @@ def _normalize_line_rule(item: object) -> dict[str, object]:
         "triggered": _safe_bool(raw.get("triggered"), default=False),
         "last_event_candle_time": _safe_int(raw.get("last_event_candle_time")),
         "color": _safe_text(raw.get("color")) or "#1d4ed8",
+        "origin_period": _safe_text(raw.get("origin_period")),
+        **({"visible_periods": visible_periods} if isinstance(raw_visible_periods, (list, tuple, set)) else {}),
+        "strategy_break_even": _safe_bool(raw.get("strategy_break_even"), default=False),
     }
 
 

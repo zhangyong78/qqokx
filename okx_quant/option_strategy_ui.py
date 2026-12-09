@@ -263,17 +263,24 @@ def _load_deribit_hourly_series_from_cache(currency: str) -> list[DeribitVolatil
         if not isinstance(raw, dict):
             continue
         try:
-            candles.append(
-                DeribitVolatilityCandle(
-                    ts=int(raw["ts"]),
-                    open=Decimal(str(raw["open"])),
-                    high=Decimal(str(raw["high"])),
-                    low=Decimal(str(raw["low"])),
-                    close=Decimal(str(raw["close"])),
-                )
+            candle = DeribitVolatilityCandle(
+                ts=int(raw["ts"]),
+                open=Decimal(str(raw["open"])),
+                high=Decimal(str(raw["high"])),
+                low=Decimal(str(raw["low"])),
+                close=Decimal(str(raw["close"])),
             )
         except Exception:
             continue
+        # Cache timestamps are Unix milliseconds. A malformed seconds-based
+        # value (or an uninitialized timestamp such as 3_600_000) can stretch
+        # the chart's X axis back to 1970 and compress every real candle into
+        # an invisible sliver at the far edge.
+        if candle.ts < 946_684_800_000:
+            continue
+        if min(candle.open, candle.high, candle.low, candle.close) <= 0 or candle.high < candle.low:
+            continue
+        candles.append(candle)
     candles.sort(key=lambda item: item.ts)
     return candles
 

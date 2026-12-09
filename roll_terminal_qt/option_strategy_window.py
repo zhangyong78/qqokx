@@ -4539,10 +4539,13 @@ class OptionChainLinkedChartDialog(QDialog):
 
 class OptionStrategyBigChartDialog(QDialog):
     auto_refresh_requested = Signal()
+    payoff_break_even_lines_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         apply_qt_window_icon(self)
+        self.setWindowFlag(Qt.WindowType.Window, True)
+        self.setWindowFlag(Qt.WindowType.WindowMinimizeButtonHint, True)
         self.setWindowFlag(Qt.WindowType.WindowMaximizeButtonHint, True)
         self.setWindowFlag(Qt.WindowType.WindowCloseButtonHint, True)
         self.setWindowTitle("期权策略图表大窗")
@@ -4570,6 +4573,7 @@ class OptionStrategyBigChartDialog(QDialog):
         self._payoff_display_ccy_combo = QComboBox()
         self._payoff_display_ccy_combo.addItem("结算币", "结算币")
         self._payoff_display_ccy_combo.addItem("USDT", "USDT")
+        self._payoff_display_ccy_combo.setCurrentIndex(self._payoff_display_ccy_combo.findData("USDT"))
         payoff_toolbar.addWidget(self._payoff_display_ccy_combo)
         payoff_toolbar.addWidget(QLabel("计价方式"))
         self._payoff_pricing_combo = QComboBox()
@@ -4578,6 +4582,10 @@ class OptionStrategyBigChartDialog(QDialog):
         payoff_toolbar.addWidget(self._payoff_pricing_combo)
         self._payoff_recalc_button = QPushButton("重新计算")
         payoff_toolbar.addWidget(self._payoff_recalc_button)
+        self._payoff_link_kline_button = QPushButton("盈亏平衡位关联到K线")
+        self._payoff_link_kline_button.setToolTip("把当前期权策略的到期盈亏平衡价添加为标的 K 线水平线。")
+        self._payoff_link_kline_button.clicked.connect(self.payoff_break_even_lines_requested)
+        payoff_toolbar.addWidget(self._payoff_link_kline_button)
         payoff_toolbar.addStretch(1)
         payoff_screenshot_button = QPushButton("截图到剪贴板")
         payoff_screenshot_button.clicked.connect(
@@ -4621,6 +4629,7 @@ class OptionStrategyBigChartDialog(QDialog):
         self._combo_display_ccy_combo = QComboBox()
         self._combo_display_ccy_combo.addItem("结算币", "结算币")
         self._combo_display_ccy_combo.addItem("USDT", "USDT")
+        self._combo_display_ccy_combo.setCurrentIndex(self._combo_display_ccy_combo.findData("USDT"))
         combo_controls.addWidget(self._combo_display_ccy_combo)
         self._combo_hide_wicks_check = QCheckBox("消除影线")
         combo_controls.addWidget(self._combo_hide_wicks_check)
@@ -4780,6 +4789,8 @@ class OptionStrategyBigChartDialog(QDialog):
 
 
 class OptionStrategyQtWindow(QMainWindow):
+    payoff_break_even_lines_requested = Signal(str, object)
+
     def __init__(
         self, parent: QWidget | None = None, *, profile_name: str = "",
         initial_chain_snapshot: ChainSnapshot | None = None, initial_expiry: str = "",
@@ -4845,6 +4856,7 @@ class OptionStrategyQtWindow(QMainWindow):
         self._close_retry_timer.setInterval(100)
         self._close_retry_timer.timeout.connect(self._retry_close_after_workers)
         self._big_dialog: OptionStrategyBigChartDialog | None = None
+        self._break_even_kline_windows: list[QWidget] = []
         self._chain_linked_chart_dialog: OptionChainLinkedChartDialog | None = None
         self._overlay_triples: list[tuple[Candle, Candle, Candle]] = []
         self._overlay_combo_ccy = ""
@@ -5213,6 +5225,7 @@ class OptionStrategyQtWindow(QMainWindow):
         self._display_ccy_combo = QComboBox()
         self._display_ccy_combo.addItem("结算币", "结算币")
         self._display_ccy_combo.addItem("USDT", "USDT")
+        self._display_ccy_combo.setCurrentIndex(self._display_ccy_combo.findData("USDT"))
         self._display_ccy_combo.currentIndexChanged.connect(lambda _index: self._refresh_chart_display())
         payoff_top.addWidget(self._display_ccy_combo)
         payoff_recalc_button = QPushButton("重新计算")
@@ -5255,6 +5268,7 @@ class OptionStrategyQtWindow(QMainWindow):
         self._combo_ccy_combo = QComboBox()
         self._combo_ccy_combo.addItem("结算币", "结算币")
         self._combo_ccy_combo.addItem("USDT", "USDT")
+        self._combo_ccy_combo.setCurrentIndex(self._combo_ccy_combo.findData("USDT"))
         self._combo_ccy_combo.currentIndexChanged.connect(lambda: self._refresh_chart_display(combo_only=True))
         combo_toolbar.addWidget(self._combo_ccy_combo)
         self._hide_wicks_check = QCheckBox("消除影线")
@@ -7357,7 +7371,7 @@ class OptionStrategyQtWindow(QMainWindow):
             "expiry_code": self._selected_expiry_code(),
             "bar": self._bar_combo.currentText().strip(),
             "candle_limit": self._candle_limit_edit.text().strip(),
-            "chart_display_ccy": str(self._display_ccy_combo.currentData() or "结算币"),
+            "chart_display_ccy": str(self._display_ccy_combo.currentData() or "USDT"),
             "formula": self._formula_edit.text().strip(),
             "legs": [
                 {
@@ -7428,7 +7442,7 @@ class OptionStrategyQtWindow(QMainWindow):
         bar = str(record.get("bar", "1H")).strip() or "1H"
         self._bar_combo.setCurrentText(bar)
         self._candle_limit_edit.setText(str(record.get("candle_limit", "1000")).strip() or "1000")
-        display_ccy = str(record.get("chart_display_ccy", "结算币")).strip() or "结算币"
+        display_ccy = str(record.get("chart_display_ccy", "USDT")).strip() or "USDT"
         self._display_ccy_combo.setCurrentText(display_ccy)
         self._combo_ccy_combo.setCurrentText(display_ccy)
         self._formula_edit.setText(str(record.get("formula", "")).strip())
@@ -7495,7 +7509,10 @@ class OptionStrategyQtWindow(QMainWindow):
     @Slot()
     def open_big_chart_window(self) -> None:
         if self._big_dialog is None:
-            self._big_dialog = OptionStrategyBigChartDialog(self)
+            # Keep the chart as an independent top-level window so Windows
+            # gives it its own taskbar entry and it can be switched to directly.
+            self._big_dialog = OptionStrategyBigChartDialog()
+            self._big_dialog.payoff_break_even_lines_requested.connect(self._request_payoff_break_even_lines)
             self._big_dialog.auto_refresh_requested.connect(self._auto_refresh_big_chart_window)
             self._big_dialog._payoff_time_slider.valueChanged.connect(self._payoff_time_slider.setValue)
             self._big_dialog._payoff_vol_slider.valueChanged.connect(self._payoff_vol_slider.setValue)
@@ -7518,6 +7535,40 @@ class OptionStrategyQtWindow(QMainWindow):
         self._big_dialog.raise_()
         self._big_dialog.activateWindow()
         self._refresh_big_chart_window()
+
+    @Slot()
+    def _request_payoff_break_even_lines(self) -> None:
+        snapshot = self._latest_payoff_snapshot or self._latest_expiry_payoff_snapshot
+        if snapshot is None or not snapshot.break_even_prices:
+            QMessageBox.information(self, "盈亏平衡位", "当前策略没有可关联的盈亏平衡价。")
+            return
+        inst_id = next((str(leg.inst_id or "").strip().upper() for leg in self._legs if leg.inst_id), "")
+        base = inst_id.split("-", 1)[0] if inst_id else ""
+        if not base:
+            QMessageBox.information(self, "盈亏平衡位", "无法从当前策略合约识别标的币种。")
+            return
+        symbol = f"{base}-USDT-SWAP"
+        from roll_terminal_qt.kline_analysis_window import KlineAnalysisWindow
+
+        window = KlineAnalysisWindow()
+        self._break_even_kline_windows.append(window)
+        window.destroyed.connect(
+            lambda *_args, target=window: self._break_even_kline_windows.remove(target)
+            if target in self._break_even_kline_windows else None
+        )
+        window.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        window.setWindowTitle(f"期权策略盈亏平衡位 | {symbol}")
+        window.show()
+        try:
+            count = window.add_strategy_break_even_lines(symbol=symbol, prices=list(snapshot.break_even_prices))
+            if not count:
+                raise ValueError("没有有效的盈亏平衡价")
+        except Exception as exc:
+            window.close()
+            QMessageBox.warning(self, "盈亏平衡位", f"打开 K 线窗口失败：{exc}")
+            return
+        window.raise_()
+        window.activateWindow()
 
     @Slot()
     def _auto_refresh_big_chart_window(self) -> None:

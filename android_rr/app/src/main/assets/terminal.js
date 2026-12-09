@@ -393,6 +393,9 @@
       root.replaceChildren(...rows.map(row=>{
         const line=make('div',undefined,'account-row');
         line.append(make('strong',row.side==='buy'?'买入':'卖出'),make('span','价 '+(row.px||'—')+' · 量 '+row.sz),make('small',(states[row.state]||row.state)+' · '+row.ordId));
+        const exits=Array.isArray(row.attachAlgoOrds)?row.attachAlgoOrds:[];
+        const protection=exits.flatMap(x=>[['止盈',x.tpTriggerPx,x.tpTriggerPxType],['止损',x.slTriggerPx,x.slTriggerPxType]].filter(([,px])=>Number(px)>0).map(([label,px,type])=>label+' '+px+' ('+(type||'last')+')'));
+        if(protection.length)line.append(make('small','附带止盈止损 · '+protection.join(' · ')+' · 入场成交后生效'));
         if(row.ordId&&row.ordType==='limit'&&['live','partially_filled'].includes(row.state)){
           const actions=make('div',undefined,'book-order-actions');
           const order={...row,instType:bookSelection.instType};
@@ -576,6 +579,9 @@
     $('createLong').disabled=$('createShort').disabled=!marketQuoteUsable||!data?.candles.length||!item()?.tradable||marketLoading;
     $('ticketSide').textContent=plan?(plan.side==='buy'?'买入开多':'卖出开空'):'RR 计划';
     $('rrValue').textContent=plan?(valid?'预期收益 / 风险  '+(Math.abs(plan.target-plan.entry)/Math.abs(plan.entry-plan.stop)).toFixed(2)+' R':'请核对风险金额和三个价格的位置。'):'点击 RR 多或 RR 空生成计划。';
+    let rrSummary=$('rrChartSummary');
+    if(!rrSummary){rrSummary=make('p','','status');rrSummary.id='rrChartSummary';rrSummary.style.margin='8px 16px';$('footEntry').closest('.chart-foot').after(rrSummary);}
+    if(valid){const risk=Number($('risk').value),ratio=Math.abs(plan.target-plan.entry)/Math.abs(plan.entry-plan.stop);rrSummary.textContent='盈亏比 '+ratio.toFixed(2)+' R · 预计盈利 ≈ '+(risk*ratio).toFixed(2)+' USDT · 预计亏损 ≈ '+risk.toFixed(2)+' USDT（按风险金额估算，未计手续费和滑点）';rrSummary.hidden=false;}else{rrSummary.hidden=true;rrSummary.textContent='';}
     RRChart.setDisplayOptions(chartDisplay);
     RRChart.draw(data?.candles || [], valid?plan:null,settings.ema,tick(),adjust,chartViewChanged,chartDisplay.orders?chartOrders:[],settings.ema.map(period=>settings.emaPeriods.indexOf(period)),chartDisplay.position?currentChartPositions():[],item()?.instType==='OPTION'?{type:'OPTION',family:data?.underlyingFamily,reference:data?.underlyingRef}:null);
   }
