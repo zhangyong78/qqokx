@@ -10633,7 +10633,7 @@ class KlineAnalysisWindow(QMainWindow):
         )
 
         self._rr_table = QTableWidget(0, 9)
-        self._rr_table.setHorizontalHeaderLabels(["方向", "入场", "止损", "止盈", "管理", "R", "K线", "锁定", "风险金"])
+        self._rr_table.setHorizontalHeaderLabels(["方向", "入场", "止损", "止盈", "管理", "R风险差", "K线", "锁定", "风险金"])
         self._rr_table.verticalHeader().setVisible(False)
         self._rr_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self._rr_table.itemSelectionChanged.connect(self._on_rr_selected)
@@ -18687,13 +18687,16 @@ class KlineAnalysisWindow(QMainWindow):
         for row, item in enumerate(records):
             record = item if isinstance(item, dict) else {}
             side = str(record.get("side", "") or "").strip().lower()
+            entry_price = _parse_rr_optional_decimal(record.get("price_entry"))
+            stop_price = _parse_rr_optional_decimal(record.get("price_stop"))
+            risk_distance = abs(entry_price - stop_price) if entry_price is not None and stop_price is not None else None
             values = (
                 "空头" if side == "short" else "多头",
                 _format_rr_table_price(record.get("price_entry", ""), price_increment),
                 _format_rr_table_price(record.get("price_stop", ""), price_increment),
                 _format_rr_table_price(record.get("price_tp", ""), price_increment),
                 _rr_management_mode_text(record.get("management_mode")),
-                str(record.get("r_multiple", "") or ""),
+                _format_rr_table_price(risk_distance, price_increment) if risk_distance is not None else "-",
                 str(record.get("bar_entry", "") or ""),
                 "是" if bool(record.get("locked", False)) else "否",
                 _format_rr_table_price(record.get("risk_amount", "100")) or "100",
@@ -20038,7 +20041,11 @@ class KlineAnalysisWindow(QMainWindow):
         entry_text = _format_rr_table_price(item.get("price_entry", ""), price_increment) or "-"
         stop_text = _format_rr_table_price(item.get("price_stop", ""), price_increment) or "-"
         tp_text = _format_rr_table_price(item.get("price_tp", ""), price_increment) or "-"
-        r_text = str(item.get("r_multiple", "") or "-")
+        r_multiple_text = str(item.get("r_multiple", "") or "-")
+        entry_price = _parse_rr_optional_decimal(item.get("price_entry"))
+        stop_price = _parse_rr_optional_decimal(item.get("price_stop"))
+        risk_distance = abs(entry_price - stop_price) if entry_price is not None and stop_price is not None else None
+        risk_distance_text = _format_rr_table_price(risk_distance, price_increment) if risk_distance is not None else "-"
         risk_text = _format_rr_table_price(item.get("risk_amount", "100")) or "100"
         locked_text = "已锁定" if bool(item.get("locked", False)) else "未锁定"
         fee_text = "开启" if _rr_fee_offset_enabled(item.get("fee_offset_enabled", True)) else "关闭"
@@ -20073,7 +20080,7 @@ class KlineAnalysisWindow(QMainWindow):
             last_event = ledger_entry.events[-1].message if ledger_entry.events else "-"
             ledger_text = f"交易：{status_text} | 成交 {filled_text} | 剩余 {remaining_text} | 当前止损 {current_stop_text}"
         summary_text = (
-            f"{rr_id} | {side} | 入场 {entry_text} | 止损 {stop_text} | 止盈 {tp_text} | 风险金 {risk_text} U | {management_text} | R 1:{r_text}\n"
+            f"{rr_id} | {side} | 入场 {entry_text} | 止损 {stop_text} | 止盈 {tp_text} | 风险金 {risk_text} U | {management_text} | R风险差 {risk_distance_text} | R 1:{r_multiple_text} (盈亏比)\n"
             f"状态：{locked_text} | 手续费偏移：{fee_text}\n{ledger_text}"
         )
         tooltip_text = summary_text if ledger_entry is None else f"{summary_text}\n最后事件：{last_event}"
