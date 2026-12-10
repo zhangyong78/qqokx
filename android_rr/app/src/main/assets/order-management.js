@@ -6,10 +6,11 @@
   class OrdersPanel {
     constructor() {
       this.root = document.getElementById('orders'); this.status = document.getElementById('ordersActionStatus');
-      this.native = {}; this.context = () => ({}); this.changed = () => {}; this.rows = []; this.follow = new Map(); this.busy = false;
+      this.native = {}; this.context = () => ({}); this.changed = () => {}; this.rows = []; this.externalRows = new Map(); this.rowIndex = new Map(); this.follow = new Map(); this.busy = false;
       this.filter = document.getElementById('orderStateFilter'); this.filter?.addEventListener('change',()=>this.render(this.rows));
       this.followRequest = null; this.specs = new Map(); this.specRequest = null;
-      this.root?.addEventListener('click', event => { const button=event.target.closest('[data-order-action]'); if(button) this.begin(button.dataset.orderAction,button.dataset.ordId); });
+      const delegate=event=>{const button=event.target.closest('[data-order-action]');if(button)this.begin(button.dataset.orderAction,button.dataset.ordId,button.dataset.field,button);};
+      this.root?.addEventListener('click',delegate);document.getElementById('bookOrders')?.addEventListener('click',delegate);
       this.ensureDialog();
       if(this.root&&!this.status){this.status=document.createElement('p');this.status.id='ordersActionStatus';this.status.className='status';this.status.setAttribute('role','status');this.root.before(this.status);}
     }
@@ -54,17 +55,18 @@
         }
       }
     }
-    render(rows=[]){
-      if(!this.root)return; this.rows=Array.isArray(rows)?rows:[]; const revision=this.context()?.accountRevision;
-      this.loadSpecs();
+    render(rows=[],target=this.root){
+      if(!target)return; if(target===this.root)this.rows=Array.isArray(rows)?rows:[]; else {rows=Array.isArray(rows)?rows:[];this.externalRows.set(target,rows);} const source=target===this.root?this.rows:rows; const revision=this.context()?.accountRevision;
+      this.loadSpecs(source);
       if(revision!==this.accountRevision){this.accountRevision=revision;this.follow.clear();this.loadFollows();}
-      this.root.replaceChildren();
+      target.replaceChildren();
       const canceled = row => ['canceled','mmp_canceled','canceled_by_user','cancelled'].includes(String(text(row,'state','status')||'').toLowerCase());
-      const visibleRows=this.rows.filter(row=>this.filter?.value==='all'||(this.filter?.value==='canceled'?canceled(row):!canceled(row)));
-      if(!visibleRows.length){this.root.classList.add('empty');this.root.textContent=this.rows.length?'没有符合筛选条件的委托':'今日暂无订单';return;} this.root.classList.remove('empty');
+      const visibleRows=source.filter(row=>this.filter?.value==='all'||(this.filter?.value==='canceled'?canceled(row):!canceled(row)));
+      if(!visibleRows.length){target.classList.add('empty');target.textContent=source.length?'没有符合筛选条件的委托':'当前没有未完成委托';return;} target.classList.remove('empty');
+      for(const row of visibleRows){const id=String(text(row,'ordId','orderId','algoId','id')??'');if(id)this.rowIndex.set(id,row);}
       const list=document.createElement('div');list.className='rr-order-list';
       for(const row of visibleRows){
-        const id=String(text(row,'ordId','orderId','id')??''); const state=String(text(row,'state','status','stateLabel')??'未知');
+        const id=String(text(row,'ordId','orderId','algoId','id')??''); const state=String(text(row,'state','status','stateLabel')??'未知');
         const side=String(text(row,'side','orderSide')??'');
         const label={live:'待成交',partially_filled:'部分成交',filled:'已成交',canceled:'已撤单',mmp_canceled:'已撤单'}[state]||state;
         const open=state==='live' && Number(row.accFillSz)===0;
@@ -76,12 +78,14 @@
         if(!row.isAlgo){const exits=Array.isArray(row.attachAlgoOrds)?row.attachAlgoOrds:[];const parts=exits.flatMap(x=>[['止盈',x.tpTriggerPx,x.tpTriggerPxType],['止损',x.slTriggerPx,x.slTriggerPxType]].filter(([,px])=>Number(px)>0).map(([label,px,type])=>label+' '+fmt(px)+' ('+(type||'last')+')'));if(parts.length){const detail=document.createElement('div');detail.className='rr-order-stats';detail.textContent='附带止盈止损 · '+parts.join(' · ')+' · 入场成交后生效';card.append(detail);}}
         const actions=document.createElement('div');actions.className='rr-order-actions';
         const eligible=String(text(row,'instId','symbol')||'').endsWith('-USDT-SWAP')&&!!id&&['buy','sell'].includes(side)&&row.ordType==='limit';
-        if(row.isAlgo){}
+        if(row.isAlgo&&['conditional','oco'].includes(row.ordType)&&row.state==='live'&&String(row.instId||'').endsWith('-USDT-SWAP')){
+          actions.innerHTML='<button type="button" data-order-action="protection-edit" data-field="slTriggerPx" data-ord-id="'+esc(id)+'">改止损</button><button type="button" data-order-action="protection-edit" data-field="tpTriggerPx" data-ord-id="'+esc(id)+'">改止盈</button><button type="button" data-order-action="protection-breakeven" data-ord-id="'+esc(id)+'">止损到保本（含双向费）</button><button type="button" data-order-action="protection-r1" data-ord-id="'+esc(id)+'">止损到 1R</button><button type="button" data-order-action="protection-r2" data-ord-id="'+esc(id)+'">止损到 2R</button><input aria-label="N 倍 R" type="number" min="0.1" max="20" step="0.1" value="3" data-r-multiple style="width:58px"><button type="button" data-order-action="protection-rn" data-ord-id="'+esc(id)+'">止损到 N R</button>';
+        }
         else if(follow){actions.innerHTML='<button type="button" class="follow-stop" data-order-action="stop-follow" data-ord-id="'+esc(id)+'">停止跟随</button>';}
         else if(open&&eligible){actions.innerHTML='<button type="button" data-order-action="amend" data-ord-id="'+esc(id)+'">改单</button><button type="button" class="danger" data-order-action="cancel" data-ord-id="'+esc(id)+'">撤单</button><button type="button" class="follow-start" data-order-action="chase" data-ord-id="'+esc(id)+'">'+((side==='buy')?'挂买一':'挂卖一')+'</button>';}
         card.append(actions);list.append(card);
       }
-      this.root.append(list);
+      target.append(list);
     }
     amount(row,value){
       const count=Number(value),spec=this.specs.get(row.instId); if(!Number.isFinite(count)||!spec)return fmt(value)+' 张';
@@ -94,15 +98,16 @@
       }
       return fmt(amount)+' '+unit+' ('+fmt(value)+' 张)';
     }
-    async loadSpecs(){
+    async loadSpecs(rows=this.rows){
       if(this.specRequest||!window.RRMarket?.productSpecs)return;
-      const idsByType=new Map(); for(const row of this.rows){if(!row.instId||!['SWAP','FUTURES','OPTION'].includes(row.instType))continue;if(!idsByType.has(row.instType))idsByType.set(row.instType,[]);idsByType.get(row.instType).push(row.instId);}
+      const idsByType=new Map(); for(const row of rows){if(!row.instId||!['SWAP','FUTURES','OPTION'].includes(row.instType))continue;if(!idsByType.has(row.instType))idsByType.set(row.instType,[]);idsByType.get(row.instType).push(row.instId);}
       if(!idsByType.size||[...idsByType.values()].flat().every(id=>this.specs.has(id)))return; const request={};this.specRequest=request;
-      try{const batches=await Promise.all([...idsByType].map(([type,ids])=>window.RRMarket.productSpecs(type,ids)));if(this.specRequest!==request)return;for(const batch of batches)for(const spec of batch)this.specs.set(spec.instId,spec);this.render(this.rows);}
+      try{const batches=await Promise.all([...idsByType].map(([type,ids])=>window.RRMarket.productSpecs(type,ids)));if(this.specRequest!==request)return;for(const batch of batches)for(const spec of batch)this.specs.set(spec.instId,spec);this.render(this.rows);for(const [target,externalRows] of this.externalRows)this.render(externalRows,target);}
       catch{}finally{if(this.specRequest===request)this.specRequest=null;}
     }
-    async begin(action,ordId){
-      if(this.busy)return; const revision=this.context()?.accountRevision; const row=this.rows.find(r=>String(text(r,'ordId','orderId','id'))===String(ordId)); if(!row)return;
+    async begin(action,ordId,field,button){
+      if(this.busy)return; const revision=this.context()?.accountRevision; const row=this.rowIndex.get(String(ordId))||this.rows.find(r=>String(text(r,'ordId','orderId','id'))===String(ordId)); if(!row)return;
+      if(row.isAlgo){if(action==='protection-edit')return this.editProtection(row,field,'manual',null,revision);if(action.startsWith('protection-')){const mode=action.slice('protection-'.length);const multiple=mode==='rn'?button?.parentElement?.querySelector('[data-r-multiple]')?.value:null;return this.previewProtection(row,'slTriggerPx',mode,multiple,revision);}}
       if(action==='stop-follow')return this.stopFollow(row,revision);
       if(action==='amend')return this.amend(row,revision);
       if(action==='chase')return this.startFollow(row,revision);
@@ -113,6 +118,33 @@
       if(this.busy||this.dialog?.open||revision==null)return;
       if(action==='amend')return this.amend(row,revision);
       if(action==='cancel')return this.preview({action,ordId:row.ordId,instId:row.instId,instType:row.instType,accountRevision:revision},row,revision);
+    }
+    renderInto(root,rows){this.render(rows,root);}
+    clearTarget(root){this.externalRows.delete(root);root?.replaceChildren();}
+    beginChartProtection(row,price,revision,field='slTriggerPx'){if(this.busy||!row?.algoId||!['slTriggerPx','tpTriggerPx'].includes(field))return;return this.previewProtection(row,field,'manual',price,revision);}
+    editProtection(row,field,mode,multiple,revision){
+      const old=field==='slTriggerPx'?row.slTriggerPx:row.tpTriggerPx;
+      const current=Number(old),tick=Number(this.specs.get(row.instId)?.tickSz)||0;
+      const low=current>0&&tick>0?Math.max(tick,Math.ceil(current*.8/tick)*tick):0,high=current>0&&tick>0?Math.floor(current*1.2/tick)*tick:0;
+      const slider=current>0&&high>low?'<label>拖动微调（约 ±20%）<input id="rr-protection-slider" type="range" min="'+low+'" max="'+high+'" step="'+(tick*Math.max(1,Math.ceil((high-low)/500/tick)))+'" value="'+current+'"></label>':'';
+      this.show(field==='slTriggerPx'?'修改止损触发价':'修改止盈触发价','<p>'+esc(row.instId)+' · 原价 '+esc(fmt(old))+' ('+esc(field==='slTriggerPx'?row.slTriggerPxType||'last':row.tpTriggerPxType||'last')+')</p>'+slider+'<label>新触发价<input id="rr-protection-price" type="number" step="any" inputmode="decimal" value="'+esc(old)+'"></label><p class="rr-order-warning">拖动或输入只会预览。当前价校验通过并二次确认后才会改单。</p>',[{label:'返回',onClick:()=>this.dialog.close()},{label:'预览修改',className:'primary',onClick:()=>{const price=this.dialog.querySelector('#rr-protection-price').value;this.dialog.close();this.previewProtection(row,field,mode,price,revision);}}]);
+      const sliderInput=this.dialog.querySelector('#rr-protection-slider'),priceInput=this.dialog.querySelector('#rr-protection-price');
+      if(sliderInput)sliderInput.addEventListener('input',()=>{priceInput.value=sliderInput.value;});
+      priceInput?.addEventListener('input',()=>{const value=Number(priceInput.value);if(sliderInput&&value>=Number(sliderInput.min)&&value<=Number(sliderInput.max))sliderInput.value=String(value);});
+    }
+    async previewProtection(row,field,mode,value,revision){
+      if(typeof this.native!=='function'){this.setStatus('原生止盈止损修改接口不可用',true);return;}
+      this.busy=true;this.setStatus('正在核对止盈止损和最新价格…');
+      try{
+        const args={instId:row.instId,algoId:row.algoId||String(row.ordId||'').split(':')[0],field,mode,accountRevision:revision};
+        if(mode==='manual')args.price=value;else if(mode==='rn')args.multiple=value;
+        const plan=await this.callNative('previewProtectionAction',args);if(!this.accountCurrent(revision))return;if(!plan||plan.ok===false)throw new Error(plan?.message||'预览失败');
+        const feeText=plan.feeRate===''?'手动输入价格，不按手续费换算':'账户吃单费率 '+(Number(plan.feeRate)*100).toFixed(4)+'%，快捷止损价按开平双向手续费估算；未计滑点和资金费';
+        const loosens=field==='slTriggerPx'&&Number(plan.oldPx)>0&&(plan.posSide==='long'?Number(plan.newPx)<Number(plan.oldPx):Number(plan.newPx)>Number(plan.oldPx));
+        this.show('确认止盈止损修改预览','<p>'+esc(plan.instId)+' · '+esc(plan.posSide==='long'?'多头':'空头')+' · '+esc(field==='slTriggerPx'?'止损':'止盈')+'</p><p>原触发价 '+esc(fmt(plan.oldPx))+' → 新触发价 '+esc(fmt(plan.newPx))+'</p><p>最新'+esc(plan.triggerType)+'价 '+esc(fmt(plan.lastPx))+' · 持仓均价 '+esc(fmt(plan.entryPx))+'</p><p>'+esc(feeText)+'</p><p class="rr-order-warning">'+(loosens?'⚠ 新止损会放宽现有保护，最大亏损距离将增加。':'')+'只有点击“继续确认”后才会出现最终原生确认框；新触发价必须仍在当前价有效一侧。</p>',[
+          {label:'取消',onClick:()=>this.dialog.close()},{label:'继续确认',className:'primary',onClick:async()=>{this.dialog.close();const result=await this.callNative('confirmProtectionAction',{actionId:plan.actionId,accountRevision:revision});if(!this.accountCurrent(revision))return;if(result?.ok===false)throw new Error(result.message||'确认失败');this.setStatus('请在系统确认框中再次核对后提交');}}
+        ]);this.setStatus('请确认新触发价；尚未提交');
+      }catch(error){if(this.accountCurrent(revision))this.setStatus(error?.message||'止盈止损预览失败',true);}finally{this.busy=false;}
     }
     show(title,body,buttons){this.ensureDialog();this.dialog.querySelector('.rr-order-dialog-body').innerHTML='<h3>'+esc(title)+'</h3>'+body;const actions=this.dialog.querySelector('.rr-order-dialog-actions');actions.replaceChildren();for(const spec of buttons){const b=document.createElement('button');b.type='button';b.textContent=spec.label;b.className=spec.className||'';b.onclick=spec.onClick;actions.append(b);}this.dialog.showModal();}
     async amend(row,revision){
@@ -153,7 +185,7 @@
       const stop=async()=>{if(typeof this.native!=='function'){this.setStatus('原生停止跟随接口不可用',true);return;}this.busy=true;try{const result=await this.callNative('stopOrderFollow',{ordId:id,instId:text(row,'instId','symbol'),accountRevision:revision});if(!this.accountCurrent(revision))return;if(result?.ok===false)throw new Error(result.message||'停止失败');this.follow.delete(id);this.setStatus('已停止跟随，订单保留在最后委托价');this.render(this.rows);this.changed();}catch(error){if(this.accountCurrent(revision))this.setStatus(error?.message||'停止跟随失败',true);}finally{this.busy=false;}};
       this.show('停止跟随','<p>停止后订单将保留在最后委托价，不会自动撤单。</p>',[{label:'继续跟随',onClick:()=>this.dialog.close()},{label:'停止跟随',className:'danger',onClick:()=>{this.dialog.close();stop();}}]);
     }
-  reset(){this.rows=[];this.follow.clear();this.followRequest=null;if(this.dialog?.open)this.dialog.close();this.root?.replaceChildren();this.setStatus('');this.accountRevision=this.context()?.accountRevision;}
+  reset(){this.rows=[];this.externalRows.clear();this.rowIndex.clear();this.follow.clear();this.followRequest=null;if(this.dialog?.open)this.dialog.close();this.root?.replaceChildren();this.setStatus('');this.accountRevision=this.context()?.accountRevision;}
   }
   window.RROrders=new OrdersPanel();
 })();

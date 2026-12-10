@@ -51,6 +51,7 @@ public final class NativeOkxClient {
     private JSONObject actionDraft;
     private String actionAccount;
     private long actionRevision, actionTime, actionForegroundRevision;
+    private JSONObject protectionDraft;
     private volatile boolean foreground = true;
     private volatile long foregroundRevision;
     private final Handler mainHandler=new Handler(Looper.getMainLooper());
@@ -99,6 +100,7 @@ public final class NativeOkxClient {
         if ("previewLimitOrder".equals(method) || "submitLimitOrder".equals(method)
                 || "previewPlainLimitOrder".equals(method) || "submitPlainLimitOrder".equals(method) || "getPositionFees".equals(method)
                 || method.startsWith("previewOrder") || "confirmOrderAction".equals(method)
+                || "previewProtectionAction".equals(method) || "confirmProtectionAction".equals(method)
                 || "getInstrumentOrders".equals(method) || "getInstrumentPositions".equals(method) || "getPlainOrderStatus".equals(method)
                 || "getSpotBookAssets".equals(method)
                 || "getAlgoOrders".equals(method) || "getTodayOrders".equals(method)
@@ -159,6 +161,8 @@ public final class NativeOkxClient {
             case "queryOrder": return query(args,key,account);
             case "previewOrderAction": return previewOrderAction(args,key,account);
             case "confirmOrderAction": return confirmOrderAction(args,key,account);
+            case "previewProtectionAction": return previewProtectionAction(args,key,account);
+            case "confirmProtectionAction": return confirmProtectionAction(args,key,account);
             case "getOrderFollow": return orderFollowStatus(args,account);
             case "stopOrderFollow": return stopOrderFollow(args);
             default: throw new IllegalArgumentException("未知操作");
@@ -387,6 +391,156 @@ public final class NativeOkxClient {
         showActionConfirmation(p,account,actionRevision,actionForegroundRevision,payload,path);
         return ok().put("awaitingNativeConfirmation",true).put("actionId",p.getString("actionId"));
     }
+
+    private JSONObject previewProtectionAction(JSONObject args,JSONObject key,String account)throws Exception{
+        protectionDraft=null;
+        if(!foreground)throw new IllegalStateException("请在前台核对止盈止损修改");
+        long fg=foregroundRevision;
+        String inst=swapInst(args.getString("instId")),algoId=args.getString("algoId"),field=args.getString("field");
+        if(algoId.isEmpty()||algoId.length()>32||!("slTriggerPx".equals(field)||"tpTriggerPx".equals(field)))throw new IllegalArgumentException("止盈止损委托参数无效");
+        JSONObject algo=exactAlgo(inst,algoId,key);requireLiveProtection(algo);
+        String type=algo.optString(field+"Type","last");
+        BigDecimal quote=protectionQuote(inst,type);
+        JSONObject spec=get("/api/v5/public/instruments?instType=SWAP&instId="+encode(inst),null).getJSONArray("data").getJSONObject(0);
+        BigDecimal tick=number(spec,"tickSz"), entry=null, stop=decimalOrNull(algo.optString("slTriggerPx")), target=decimalOrNull(algo.optString("tpTriggerPx"));
+        String posSide=resolveProtectionSide(inst,algo,key);
+        JSONObject position=protectionPosition(inst,posSide,key);
+        entry=number(position,"avgPx");
+        String mode=args.optString("mode","manual");
+        BigDecimal fee="manual".equals(mode)?BigDecimal.ZERO:protectionTakerFee(inst,key);
+        BigDecimal originalStop=stop;
+        BigDecimal next;
+        if("manual".equals(mode)) next=number(args,"price");
+        else {
+            BigDecimal multiple;
+            switch(mode){case "breakeven": multiple=BigDecimal.ZERO;break;case "r1":multiple=BigDecimal.ONE;break;case "r2":multiple=BigDecimal.valueOf(2);break;case "rn":multiple=number(args,"multiple");if(multiple.compareTo(BigDecimal.valueOf(0.1))<0||multiple.compareTo(BigDecimal.valueOf(20))>0)throw new IllegalArgumentException("N R 请设置在 0.1 到 20 之间");break;default:throw new IllegalArgumentException("快捷价格类型无效");}
+            if(stop==null||stop.signum()<=0)throw new IllegalStateException("当前委托没有止损价，无法按 R 计算；请先设置止损");
+            BigDecimal risk=entry.subtract(stop).abs();
+            if("long".equals(posSide)) next=entry.multiply(BigDecimal.ONE.add(fee)).add(risk.multiply(multiple)).divide(BigDecimal.ONE.subtract(fee),18,java.math.RoundingMode.HALF_UP);
+            else next=entry.multiply(BigDecimal.ONE.subtract(fee)).subtract(risk.multiply(multiple)).divide(BigDecimal.ONE.add(fee),18,java.math.RoundingMode.HALF_UP);
+            next=next.divide(tick,0,"long".equals(posSide)?java.math.RoundingMode.CEILING:java.math.RoundingMode.FLOOR).multiply(tick);
+            field="slTriggerPx";
+            if(originalStop!=null&&("long".equals(posSide)?next.compareTo(originalStop)<0:next.compareTo(originalStop)>0))throw new IllegalArgumentException("快捷止损价会放宽现有保护，请选择更有利的 R 档位或手动输入更安全的价格");
+        }
+        if(next.signum()<=0||next.remainder(tick).signum()!=0)throw new IllegalArgumentException("新价格必须大于 0，且符合最小报价单位 "+plain(tick));
+        if("slTriggerPx".equals(field))stop=next;else target=next;
+        String slType=algo.optString("slTriggerPxType","last"),tpType=algo.optString("tpTriggerPxType","last");
+        BigDecimal slQuote=stop==null?null:("slTriggerPx".equals(field)?quote:protectionQuote(inst,slType));
+        BigDecimal tpQuote=target==null?null:("tpTriggerPx".equals(field)?quote:protectionQuote(inst,tpType));
+        validateProtectionPrices(posSide,slQuote,tpQuote,stop,target);
+        JSONObject plan=ok().put("actionId",UUID.randomUUID().toString()).put("instId",inst).put("algoId",algoId).put("field",field)
+            .put("oldPx",algo.optString(field)).put("newPx",plain(next)).put("lastPx",plain(quote)).put("triggerType",type)
+            .put("posSide",posSide).put("entryPx",plain(entry)).put("feeRate","manual".equals(mode)?"":plain(fee)).put("state",algo.optString("state"))
+            .put("oldTpPx",algo.optString("tpTriggerPx","0")).put("oldSlPx",algo.optString("slTriggerPx","0"))
+            .put("oldTpType",algo.optString("tpTriggerPxType","last")).put("oldSlType",algo.optString("slTriggerPxType","last"))
+            .put("tpPx",target==null?"":plain(target)).put("slPx",stop==null?"":plain(stop)).put("accountName",credentials.activeName());
+        if(!foreground||fg!=foregroundRevision)throw new IllegalStateException("应用状态已变化，请重新预览");
+        protectionDraft=plan;actionAccount=account;actionRevision=accountRevision;actionTime=SystemClock.elapsedRealtime();actionForegroundRevision=fg;
+        return plan;
+    }
+
+    private JSONObject confirmProtectionAction(JSONObject args,JSONObject key,String account)throws Exception{
+        JSONObject p=protectionDraft;protectionDraft=null;
+        if(p==null||!foreground||actionForegroundRevision!=foregroundRevision||!account.equals(actionAccount)||!p.optString("actionId").equals(args.optString("actionId"))||actionRevision!=accountRevision||SystemClock.elapsedRealtime()-actionTime>60000)
+            throw new IllegalStateException("止盈止损预览已过期或账户已切换");
+        String inst=p.getString("instId"),algoId=p.getString("algoId"),field=p.getString("field");
+        JSONObject current=exactAlgo(inst,algoId,key);requireLiveProtection(current);
+        if(!sameOptionalDecimal(p.optString("oldPx"),current.optString(field))||!sameOptionalDecimal(p.optString("oldTpPx"),current.optString("tpTriggerPx","0"))||!sameOptionalDecimal(p.optString("oldSlPx"),current.optString("slTriggerPx","0"))||!p.optString("oldTpType").equals(current.optString("tpTriggerPxType","last"))||!p.optString("oldSlType").equals(current.optString("slTriggerPxType","last"))||!p.optString("state").equals(current.optString("state")))throw new IllegalStateException("止盈止损委托已变化，请重新预览");
+        BigDecimal sl=decimalOrNull(p.optString("slPx")),tp=decimalOrNull(p.optString("tpPx"));
+        BigDecimal slQuote=sl==null?null:protectionQuote(inst,current.optString("slTriggerPxType","last"));
+        BigDecimal tpQuote=tp==null?null:protectionQuote(inst,current.optString("tpTriggerPxType","last"));
+        JSONObject position=protectionPosition(inst,p.getString("posSide"),key);
+        if(!sameDecimal(p.getString("entryPx"),position.optString("avgPx")))throw new IllegalStateException("持仓均价已变化，请重新预览");
+        validateProtectionPrices(p.getString("posSide"),slQuote,tpQuote,sl,tp);
+        showProtectionConfirmation(p,account,actionRevision,actionForegroundRevision);
+        return ok().put("awaitingNativeConfirmation",true).put("actionId",p.getString("actionId"));
+    }
+
+    private void showProtectionConfirmation(JSONObject p,String account,long rev,long fgRev){
+        String title="确认修改"+("slTriggerPx".equals(p.optString("field"))?"止损":"止盈")+"触发价";
+        String feeSummary=p.optString("feeRate").isEmpty()?"手动价格（未按手续费换算）":"账户吃单费率  "+new BigDecimal(p.optString("feeRate")).multiply(BigDecimal.valueOf(100)).stripTrailingZeros().toPlainString()+"%（快捷价含开平双向手续费；未计滑点和资金费）";
+        BigDecimal oldStop=decimalOrNull(p.optString("oldSlPx"));
+        boolean loosens="slTriggerPx".equals(p.optString("field"))&&oldStop!=null&&("long".equals(p.optString("posSide"))?new BigDecimal(p.optString("newPx")).compareTo(oldStop)<0:new BigDecimal(p.optString("newPx")).compareTo(oldStop)>0);
+        String summary="账户  "+p.optString("accountName")+"\n\n"+p.optString("instId")+" · 算法委托 "+p.optString("algoId")+
+            "\n方向  "+("long".equals(p.optString("posSide"))?"多头":"空头")+"\n当前触发价  "+p.optString("oldPx")+
+            "\n新触发价  "+p.optString("newPx")+"\n最新"+p.optString("triggerType")+"价  "+p.optString("lastPx")+
+            "\n"+feeSummary+(loosens?"\n⚠ 新止损会放宽现有保护，最大亏损距离将增加。":"")+
+            "\n\n确认后仅修改该算法委托的触发价，不发送平仓单。";
+        activity.runOnUiThread(()->{if(activity.isFinishing()||activity.isDestroyed()||!foreground||fgRev!=foregroundRevision||rev!=accountRevision)return;
+            new AlertDialog.Builder(activity).setTitle(title).setMessage(summary)
+                .setNegativeButton("取消",(d,w)->reportOrderAction(rev,"已取消止盈止损修改"))
+                .setOnCancelListener(d->reportOrderAction(rev,"已取消止盈止损修改"))
+                .setPositiveButton("确认修改",(d,w)->worker.execute(()->sendProtectionAction(p,account,rev,fgRev))).show();});
+    }
+
+    private void sendProtectionAction(JSONObject p,String account,long rev,long fgRev){
+        try{
+            JSONObject key=credentials.read();if(!foreground||fgRev!=foregroundRevision||rev!=accountRevision||key==null||!account.equals(scope(key)))throw new IllegalStateException("应用或账户状态已变化，已取消修改");
+            String inst=p.getString("instId"),algoId=p.getString("algoId"),field=p.getString("field");
+            JSONObject current=exactAlgo(inst,algoId,key);requireLiveProtection(current);
+            if(!sameOptionalDecimal(p.optString("oldPx"),current.optString(field))||!sameOptionalDecimal(p.optString("oldTpPx"),current.optString("tpTriggerPx","0"))||!sameOptionalDecimal(p.optString("oldSlPx"),current.optString("slTriggerPx","0"))||!p.optString("oldTpType").equals(current.optString("tpTriggerPxType","last"))||!p.optString("oldSlType").equals(current.optString("slTriggerPxType","last"))||!p.optString("state").equals(current.optString("state")))throw new IllegalStateException("委托已变化，未发送修改");
+            BigDecimal sl=decimalOrNull(p.optString("slPx")),tp=decimalOrNull(p.optString("tpPx"));
+            BigDecimal slQuote=sl==null?null:protectionQuote(inst,current.optString("slTriggerPxType","last"));
+            BigDecimal tpQuote=tp==null?null:protectionQuote(inst,current.optString("tpTriggerPxType","last"));
+            JSONObject position=protectionPosition(inst,p.getString("posSide"),key);
+            if(!sameDecimal(p.getString("entryPx"),position.optString("avgPx")))throw new IllegalStateException("持仓均价已变化，未发送修改");
+            validateProtectionPrices(p.getString("posSide"),slQuote,tpQuote,sl,tp);
+            JSONObject payload=new JSONObject().put("algoId",algoId).put("instId",inst).put("cxlOnFail",false).put("reqId",UUID.randomUUID().toString().replace("-",""));
+            if("slTriggerPx".equals(field))payload.put("newSlTriggerPx",p.getString("newPx")).put("newSlTriggerPxType",current.optString("slTriggerPxType","last"));
+            else payload.put("newTpTriggerPx",p.getString("newPx")).put("newTpTriggerPxType",current.optString("tpTriggerPxType","last"));
+            JSONObject ack=request("POST","/api/v5/trade/amend-algos",payload,key).getJSONArray("data").getJSONObject(0);
+            if(!"0".equals(ack.optString("sCode")))throw new Rejected(ack.optString("sMsg")+" ("+ack.optString("sCode")+")");
+            if(!foreground||fgRev!=foregroundRevision||rev!=accountRevision)throw new IllegalStateException("应用或账户状态已变化，交易所结果需刷新核对");
+            JSONObject after=exactAlgo(inst,algoId,key);
+            if(sameDecimal(p.getString("newPx"),after.optString(field)))reportOrderAction(rev,"交易所已确认新的止盈止损触发价");
+            else reportOrderAction(rev,"修改请求已受理，交易所新触发价尚未确认；请刷新委托核对");
+            activity.evaluateTradingCallback("window.onTradingStateChanged && window.onTradingStateChanged()");
+        }catch(Exception e){reportOrderAction(rev,"止盈止损修改需核实 · "+e.getMessage());}
+    }
+
+    private JSONObject exactAlgo(String inst,String algoId,JSONObject key)throws Exception{
+        JSONArray rows=get("/api/v5/trade/order-algo?algoId="+encode(algoId),key).optJSONArray("data");
+        if(rows==null||rows.length()!=1)throw new IllegalStateException("算法委托不存在或返回不唯一");
+        JSONObject row=rows.getJSONObject(0);if(!inst.equals(row.optString("instId"))||!algoId.equals(row.optString("algoId")))throw new IllegalStateException("交易所返回了其他算法委托");return row;
+    }
+    private static void requireLiveProtection(JSONObject algo){
+        String type=algo.optString("ordType");if(!"live".equals(algo.optString("state"))||!("conditional".equals(type)||"oco".equals(type)))throw new IllegalStateException("仅支持活动中的固定止盈止损委托");
+    }
+    private BigDecimal protectionQuote(String inst,String type)throws Exception{
+        String path;String field;
+        if("mark".equals(type)){path="/api/v5/public/mark-price?instType=SWAP&instId="+encode(inst);field="markPx";}
+        else if("index".equals(type)){String index=inst.substring(0,inst.length()-"-SWAP".length());path="/api/v5/market/index-tickers?instId="+encode(index);field="idxPx";}
+        else if("last".equals(type)){path="/api/v5/market/ticker?instId="+encode(inst);field="last";}
+        else throw new IllegalArgumentException("未知触发价类型");
+        JSONArray rows=get(path,null).optJSONArray("data");if(rows==null||rows.length()!=1)throw new IllegalStateException("未取得触发价行情");
+        JSONObject row=rows.getJSONObject(0);long ts=Long.parseLong(row.optString("ts","0"));if(ts<=0||Math.abs(System.currentTimeMillis()-ts)>15000)throw new IllegalStateException("触发价行情已过期，请刷新后重试");
+        return number(row,field);
+    }
+    private JSONObject protectionPosition(String inst,String side,JSONObject key)throws Exception{
+        JSONArray rows=get("/api/v5/account/positions?instType=SWAP&instId="+encode(inst),key).optJSONArray("data");
+        if(rows!=null)for(int i=0;i<rows.length();i++){JSONObject row=rows.getJSONObject(i);String rowSide=row.optString("posSide");if((side.equals(rowSide)||("net".equals(rowSide)&&(("long".equals(side)&&new BigDecimal(row.optString("pos","0")).signum()>0)||("short".equals(side)&&new BigDecimal(row.optString("pos","0")).signum()<0))))&&new BigDecimal(row.optString("pos","0")).signum()!=0)return row;}
+        throw new IllegalStateException("未找到对应方向的活动持仓，无法按持仓保护价修改");
+    }
+    private String resolveProtectionSide(String inst,JSONObject algo,JSONObject key)throws Exception{
+        String side=algo.optString("posSide");if("long".equals(side)||"short".equals(side))return side;
+        JSONArray rows=get("/api/v5/account/positions?instType=SWAP&instId="+encode(inst),key).optJSONArray("data");String found="";
+        if(rows!=null)for(int i=0;i<rows.length();i++){JSONObject row=rows.getJSONObject(i);BigDecimal pos=new BigDecimal(row.optString("pos","0"));if(pos.signum()==0)continue;String current="short".equals(row.optString("posSide"))||("net".equals(row.optString("posSide"))&&pos.signum()<0)?"short":"long";if(!found.isEmpty()&&!found.equals(current))throw new IllegalStateException("多空持仓同时存在，请选择明确方向的止盈止损单");found=current;}
+        if(found.isEmpty())throw new IllegalStateException("没有匹配的持仓，无法判断止盈止损方向");return found;
+    }
+    private BigDecimal protectionTakerFee(String inst,JSONObject key)throws Exception{
+        String family=inst.substring(0,inst.length()-"-SWAP".length());JSONArray rows=get("/api/v5/account/trade-fee?instType=SWAP&instFamily="+encode(family),key).optJSONArray("data");
+        java.util.HashSet<String> rates=new java.util.HashSet<>();
+        if(rows!=null)for(int i=0;i<rows.length();i++){JSONArray groups=rows.getJSONObject(i).optJSONArray("feeGroup");if(groups!=null)for(int j=0;j<groups.length();j++){JSONObject g=groups.optJSONObject(j);if(g!=null&&!g.optString("taker").isEmpty())rates.add(g.optString("taker"));}}
+        if(rates.size()!=1)throw new IllegalStateException("账户手续费分组不唯一或不可用，暂不能计算含双向手续费的快捷价");
+        BigDecimal rate=new BigDecimal(rates.iterator().next()).abs();if(rate.compareTo(new BigDecimal("0.1"))>=0)throw new IllegalStateException("读取到的手续费率无效");return rate;
+    }
+    private static void validateProtectionPrices(String side,BigDecimal slQuote,BigDecimal tpQuote,BigDecimal stop,BigDecimal target){
+        boolean valid= "long".equals(side)?(stop==null||slQuote!=null&&stop.compareTo(slQuote)<0)&&(target==null||tpQuote!=null&&target.compareTo(tpQuote)>0)
+            :(target==null||tpQuote!=null&&target.compareTo(tpQuote)<0)&&(stop==null||slQuote!=null&&stop.compareTo(slQuote)>0);
+        if(!valid)throw new IllegalArgumentException("新触发价与当前价不匹配：多头止损需低于当前价、止盈需高于当前价；空头止盈需低于当前价、止损需高于当前价。请调整价格后重试。");
+    }
+    private static BigDecimal decimalOrNull(String value){try{return value==null||value.isEmpty()||"0".equals(value)?null:new BigDecimal(value);}catch(Exception e){return null;}}
+    private static boolean sameOptionalDecimal(String a,String b){if(a==null||a.isEmpty())a="0";if(b==null||b.isEmpty())b="0";return sameDecimal(a,b);}
 
     private void showActionConfirmation(JSONObject p,String account,long rev,long fgRev,JSONObject payload,String path){
         String title=path.endsWith("amend-order")?"确认修改委托价格":"确认撤销委托";

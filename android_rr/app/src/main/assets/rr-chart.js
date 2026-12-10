@@ -17,10 +17,14 @@
   let emaCandlesSource = [];
   let tickSize = 0;
   let dragCallback = null;
+  let orderDragCallback = null;
   let bounds = null;
   let activeLine = null;
   let activeLinePointerId = null;
   let lineScale = null;
+  let activeOrder = null;
+  let activeOrderField = null;
+  let activeOrderValue = null;
   let viewStart = 0;
   let visibleCount = 120;
   let pointerGesture = null;
@@ -202,7 +206,8 @@
     const height = Math.max(240, rect.height || 0);
     chart.setAttribute('viewBox', `0 0 ${width} ${height}`);
     chart.setAttribute('preserveAspectRatio', 'none');
-    const left = 12, top = 20, right = Math.min(84, Math.max(64, width * .19)), bottom = 34;
+    // Keep the price gutter compact while allowing short, stacked order tags.
+    const left = 12, top = 20, right = Math.min(140, Math.max(90, width * .18)), bottom = 34;
     const chartArea = { x: left, y: top, w: width - left - right, h: height - top - bottom };
     const volumeHeight = Math.min(42, Math.max(24, chartArea.h * .16));
     const plot = { x: chartArea.x, y: chartArea.y, w: chartArea.w, h: chartArea.h - volumeHeight - 5 };
@@ -313,6 +318,18 @@
       }
     }
 
+    // Share right-edge label slots across live orders and positions so nearby
+    // protection and average-price tags stay readable without moving their lines.
+    const overlayLabelSlots = [];
+    const claimOverlayLabelY = baseY => {
+      const offsets = [0, ...Array.from({ length: 16 }, (_, i) => (i + 1) * 42).flatMap(offset => [-offset, offset])];
+      const labelY = offsets.map(offset => baseY + offset).find(candidate =>
+        candidate >= plot.y + 21 && candidate <= plot.y + plot.h - 21 && !overlayLabelSlots.some(slot => Math.abs(slot - candidate) < 42)
+      );
+      if (labelY != null) overlayLabelSlots.push(labelY);
+      return labelY;
+    };
+
     // Live orders belong to the current chart edge. Hide them while the user is
     // inspecting older candles, and never let distant order prices rescale candles.
     const atLatest = viewStart + visibleCount >= candles.length;
@@ -325,7 +342,6 @@
         return { order, price, remaining };
       }).filter(item => Number.isFinite(item.price) && item.remaining !== 0);
       const sorted = orders.map(item => ({ ...item, rawY: y(item.price) })).sort((a, b) => a.rawY - b.rawY);
-      const labelSlots = [];
       for (const item of sorted) {
         const { order, price, remaining, rawY } = item;
         const clippedY = Math.max(plot.y + 5, Math.min(plot.y + plot.h - 5, rawY));
@@ -335,19 +351,26 @@
           : overlayLabel.startsWith('止盈') ? '#37cf9d'
           : side === 'buy' ? '#36b7a0' : '#e98758';
         const roundedRemaining = remaining == null ? null : Number(remaining.toPrecision(8));
-        const label = order.overlayLabel || `${side === 'buy' ? '买' : side === 'sell' ? '卖' : '挂单'}${roundedRemaining == null ? '' : ` ${roundedRemaining}`}`;
-        const candidates = [0, ...Array.from({ length: 12 }, (_, i) => (i + 1) * 18).flatMap(offset => [-offset, offset])];
-        const labelY = candidates.map(offset => clippedY + offset).find(candidate =>
-          candidate >= plot.y + 9 && candidate <= plot.y + plot.h - 9 && !labelSlots.some(slot => Math.abs(slot - candidate) < 18)
-        );
+        const coinAmount = Number.isFinite(Number(order.coinQty)) ? `${Number(order.coinQty).toPrecision(6)} ${order.coinCcy||'BTC'}` : '';
+        const directionLabel = order.overlayLabel || (side === 'buy' ? '买' : side === 'sell' ? '卖' : '挂单');
+        const orderDescription = coinAmount ? `${directionLabel} ${coinAmount}` : directionLabel;
+        const contractCount = roundedRemaining == null ? '' : `${roundedRemaining}张`;
+        const labelY = claimOverlayLabelY(clippedY);
         if (labelY == null) continue;
-        labelSlots.push(labelY);
-        const group = node('g', { 'pointer-events': 'none', 'data-pending-order': order.ordId || '' });
+        const editableField = order.isAlgo && order.algoId
+          ? (order.overlayField === 'tpTriggerPx' && overlayLabel.startsWith('止盈') ? 'tpTriggerPx'
+            : order.overlayField === 'slTriggerPx' && overlayLabel.startsWith('止损') ? 'slTriggerPx' : null)
+          : null;
+        const editableProtection = !!editableField;
+        const orderIndex = pendingOrders.indexOf(order);
+        const group = node('g', { 'pointer-events': editableProtection ? 'all' : 'none', 'data-pending-order': order.ordId || '', ...(editableProtection ? {'data-edit-order':orderIndex,'data-edit-field':editableField,style:'cursor:ns-resize;touch-action:none'} : {}) });
         const offscreen = rawY < plot.y || rawY > plot.y + plot.h;
         if (!offscreen) group.appendChild(node('line', {
           x1: plot.x, y1: clippedY, x2: plot.x + plot.w, y2: clippedY,
-          stroke: color, 'stroke-width': 1.5, 'stroke-dasharray': '7 4', opacity: .95
+          stroke: color, 'stroke-width': editableProtection ? 2.5 : 1.5, 'stroke-dasharray': '7 4', opacity: .95,
+          ...(editableProtection ? {'data-order-stroke':'','stroke-linecap':'round'} : {})
         }));
+        if(editableProtection&&!offscreen)group.appendChild(node('line',{x1:plot.x,y1:clippedY,x2:plot.x+plot.w,y2:clippedY,stroke:'transparent','stroke-width':14,'data-order-hit':'','pointer-events':'stroke'}));
         if (offscreen) {
           const direction = rawY < plot.y ? -1 : 1;
           const edgeX = plot.x + 5;
@@ -356,9 +379,17 @@
             : `${edgeX - 4},${clippedY - 4} ${edgeX + 4},${clippedY - 4} ${edgeX},${clippedY + 3}`;
           group.appendChild(node('polygon', { points, fill: color }));
         }
-        group.appendChild(node('rect', { x: width - right + 3, y: labelY - 9, width: right - 7, height: 18, rx: 4, fill: color }));
-        addText(group, width - right + 6, labelY + 3, `${label} ${formatPrice(price)}`, 'start', {
-          fill: '#101820', 'font-size': 8, 'font-weight': 700
+        const labelX = width - right + 3;
+        group.appendChild(node('rect', { x: labelX, y: labelY - 21, width: right - 7, height: 42, rx: 4, fill: color }));
+        addText(group, labelX + 4, labelY - 8, orderDescription, 'start', {
+          fill: '#101820', 'font-size': 7.5, 'font-weight': 800
+        });
+        addText(group, labelX + 4, labelY + 4, contractCount, 'start', {
+          fill: '#101820', 'font-size': 7.5, 'font-weight': 700
+        });
+        addText(group, labelX + 4, labelY + 16, formatPrice(price), 'start', {
+          fill: '#101820', 'font-size': 7.5, 'font-weight': 700,
+          ...(editableProtection ? {'data-order-price':''} : {})
         });
         chart.appendChild(group);
       }
@@ -385,8 +416,12 @@
           const points=direction < 0 ? `${edgeX-4},${clippedY+4} ${edgeX+4},${clippedY+4} ${edgeX},${clippedY-3}` : `${edgeX-4},${clippedY-4} ${edgeX+4},${clippedY-4} ${edgeX},${clippedY+3}`;
           group.appendChild(node('polygon',{points,fill:color}));
         }
-        group.appendChild(node('rect', { x:width-right+3, y:clippedY-9, width:right-7, height:18, rx:4, fill:color }));
-        addText(group, width-right+6, clippedY+3, `持仓${side} 均价 ${formatPrice(price)}`, 'start', { fill:'#101820', 'font-size':8, 'font-weight':700 });
+        const labelY = claimOverlayLabelY(clippedY);
+        if (labelY == null) continue;
+        const labelX = width - right + 3;
+        if (Math.abs(labelY - clippedY) >= 9) group.appendChild(node('line', { x1:plot.x+plot.w-1, y1:clippedY, x2:labelX, y2:labelY, stroke:color, 'stroke-width':1, opacity:.8 }));
+        group.appendChild(node('rect', { x:labelX, y:labelY-9, width:right-7, height:18, rx:4, fill:color }));
+        addText(group, labelX+3, labelY+3, `持仓${side} 均价 ${formatPrice(price)}`, 'start', { fill:'#101820', 'font-size':8, 'font-weight':700 });
         chart.appendChild(group);
       }
     }
@@ -422,6 +457,11 @@
         event.preventDefault();
       });
     });
+    chart.querySelectorAll('[data-edit-order]').forEach(group=>group.addEventListener('pointerdown',event=>{
+      if(!bounds||pointerGesture||activeLine||typeof orderDragCallback!=='function')return;
+      const order=pendingOrders[Number(group.getAttribute('data-edit-order'))];if(!order)return;
+      event.stopPropagation();event.preventDefault();activeLine='order';activeLinePointerId=event.pointerId;activeOrder=order;activeOrderField=group.getAttribute('data-edit-field')||'slTriggerPx';activeOrderValue=null;lineScale={...bounds,rect:chart.getBoundingClientRect()};group.__originalTransform=group.getAttribute('transform')||'';group.setPointerCapture?.(event.pointerId);chart.setPointerCapture?.(event.pointerId);
+    }));
     emitViewport();
   }
 
@@ -474,7 +514,11 @@
   const endPointer = event => {
     touchPoints.delete(event.pointerId);
     if (pointerGesture?.id === event.pointerId || (touchPoints.size < 2 && pointerGesture?.pinchDist)) pointerGesture = null;
-    if (activeLinePointerId === event.pointerId) { activeLine = null; activeLinePointerId = null; lineScale = null; }
+    if (activeLinePointerId === event.pointerId) {
+      if(event.type==='pointerup'&&activeOrder&&Number.isFinite(activeOrderValue))orderDragCallback?.(activeOrder,activeOrderValue,activeOrderField);
+      if(activeOrder){const group=chart.querySelector('[data-edit-order="'+pendingOrders.indexOf(activeOrder)+'"]');if(group)group.setAttribute('transform',group.__originalTransform||'');}
+      activeLine = null; activeLinePointerId = null; lineScale = null;activeOrder=null;activeOrderField=null;activeOrderValue=null;
+    }
     if (!pointerGesture && pendingCandles) { const next = pendingCandles; pendingCandles = null; applyCandles(next); }
   };
   chart.addEventListener('pointerup', endPointer);
@@ -489,7 +533,7 @@
   }, { passive: false });
 
   chart.addEventListener('pointermove', event => {
-    if (!activeLine || activeLinePointerId !== event.pointerId || !lineScale || typeof dragCallback !== 'function') return;
+    if (!activeLine || activeLinePointerId !== event.pointerId || !lineScale) return;
     const ratio = (event.clientY - lineScale.rect.top) / Math.max(1, lineScale.rect.height);
     const localY = ratio * lineScale.height;
     const displayValue = lineScale.high - (localY - lineScale.plot.y) / lineScale.plot.h * (lineScale.high - lineScale.low);
@@ -497,11 +541,26 @@
     if (!Number.isFinite(value)) return;
     const step = Number(tickSize);
     const snapped = step > 0 ? Math.round(value / step) * step : value;
-    dragCallback(activeLine, snapped);
+    if(activeOrder){
+      activeOrderValue=snapped;
+      const origY=lineScale.plot.y+(lineScale.high-activeOrder.px)/(lineScale.high-lineScale.low)*lineScale.plot.h;
+      const nextY=lineScale.plot.y+(lineScale.high-snapped)/(lineScale.high-lineScale.low)*lineScale.plot.h;
+      const group=chart.querySelector('[data-edit-order="'+pendingOrders.indexOf(activeOrder)+'"]');
+      if(group){group.setAttribute('transform',(group.__originalTransform||'')+' translate(0 '+(nextY-origY)+')');const label=group.querySelector('[data-order-price]');if(label)label.textContent=formatPrice(snapped);}
+      return;
+    }
+    if(typeof dragCallback==='function')dragCallback(activeLine, snapped);
   });
 
   chart.addEventListener('pointermove', event => {
     if (activeLine) return;
+    const localX=event.clientX-chart.getBoundingClientRect().left;
+    if(!bounds||localX<bounds.plot.x||localX>bounds.plot.x+bounds.plot.w){
+      crosshairPoint=null;
+      const group=chart.querySelector('[data-crosshair]');
+      if(group)group.setAttribute('visibility','hidden');
+      return;
+    }
     crosshairPoint = { x: event.clientX, y: event.clientY };
     updateCrosshair();
   });
@@ -518,7 +577,7 @@
 
   window.RRChart = {
     setDisplayOptions(options) { displayOptions = { ...displayOptions, ...(options || {}) }; queueRender(); },
-    draw(nextCandles, nextPlan, nextEmaPeriods, nextTick, onDrag, onViewportChange, orderRows, nextEmaSlots, nextPositions, nextCursorInstrument) {
+    draw(nextCandles, nextPlan, nextEmaPeriods, nextTick, onDrag, onViewportChange, orderRows, nextEmaSlots, nextPositions, nextCursorInstrument, onOrderDrag) {
       const next = Array.isArray(nextCandles) ? nextCandles : [];
       if (pointerGesture && candles.length && candles !== next) pendingCandles = next;
       else applyCandles(next);
@@ -532,6 +591,7 @@
       emaSlots = Array.isArray(nextEmaSlots) ? nextEmaSlots : emaPeriods.map((_, index) => index);
       tickSize = Number(nextTick) || 0;
       dragCallback = typeof onDrag === 'function' ? onDrag : null;
+      orderDragCallback = typeof onOrderDrag === 'function' ? onOrderDrag : null;
       viewportCallback = typeof onViewportChange === 'function' ? onViewportChange : null;
       queueRender();
     },

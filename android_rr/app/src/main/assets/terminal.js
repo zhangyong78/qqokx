@@ -45,7 +45,9 @@
   const chartCard=document.querySelector('.chart-card'), mainChartSlot=$('mainChartSlot'), bookChartSlot=$('bookChartSlot');
   let bookChartShown=false, bookChartMaximized=false;
   let bookSelection={instId:"BTC-USDT-SWAP",instType:"SWAP"};
+  let bookSpec=null;
   const bookReads=new Map();
+  let bookOrdersRequest=null;
   function dockChartInBook(show){
     bookChartShown=!!show;
     if(bookChartShown){syncBookInstrumentToChart();bookChartSlot.append(chartCard);chartCard.hidden=false;$('bookChartPane').hidden=false;}
@@ -201,7 +203,10 @@
   }
   function renderBook(data) {
     const bids=(data.bids||[]).slice(0,5),asks=(data.asks||[]).slice(0,5);
-    const maxSize=Math.max(0,...[...bids,...asks].map(level=>Number(level[1])||0));
+    const spec=bookSpec;
+    const coinLevels=(bookSelection.instType==='SWAP'&&spec?.ctType==='linear'&&spec.ctValCcy===bookInstrument().split('-')[0]);
+    const amount=level=>coinLevels?Number(level[1])*Number(spec.ctVal)*Number(spec.ctMult||1):Number(level[1]);
+    const maxSize=Math.max(0,...[...bids,...asks].map(level=>amount(level)||0));
     const cells=[];
     for(let i=0;i<5;i++) {
       for(const [level,side] of [[bids[i],'buy'],[asks[i],'sell']]) {
@@ -216,8 +221,8 @@
           $('plainPrice').value=level[0];
           $('plainStatus').textContent='已填入盘口价格。';
         };
-        const size=make('span',level?.[1]||'—','book-size '+side);
-        size.style.setProperty('--depth',maxSize&&level?(100*Number(level[1])/maxSize)+'%':'0%');
+        const size=make('span',level?(coinLevels?amount(level).toPrecision(6)+' BTC':level[1]):'—','book-size '+side);
+        size.style.setProperty('--depth',maxSize&&level?(100*amount(level)/maxSize)+'%':'0%');
         cells.push(price,size);
       }
     }
@@ -251,11 +256,11 @@
     syncBookOrderType();
     const [base,quote]=instId.split('-');
     const priceUnit=instType==='OPTION'?(quote==='USD'?base:quote):quote?.split('_')[0];
-    const sizeUnit=instType==='SPOT'?base:'张';
+    const sizeUnit=instType==='SPOT'||(instType==='SWAP'&&base==='BTC')?base:'张';
     $('plainPriceLabel').textContent='委托价'+(priceUnit?' · '+priceUnit:'');
     $('plainSizeLabel').textContent='数量 · '+sizeUnit;
-    $('bookBidSize').textContent='买量（'+sizeUnit+'）';
-    $('bookAskSize').textContent='卖量（'+sizeUnit+'）';
+    $('bookBidSize').textContent='买量（'+(instType==='SWAP'&&base==='BTC'?'BTC':sizeUnit)+'）';
+    $('bookAskSize').textContent='卖量（'+(instType==='SWAP'&&base==='BTC'?'BTC':sizeUnit)+'）';
     $('bookPositionContext').hidden=true;
     $('bookPositionContext').textContent='';
     selectedBookPosition=null;
@@ -288,9 +293,11 @@
     stopBook();
     stopBookPrivate();
     bookSelection={instId,instType};
+    bookSpec=null;
     $('bookRows').replaceChildren();
     $('bookSpread').textContent='买卖价差 —';
     $('bookStatus').textContent=instId?'等待盘口数据…':'请先选择合约。';
+    RROrders.clearTarget($('bookOrders'));
     $('bookOrders').textContent=instId?'等待读取本合约委托。':'请先选择合约。';
     $('bookPositions').textContent=instId?'等待读取本合约持仓。':'请先选择合约。';
     resetPlainDraft();
@@ -349,6 +356,8 @@
       const result=await response.json();
       if(seq!==bookSeq||!bookIsActive())return;
       if(result.code!=='0'||!result.data?.[0])throw new Error(result.msg||'盘口为空');
+      if(!bookSpec&&RRMarket?.productSpecs){try{bookSpec=(await RRMarket.productSpecs(bookSelection.instType,[id],controller.signal))[0]||null;}catch{}}
+      if(seq!==bookSeq||!bookIsActive())return;
       renderBook(result.data[0]);
       $('bookStatus').textContent='更新于 '+new Date(Number(result.data[0].ts)).toLocaleTimeString();
     }catch(error){
@@ -388,35 +397,18 @@
     finally{if(bookReads.get(target)===key)bookReads.delete(target);}
   }
   function refreshBookOrders(){
-    return readBookAccount('bookOrders','getInstrumentOrders',(root,result)=>{
-      const rows=(result.data||[]).filter(row=>row.instId===bookInstrument());
-      root.replaceChildren(...rows.map(row=>{
-        const line=make('div',undefined,'account-row');
-        line.append(make('strong',row.side==='buy'?'买入':'卖出'),make('span','价 '+(row.px||'—')+' · 量 '+row.sz),make('small',(states[row.state]||row.state)+' · '+row.ordId));
-        const exits=Array.isArray(row.attachAlgoOrds)?row.attachAlgoOrds:[];
-        const protection=exits.flatMap(x=>[['止盈',x.tpTriggerPx,x.tpTriggerPxType],['止损',x.slTriggerPx,x.slTriggerPxType]].filter(([,px])=>Number(px)>0).map(([label,px,type])=>label+' '+px+' ('+(type||'last')+')'));
-        if(protection.length)line.append(make('small','附带止盈止损 · '+protection.join(' · ')+' · 入场成交后生效'));
-        if(row.ordId&&row.ordType==='limit'&&['live','partially_filled'].includes(row.state)){
-          const actions=make('div',undefined,'book-order-actions');
-          const order={...row,instType:bookSelection.instType};
-          const hasProtection=!!(row.attachAlgoOrds?.length||row.slTriggerPx||row.tpTriggerPx);
-          const coinPrice=bookSelection.instType!=='OPTION'||!row.pxType||row.pxType==='px';
-          if(coinPrice&&(!hasProtection||(row.state==='live'&&bookSelection.instType==='SWAP'))){
-            const amend=make('button','改单');
-            amend.type='button';
-            amend.onclick=()=>RROrders.beginBookAction('amend',order);
-            actions.append(amend);
-          }
-          const cancel=make('button','撤单','danger');
-          cancel.type='button';
-          cancel.onclick=()=>RROrders.beginBookAction('cancel',order);
-          actions.append(cancel);
-          line.append(actions);
-        }
-        return line;
-      }));
-      if(!rows.length)root.textContent='当前合约没有未成交委托。';
-    });
+    if(!bookInstrument()||!bookIsActive()||activeAccountRevision==null||!activeAccountName)return Promise.resolve();
+    if(bookOrdersRequest)return bookOrdersRequest;
+    const revision=activeAccountRevision,credentials=credentialsRevision,instId=bookInstrument(),type=bookSelection.instType;
+    const request=Promise.allSettled([native('getInstrumentOrders',{instId,instType:type,accountRevision:revision}),type==='SWAP'?native('getAlgoOrders',{instId,accountRevision:revision}):Promise.resolve({data:[]})]).then(results=>{
+      if(revision!==activeAccountRevision||credentials!==credentialsRevision||instId!==bookInstrument())return;
+      const [regular,algo]=results;if(regular.status==='rejected'&&algo.status==='rejected'){$('bookOrders').textContent='读取失败 · '+regular.reason.message;return;}
+      const normal=regular.status==='fulfilled'?(regular.value.data||[]).filter(row=>row.instId===instId&&['live','partially_filled'].includes(row.state)).map(row=>({...row,instType:type})):[];
+      const protections=algo.status==='fulfilled'?(algo.value.data||[]).filter(row=>row.instId===instId&&row.state==='live').map(row=>({...row,instType:type,isAlgo:true})):[];
+      RROrders.renderInto($('bookOrders'),normal.concat(protections));
+      if(regular.status==='rejected'||algo.status==='rejected')$('bookActionStatus').textContent='部分委托读取失败，点刷新重试。';
+    }).finally(()=>{if(bookOrdersRequest===request)bookOrdersRequest=null;});
+    bookOrdersRequest=request;return request;
   }
   function refreshPlainOrder(){
     return readBookAccount('plainOrderRecord','getPlainOrderStatus',(root,result)=>{
@@ -583,7 +575,7 @@
     if(!rrSummary){rrSummary=make('p','','status');rrSummary.id='rrChartSummary';rrSummary.style.margin='8px 16px';$('footEntry').closest('.chart-foot').after(rrSummary);}
     if(valid){const risk=Number($('risk').value),ratio=Math.abs(plan.target-plan.entry)/Math.abs(plan.entry-plan.stop);rrSummary.textContent='盈亏比 '+ratio.toFixed(2)+' R · 预计盈利 ≈ '+(risk*ratio).toFixed(2)+' USDT · 预计亏损 ≈ '+risk.toFixed(2)+' USDT（按风险金额估算，未计手续费和滑点）';rrSummary.hidden=false;}else{rrSummary.hidden=true;rrSummary.textContent='';}
     RRChart.setDisplayOptions(chartDisplay);
-    RRChart.draw(data?.candles || [], valid?plan:null,settings.ema,tick(),adjust,chartViewChanged,chartDisplay.orders?chartOrders:[],settings.ema.map(period=>settings.emaPeriods.indexOf(period)),chartDisplay.position?currentChartPositions():[],item()?.instType==='OPTION'?{type:'OPTION',family:data?.underlyingFamily,reference:data?.underlyingRef}:null);
+    RRChart.draw(data?.candles || [], valid?plan:null,settings.ema,tick(),adjust,chartViewChanged,chartDisplay.orders?chartOrders:[],settings.ema.map(period=>settings.emaPeriods.indexOf(period)),chartDisplay.position?currentChartPositions():[],item()?.instType==='OPTION'?{type:'OPTION',family:data?.underlyingFamily,reference:data?.underlyingRef}:null,(order,price,field)=>RROrders.beginChartProtection(order,price,activeAccountRevision,field));
   }
   function currentChartPositions(){const cache=quickPositionCache.get(String(activeAccountRevision)+'/'+symbol);const rows=cache?cache.rows:positionSnapshot;return rows.filter(row=>row.instId===symbol&&Number(row.avgPx)>0&&Number(row.pos)!==0);}
   function validPlan() {
@@ -879,7 +871,13 @@
     if(!(Number(sz)>0&&(market||Number(px)>0))){$('plainStatus').textContent=market?'请输入有效数量。':'请输入有效委托价和数量。';return;}
     const derivative=bookDerivative(instType);
     const intent=derivative?$('plainPositionMode').value:'open';
-    const args={...selection,side,tdMode,ordType,sz,intent,accountRevision:revision};
+    let orderSize=Number(sz),coinSize=null;
+    if(instType==='SWAP'&&instId.startsWith('BTC-')){
+      if(!bookSpec||bookSpec.ctType!=='linear'||bookSpec.ctValCcy!=='BTC'){$('plainStatus').textContent='尚未取得 BTC 合约面值，请刷新盘口后重试。';return;}
+      const face=Number(bookSpec.ctVal)*Number(bookSpec.ctMult||1),lot=Number(bookSpec.lotSz);
+      if(face>0&&lot>0){orderSize=Math.floor((orderSize/face+1e-10)/lot)*lot;coinSize=orderSize*face;if(!(orderSize>=Number(bookSpec.minSz))){$('plainStatus').textContent='BTC 数量折算后低于最小委托量 '+bookSpec.minSz+' 张。';return;}}
+    }
+    const args={...selection,side,tdMode,ordType,sz:String(orderSize),intent,accountRevision:revision};
     if(!market)args.px=px;
     const current=()=>bookIsActive()&&revision===activeAccountRevision&&credentials===credentialsRevision&&selection===bookSelection&&$('plainReview').open;
     plainPreview=null;
@@ -899,8 +897,9 @@
       if(!current())return;
       if(!result.previewId||result.accountRevision!==revision)throw new Error('委托预览与当前账户不匹配');
       plainPreview={id:result.previewId,revision,selection};
+      const confirmedCoin=coinSize??(instType==='SPOT'?Number(result.sz):null);
       const rows=[['实盘账号',result.accountName||activeAccountName],['合约',instId],['方向',side==='buy'?'买入':'卖出'],
-        ['模式',({cash:'现货',cross:'全仓',isolated:'逐仓'})[tdMode]],['委托类型',market?'市价':'限价'],['数量',result.sz+(instType==='SPOT'?' '+instId.split('-')[0]:' 张')]];
+        ['模式',({cash:'现货',cross:'全仓',isolated:'逐仓'})[tdMode]],['委托类型',market?'市价':'限价'],['数量',confirmedCoin!==null?confirmedCoin.toPrecision(8)+' BTC ('+result.sz+' 张)':result.sz+' 张']];
       if(!market)rows.push(['限价',result.px]);
       if(derivative)rows.push(['持仓动作',intent==='close'?'平仓':'开仓']);
       if(instType==='OPTION')rows.push(['期权买卖','成交可能改变持仓方向']);
@@ -1228,9 +1227,11 @@
       if (chartOrderRequest !== request) return;
       if(result.status==='rejected'&&algo.status==='rejected')throw new Error('读取失败');
       const regular=result.status==='fulfilled'?(result.value.data||[]).filter(row => row.instId === instId && ['live','partially_filled'].includes(row.state) && Number(row.px) > 0):[];
-      const algos=algo.status==='fulfilled'?(algo.value.data||[]).filter(row=>row.instId===instId&&row.state==='live').flatMap(row=>[['tpTriggerPx','止盈','tpTriggerPxType'],['slTriggerPx','止损','slTriggerPxType'],['triggerPx','触发','triggerPxType']].filter(([field])=>Number(row[field])>0).map(([field,label,priceType])=>({...row,ordId:row.algoId+':'+field,px:row[field],overlayLabel:label+' '+(row[priceType]||'last'),accFillSz:'0',sz:row.sz||''}))):[];
-      chartOrders=regular.concat(algos);
-      $('chartOrdersStatus').textContent = (chartOrders.length ? '委托线 ' + chartOrders.length + ' 条' : '当前品种暂无未成交委托')+(result.status==='rejected'||algo.status==='rejected'?' · 部分读取失败':'');
+      const algos=algo.status==='fulfilled'?(algo.value.data||[]).filter(row=>row.instId===instId&&row.state==='live').flatMap(row=>[['tpTriggerPx','止盈','tpTriggerPxType'],['slTriggerPx','止损','slTriggerPxType'],['triggerPx','触发','triggerPxType']].filter(([field])=>Number(row[field])>0).map(([field,label,priceType])=>({...row,isAlgo:true,ordId:row.algoId+':'+field,overlayField:field,px:row[field],overlayLabel:label+' '+(row[priceType]||'last'),accFillSz:'0',sz:row.sz||''}))):[];
+      let face=null,ccy='';
+      try{const spec=(await RRMarket.productSpecs('SWAP',[instId]))[0];if(spec?.ctType==='linear'&&spec.ctValCcy===instId.split('-')[0]){face=Number(spec.ctVal)*Number(spec.ctMult||1);ccy=spec.ctValCcy;}}catch{}
+      chartOrders=[...regular.map(row=>({...row,...(face>0?{coinQty:(Number(row.sz)-Number(row.accFillSz||0))*face,coinCcy:ccy}:{})})),...algos];
+      $('chartOrdersStatus').textContent = (chartOrders.length ? '委托线 ' + chartOrders.length + ' 条 · 止盈/止损线可拖动预览' : '当前品种暂无未成交委托')+(result.status==='rejected'||algo.status==='rejected'?' · 部分读取失败':'');
       renderPlan();
     } catch (error) {
       if (chartOrderRequest !== request) return;
