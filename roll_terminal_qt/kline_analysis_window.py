@@ -8360,8 +8360,6 @@ class KlineAnalysisWindow(QMainWindow):
         self._header_top_scroll: QScrollArea | None = None
         self._header_workspace_content: QWidget | None = None
         self._header_workspace_scroll: QScrollArea | None = None
-        self._kline_display_panel: QFrame | None = None
-        self._kline_display_panel_row: QWidget | None = None
         self._symbol_link_all_check: QCheckBox | None = None
         self._updating_symbol_tabs = False
         self._chart_mode_cycle_btn: QPushButton | None = None
@@ -9098,16 +9096,6 @@ class KlineAnalysisWindow(QMainWindow):
             scroll.setFixedHeight(max(minimum_height, content.sizeHint().height() + bar_height))
             scroll.updateGeometry()
 
-    def _toggle_kline_display_panel(self, visible: bool) -> None:
-        if self._kline_display_panel_row is not None:
-            self._kline_display_panel_row.setVisible(bool(visible))
-        if self._header_panel is not None:
-            self._header_panel.updateGeometry()
-            parent = self._header_panel.parentWidget()
-            parent_layout = parent.layout() if parent is not None else None
-            if parent_layout is not None:
-                parent_layout.invalidate()
-
     def _view_presets_path(self):
         return state_dir_path() / "kline_view_presets.json"
 
@@ -9667,7 +9655,6 @@ class KlineAnalysisWindow(QMainWindow):
         history_action.triggered.connect(self._open_shape_signal_history)
         self._shape_settings_button.setMenu(shape_menu)
         self._shape_signal_group.hide()
-        self._shape_settings_button.show()
 
         self._status = QLabel("就绪")
         self._status.setObjectName("Subtle")
@@ -9790,19 +9777,17 @@ class KlineAnalysisWindow(QMainWindow):
         shortcut_layout = QHBoxLayout(layout_shortcuts)
         shortcut_layout.setContentsMargins(6, 2, 6, 2)
         shortcut_layout.setSpacing(4)
-        shortcut_layout.addWidget(QLabel("布局"))
         for control in (self._secondary_layout_cycle_btn,
                         self._secondary_sync_period_btn, self._daily_timezone_compare_btn):
             linkage_row.removeWidget(control)
             shortcut_layout.addWidget(control)
         linkage_row.addStretch(1)
 
-        view_options_menu = QMenu(header)
-        view_options_widget = QWidget(view_options_menu)
-        view_options_layout = QVBoxLayout(view_options_widget)
-        view_options_layout.setContentsMargins(8, 8, 8, 8)
-        view_options_layout.setSpacing(6)
-        data_options_row = QHBoxLayout()
+        data_options_button = QPushButton("数据设置")
+        data_options_menu = QMenu(data_options_button)
+        data_options_widget = QWidget(data_options_menu)
+        data_options_row = QHBoxLayout(data_options_widget)
+        data_options_row.setContentsMargins(8, 8, 8, 8)
         data_options_row.addWidget(QLabel("K线数量"))
         self._limit_spin = QSpinBox()
         self._limit_spin.setRange(50, 5000)
@@ -9815,11 +9800,17 @@ class KlineAnalysisWindow(QMainWindow):
         self._prefer_local_checkbox.setChecked(False)
         self._prefer_local_checkbox.toggled.connect(self._load_data)
         data_options_row.addWidget(self._prefer_local_checkbox)
-        data_options_row.addStretch(1)
-        view_options_layout.addLayout(data_options_row)
+        data_options_action = QWidgetAction(data_options_menu)
+        data_options_action.setDefaultWidget(data_options_widget)
+        data_options_menu.addAction(data_options_action)
+        data_options_button.setMenu(data_options_menu)
+        data_options_button.setToolTip("设置 K 线加载数量和数据来源。")
 
-        account_lines_row = QHBoxLayout()
-        account_lines_row.addWidget(QLabel("账户价格线"))
+        account_lines_button = QPushButton("价线明细")
+        account_lines_menu = QMenu(account_lines_button)
+        account_lines_widget = QWidget(account_lines_menu)
+        account_lines_row = QHBoxLayout(account_lines_widget)
+        account_lines_row.setContentsMargins(8, 8, 8, 8)
         self._account_order_lines_check = QCheckBox("委托")
         self._account_position_lines_check = QCheckBox("持仓")
         self._account_take_profit_lines_check = QCheckBox("止盈")
@@ -9839,8 +9830,11 @@ class KlineAnalysisWindow(QMainWindow):
                 lambda checked, key=setting_key: self._on_account_price_line_kind_toggled(key, checked)
             )
             account_lines_row.addWidget(checkbox)
-        account_lines_row.addStretch(1)
-        view_options_layout.addLayout(account_lines_row)
+        account_lines_action = QWidgetAction(account_lines_menu)
+        account_lines_action.setDefaultWidget(account_lines_widget)
+        account_lines_menu.addAction(account_lines_action)
+        account_lines_button.setMenu(account_lines_menu)
+        account_lines_button.setToolTip("分别设置委托、持仓、止盈和止损价线。")
 
         self._secondary_average_kline_check = QCheckBox("平均K线")
         self._secondary_average_kline_check.setToolTip("对选中图表使用平均K线；开启全部K线窗口联动时同步到各图。")
@@ -9878,8 +9872,6 @@ class KlineAnalysisWindow(QMainWindow):
         )
         self._workspace_lines_check.toggled.connect(self._on_workspace_lines_toggled)
 
-        # 这些选项使用频率较高，直接放到主工具栏；数量、本地优先等
-        # 低频设置仍保留在“视图选项”菜单中，避免每次操作都要展开菜单。
         kline_display_group = QFrame()
         kline_display_group.setObjectName("ToolbarGroup")
         kline_display_group.setStyleSheet(
@@ -9902,6 +9894,7 @@ class KlineAnalysisWindow(QMainWindow):
             self._account_price_lines_check,
         ):
             kline_display_layout.addWidget(display_widget)
+        kline_display_layout.addWidget(account_lines_button)
         self._latest_price_line_check: QCheckBox | None = None
         if not self._use_native_chart and QWebEngineView is not None:
             self._latest_price_line_check = QCheckBox("最新价线")
@@ -9914,21 +9907,40 @@ class KlineAnalysisWindow(QMainWindow):
         kline_display_layout.addWidget(self._workspace_lines_check)
         self._primary_average_secondary_normal_check.hide()
 
+        layout_menu_button = QPushButton("图表视图")
+        layout_menu_button.setToolTip("图表布局、显示范围、配色、全屏和截图。")
+        layout_menu = QMenu(layout_menu_button)
+        layout_menu_button.setMenu(layout_menu)
+        layout_widget = QWidget(layout_menu)
+        layout_options = QVBoxLayout(layout_widget)
+        layout_options.setContentsMargins(4, 4, 4, 4)
+        layout_options.addWidget(layout_shortcuts)
+
         chart_options_row = QHBoxLayout()
         self._hide_chart_btn = QPushButton("隐藏图表")
         self._hide_chart_btn.setCheckable(True)
         self._hide_chart_btn.toggled.connect(self._toggle_chart_visibility)
+        self._hide_chart_btn.clicked.connect(layout_menu.hide)
         chart_options_row.addWidget(self._hide_chart_btn)
 
         self._chart_fullscreen_button = QPushButton("全屏图表")
         self._chart_fullscreen_button.setToolTip("最大化显示当前 K 线布局并保留窗口标题栏；按 F11 切换，Esc 退出。")
+        self._chart_fullscreen_button.clicked.connect(layout_menu.hide)
         self._chart_fullscreen_button.clicked.connect(self._toggle_chart_fullscreen)
         chart_options_row.addWidget(self._chart_fullscreen_button)
 
         self._chart_screenshot_button = QPushButton("截图到剪贴板")
         self._chart_screenshot_button.setToolTip("将当前双图、三图或四图 K 线布局复制到系统剪贴板。")
+        self._chart_screenshot_button.clicked.connect(layout_menu.hide)
         self._chart_screenshot_button.clicked.connect(self._copy_chart_screenshot_to_clipboard)
         chart_options_row.addWidget(self._chart_screenshot_button)
+        layout_options.addLayout(chart_options_row)
+
+        range_theme_row = QHBoxLayout()
+        self._chart_range_mode_btn = QPushButton("全量视图")
+        self._chart_range_mode_btn.clicked.connect(self._toggle_chart_view_range_mode)
+        self._chart_range_mode_btn.clicked.connect(layout_menu.hide)
+        range_theme_row.addWidget(self._chart_range_mode_btn)
 
         self._chart_theme_combo = QComboBox()
         self._chart_theme_combo.addItem("原配色", "original")
@@ -9938,22 +9950,18 @@ class KlineAnalysisWindow(QMainWindow):
         self._chart_theme_combo.setCurrentIndex(max(0, self._chart_theme_combo.findData(saved_theme)))
         self._chart_theme_combo.setToolTip("切换 K 线图表配色")
         self._chart_theme_combo.currentIndexChanged.connect(self._apply_chart_theme)
-        chart_options_row.addWidget(QLabel("图表色系"))
-        chart_options_row.addWidget(self._chart_theme_combo)
-
-        chart_options_row.addStretch(1)
-        view_options_layout.addLayout(chart_options_row)
-        view_options_action = QWidgetAction(view_options_menu)
-        view_options_action.setDefaultWidget(view_options_widget)
-        view_options_menu.addAction(view_options_action)
-        view_options_button = QPushButton("视图选项")
-        view_options_button.setToolTip("设置 K 线数量、数据来源和图表显示选项。")
-        view_options_button.setMenu(view_options_menu)
+        range_theme_row.addWidget(QLabel("图表色系"))
+        range_theme_row.addWidget(self._chart_theme_combo)
+        range_theme_row.addStretch(1)
+        layout_options.addLayout(range_theme_row)
+        layout_action = QWidgetAction(layout_menu)
+        layout_action.setDefaultWidget(layout_widget)
+        layout_menu.addAction(layout_action)
         self._trade_recommendation_button = QPushButton("做单参考")
         self._trade_recommendation_button.setToolTip("分析当前选中图的普通已收盘K线，生成现货/永续做单参考；非期权，不会下单。")
         self._trade_recommendation_button.clicked.connect(self._show_trade_recommendation)
 
-        load_btn = QPushButton("加载")
+        load_btn = QPushButton("刷新K线")
         load_btn.setObjectName("Primary")
         load_btn.clicked.connect(self._load_data)
 
@@ -9968,12 +9976,9 @@ class KlineAnalysisWindow(QMainWindow):
         self._auto_refresh_btn.setChecked(_AUTO_REFRESH_DEFAULT_ENABLED)
         self._auto_refresh_btn.toggled.connect(self._toggle_auto_refresh)
 
-        self._chart_range_mode_btn = QPushButton("全量视图")
-        self._chart_range_mode_btn.clicked.connect(self._toggle_chart_view_range_mode)
         workspace_row = QHBoxLayout()
         workspace_row.setContentsMargins(0, 0, 0, 0)
-        workspace_row.addWidget(self._toggle_left_panel_btn, 0)
-        workspace_row.setSpacing(8)
+        workspace_row.setSpacing(6)
         self._header_menu_buttons = {}
         ma_settings_btn = QPushButton("均线设置")
         ma_settings_btn.clicked.connect(self._open_chart_ma_settings)
@@ -10021,10 +10026,9 @@ class KlineAnalysisWindow(QMainWindow):
                     self._swing_breakout_check, self._swing_atr_buffers_check,
                     self._swing_ema60_check, self._swing_higher_context_check,
                 )),
+                ("", (self._shape_settings_button,)),
                 ("波动", (self._atr10_check,)),
                 ("XZZB", (self._wenhua_formula_check, self._xzzb_ma_check)),
-            ),
-            (
                 ("成交量分布", (
                     self._volume_profile_visible_check,
                     self._volume_profile_fixed_check,
@@ -10046,11 +10050,13 @@ class KlineAnalysisWindow(QMainWindow):
                     label = QLabel(title, section)
                     label.setObjectName("IndicatorGroupTitle")
                     section_layout.addWidget(label)
-                    if row_index == 1:
+                    if row_index == 1 and title != "成交量分布":
                         self._advanced_indicator_sections.append(section)
                 for control in controls:
                     section_layout.addWidget(control)
                 indicator_row.addWidget(section)
+            if row_index == 0:
+                indicator_row.addWidget(kline_display_group)
             indicator_row.addStretch(1)
             ma_group_layout.addLayout(indicator_row)
         ma_panel = QScrollArea(header)
@@ -10061,37 +10067,20 @@ class KlineAnalysisWindow(QMainWindow):
         ma_panel.setWidget(ma_group)
         ma_panel.setFixedHeight(ma_group.sizeHint().height() + ma_panel.horizontalScrollBar().sizeHint().height())
         ma_panel.hide()
-        ma_button = QPushButton("均线")
+        self._shape_settings_button.show()
+        ma_button = QPushButton("指标与显示")
         ma_button.setCheckable(True)
-        ma_button.setToolTip("展开均线和指标设置；再次点击收起。")
+        ma_button.setToolTip("展开均线、指标和K线显示设置；再次点击收起。")
         ma_button.toggled.connect(ma_panel.setVisible)
         self._header_menu_buttons["均线"] = ma_button
-        workspace_row.addWidget(ma_button, 0)
-        kline_display_button = QPushButton("显示 反转/日分隔")
-        kline_display_button.setCheckable(True)
-        kline_display_button.setToolTip("展开平均K线、K线反转和交易日分隔选项；再次点击收起。")
-        kline_display_button.toggled.connect(self._toggle_kline_display_panel)
-        self._header_menu_buttons["K线显示"] = kline_display_button
-        workspace_row.addWidget(kline_display_button, 0)
-        button_text = "交易标记"
-        menu = QMenu(header)
-        action = QWidgetAction(menu)
+        trade_marks_button = QPushButton("交易标记")
+        trade_marks_menu = QMenu(trade_marks_button)
+        action = QWidgetAction(trade_marks_menu)
         action.setDefaultWidget(self._history_trade_group)
-        menu.addAction(action)
-        menu.aboutToShow.connect(self._resize_history_trade_menu)
-        menu_button = QPushButton(button_text)
-        menu_button.setMenu(menu)
-        self._header_menu_buttons[button_text] = menu_button
-        workspace_row.addWidget(menu_button, 0)
-        workspace_row.addWidget(self._shape_settings_button, 0)
-        layout_menu = QMenu(header)
-        layout_action = QWidgetAction(layout_menu)
-        layout_action.setDefaultWidget(layout_shortcuts)
-        layout_menu.addAction(layout_action)
-        layout_menu_button = QPushButton("布局")
-        layout_menu_button.setMenu(layout_menu)
-        workspace_row.addWidget(layout_menu_button, 0)
-        workspace_row.addWidget(self._layout_context_panel, 1)
+        trade_marks_menu.addAction(action)
+        trade_marks_menu.aboutToShow.connect(self._resize_history_trade_menu)
+        trade_marks_button.setMenu(trade_marks_menu)
+        self._header_menu_buttons["交易标记"] = trade_marks_button
         self._chart_count_checkboxes = (
             self._secondary_chart_check,
             self._tertiary_chart_check,
@@ -10100,17 +10089,26 @@ class KlineAnalysisWindow(QMainWindow):
         for chart_check in self._chart_count_checkboxes:
             linkage_row.removeWidget(chart_check)
             chart_check.hide()
-        workspace_row.addStretch(1)
-        workspace_row.addWidget(self._trade_recommendation_button, 0)
         self._account_drawer_button = QPushButton("委托/持仓")
         self._account_drawer_button.setToolTip("打开下方委托和持仓面板")
         self._account_drawer_button.clicked.connect(self._toggle_account_drawer)
-        workspace_row.addWidget(self._account_drawer_button, 0)
-        workspace_row.addWidget(view_options_button, 0)
-        workspace_row.addWidget(load_btn, 0)
-        workspace_row.addWidget(self._local_history_backfill_button, 0)
-        workspace_row.addWidget(self._auto_refresh_btn, 0)
-        workspace_row.addWidget(self._chart_range_mode_btn, 0)
+
+        toolbar_groups = (
+            (self._toggle_left_panel_btn, ma_button, layout_menu_button),
+            (trade_marks_button, self._trade_recommendation_button, self._account_drawer_button),
+            (load_btn, self._auto_refresh_btn, data_options_button, self._local_history_backfill_button),
+        )
+        for index, buttons in enumerate(toolbar_groups):
+            if index:
+                divider = QFrame()
+                divider.setFrameShape(QFrame.Shape.VLine)
+                divider.setStyleSheet("color: #cbd5e1;")
+                divider.setFixedHeight(22)
+                workspace_row.addWidget(divider, 0, Qt.AlignmentFlag.AlignVCenter)
+            for button in buttons:
+                workspace_row.addWidget(button)
+        workspace_row.addWidget(self._layout_context_panel)
+        workspace_row.addStretch(1)
 
         self._layout_context_panel.setVisible(False)
         top_content = QWidget(header)
@@ -10157,16 +10155,6 @@ class KlineAnalysisWindow(QMainWindow):
         second_row.addWidget(context_panel)
         header_layout.addLayout(second_row)
         header_layout.addWidget(ma_panel)
-        kline_display_panel_row = QWidget(header)
-        self._kline_display_panel_row = kline_display_panel_row
-        kline_display_panel_layout = QHBoxLayout(kline_display_panel_row)
-        kline_display_panel_layout.setContentsMargins(4, 0, 4, 2)
-        kline_display_panel_layout.addWidget(kline_display_group, 0, Qt.AlignmentFlag.AlignLeft)
-        kline_display_panel_layout.addStretch(1)
-        self._kline_display_panel = kline_display_group
-        header_layout.addWidget(kline_display_panel_row)
-        kline_display_panel_row.hide()
-
         self._refresh_api_profiles()
         parent_layout.addWidget(header)
         # At startup the application font is already selected, but Qt may not
@@ -10861,11 +10849,14 @@ class KlineAnalysisWindow(QMainWindow):
         if self._atr10_check.isChecked() and self._advanced_indicators_enabled(self._active_chart_target):
             active_ma.append("ATR")
         target_names = {"primary": "主图", "secondary": "副图", "tertiary": "第三图", "quaternary": "第四图"}
-        self._header_menu_buttons["均线"].setText(f"均线·{target_names.get(self._active_chart_target, '主图')} " + ("/".join(active_ma) if active_ma else "关"))
-        displays = [label for label, widget in (("平均", self._secondary_average_kline_check),
-                    ("主均副普", self._primary_average_secondary_normal_check),
-                    ("反转", self._reverse_kline_check), ("日分隔", self._trading_day_separators_check)) if widget.isChecked()]
-        self._header_menu_buttons["K线显示"].setText("显示 " + ("/".join(displays) if displays else "普通"))
+        ma_button = self._header_menu_buttons["均线"]
+        ma_button.setText(f"指标与显示·{target_names.get(self._active_chart_target, '主图')}")
+        ma_summary = "/".join(active_ma) if active_ma else "关"
+        day_separator = "开" if self._trading_day_separators_check.isChecked() else "关"
+        ma_button.setToolTip(
+            f"均线：{ma_summary}；交易日分隔：{day_separator}\n"
+            "点击展开或收起指标和 K 线显示设置。"
+        )
         content = getattr(self, "_header_workspace_content", None)
         if content is not None:
             content.adjustSize()
