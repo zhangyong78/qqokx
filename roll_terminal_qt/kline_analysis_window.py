@@ -5952,8 +5952,12 @@ if QChartView is not None:
             max_volume = max(float(profile.get("max_row_volume", 0.0) or 0.0), 1e-12)
             value_low = float(profile["val"])
             value_high = float(profile["vah"])
-            down_color = QColor("#ec5a98")
-            up_color = QColor("#39c6d4")
+            # The previous translucent pastel fills nearly disappeared on both
+            # chart themes. Use saturated hues and stronger contrast, while
+            # keeping enough transparency to see candles beneath fixed VP.
+            down_color = QColor("#f43f78")
+            up_color = QColor("#06b6d4")
+            row_separator = QColor(15, 23, 42, 70)
             for row in rows:
                 row_low = float(row["low"])
                 row_high = float(row["high"])
@@ -5968,8 +5972,8 @@ if QChartView is not None:
                     continue
                 width = max_width * min(1.0, row_total / max_volume)
                 in_value_area = row_high > value_low and row_low < value_high
-                down_color.setAlpha(110 if in_value_area else 55)
-                up_color.setAlpha(110 if in_value_area else 55)
+                down_color.setAlpha(178 if in_value_area else 112)
+                up_color.setAlpha(178 if in_value_area else 112)
                 x = right_edge - width if mode == "visible" else left_edge
                 down_width = width * down_volume / row_total
                 up_width = max(0.0, width - down_width)
@@ -5977,22 +5981,30 @@ if QChartView is not None:
                     painter.fillRect(QRectF(x, top, down_width, height), down_color)
                 if up_width > 0:
                     painter.fillRect(QRectF(x + down_width, top, up_width, height), up_color)
+                # Fine separators keep adjacent bins readable as distinct
+                # levels without turning the profile into a heavy grid.
+                painter.setPen(QPen(row_separator, 0.55))
+                painter.drawLine(QPointF(x, top), QPointF(x + width, top))
 
             profile_left = left_edge if mode == "fixed" else right_edge - max_width
             profile_right = right_edge
-            painter.setPen(QPen(QColor(148, 163, 184, 150), 0.8, Qt.PenStyle.DashLine))
+            painter.setPen(QPen(QColor(100, 116, 139, 205), 1.0, Qt.PenStyle.DashLine))
             for boundary in (value_low, value_high):
                 y = self._y_for_value(boundary, plot_area)
                 painter.drawLine(QPointF(profile_left, y), QPointF(profile_right, y))
             poc_y = self._y_for_value(float(profile["poc"]), plot_area)
-            painter.setPen(QPen(QColor("#fbbf24"), 1.2, Qt.PenStyle.DashLine))
+            painter.setPen(QPen(QColor("#f59e0b"), 2.0, Qt.PenStyle.SolidLine))
             painter.drawLine(QPointF(float(plot_area.left()), poc_y), QPointF(float(plot_area.right()), poc_y))
+            label = f"{'VRVP' if mode == 'visible' else '固定VP'} POC {self._format_hover_value(float(profile['poc']))}"
+            label_x = max(float(plot_area.left()) + 4.0, profile_left + 3.0)
+            label_baseline = _clamp(poc_y - 4.0, float(plot_area.top()) + 13.0, float(plot_area.bottom()) - 4.0)
+            label_width = float(painter.fontMetrics().horizontalAdvance(label)) + 10.0
+            label_rect = QRectF(label_x - 3.0, label_baseline - 12.0, label_width, 16.0)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(15, 23, 42, 220))
+            painter.drawRoundedRect(label_rect, 3.0, 3.0)
             painter.setPen(QColor("#fbbf24"))
-            painter.drawText(
-                QPointF(max(float(plot_area.left()) + 4.0, profile_left + 3.0),
-                        _clamp(poc_y - 3.0, float(plot_area.top()) + 10.0, float(plot_area.bottom()) - 3.0)),
-                f"{'VRVP' if mode == 'visible' else '固定VP'} POC {self._format_hover_value(float(profile['poc']))}",
-            )
+            painter.drawText(QPointF(label_x + 2.0, label_baseline), label)
             if mode == "fixed":
                 painter.setPen(QPen(QColor(59, 130, 246, 130), 0.8, Qt.PenStyle.DotLine))
                 for index in (first, last):

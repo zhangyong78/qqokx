@@ -1,6 +1,8 @@
 package com.qqokx.rr;
 
 import android.app.Activity;
+import android.content.pm.ActivityInfo;
+import android.content.res.Configuration;
 import android.os.Build;
 import android.os.Bundle;
 import android.graphics.Color;
@@ -54,6 +56,7 @@ public final class MainActivity extends Activity {
     };
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
+        updateScreenOrientation(getResources().getConfiguration());
         Window w=getWindow();
         if(Build.VERSION.SDK_INT>=30) w.setDecorFitsSystemWindows(false);
         w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
@@ -105,6 +108,16 @@ public final class MainActivity extends Activity {
         });
         setContentView(root);root.requestApplyInsets();
         view.loadUrl("https://appassets.androidplatform.net/index.html");
+    }
+    @Override public void onConfigurationChanged(Configuration configuration) {
+        super.onConfigurationChanged(configuration);
+        updateScreenOrientation(configuration);
+    }
+    private void updateScreenOrientation(Configuration configuration) {
+        int shortSide = Math.min(configuration.screenWidthDp, configuration.screenHeightDp);
+        if (shortSide <= 0) return;
+        int orientation = shortSide < 600 ? ActivityInfo.SCREEN_ORIENTATION_PORTRAIT : ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED;
+        if (getRequestedOrientation() != orientation) setRequestedOrientation(orientation);
     }
     private void registerNetworkCallback(){
         if(Build.VERSION.SDK_INT<24)return;

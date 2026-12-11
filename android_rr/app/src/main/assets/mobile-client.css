@@ -203,6 +203,39 @@ dl {display:grid;grid-template-columns:auto 1fr;gap:7px;margin:12px 0;}dt {color
 .book-chart-pane #bookChartSlot .chart-wrap {height:clamp(240px,38dvh,500px);}
 #orderbookView.book-chart-maximized .book-chart-pane #bookChartSlot .chart-wrap {height:min(70dvh,850px);}
 #orderbookView.book-chart-maximized .trade-workspace,#orderbookView.book-chart-maximized .trade-account {display:none;}
+/* Use the wider viewport for charting while keeping the controls in reach. */
+@media (orientation: landscape) {
+  #mainChartSlot .chart-wrap {height:clamp(220px,62dvh,760px);}
+  .app.full #mainChartSlot .chart-wrap {height:auto;}
+  .book-chart-pane #bookChartSlot .chart-wrap {height:clamp(220px,49dvh,620px);}
+  #orderbookView.book-chart-maximized .book-chart-pane #bookChartSlot .chart-wrap {height:min(73dvh,850px);}
+}
+.app.full #orderbookView {
+  display:flex;flex-direction:column;max-width:none;height:100dvh;padding:5px;gap:0;
+}
+.app.full #orderbookView .book-chart-toolbar,
+.app.full #orderbookView .book-chart-pane > .section-top,
+.app.full #orderbookView .trade-workspace,
+.app.full #orderbookView .trade-account {display:none;}
+.app.full #orderbookView .book-chart-pane,
+.app.full #bookChartSlot {display:flex;flex-direction:column;flex:1;min-height:0;}
+.app.full #orderbookView .book-chart-pane #bookChartSlot .chart-wrap {height:auto;}
+@media (orientation: landscape) and (max-height: 600px) {
+  .chart-top {gap:4px;padding:3px 6px;}
+  .timeframes {min-width:0;overflow-x:auto;scrollbar-width:none;}
+  .timeframes button,#expandChart {flex:0 0 auto;padding:2px 6px;}
+  .chart-navigation {min-width:0;gap:4px;padding:3px 6px;}
+  .chart-zoom {flex:0 0 auto;}
+  .chart-zoom button,.chart-navigation > button {flex:0 0 auto;padding:2px 6px;margin-left:0;}
+  #historyStatus,#chartOrdersStatus {min-width:0;flex:0 1 auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+  .chart-foot {padding:5px 8px;}
+  .app.full .chart-navigation {position:relative;z-index:2;}
+  .app.full .chart-display-settings {position:static;}
+  .app.full .chart-display-settings[open] {flex:0 0 auto;}
+  .app.full .chart-display-options {
+    position:absolute;bottom:100%;inset-inline:6px;max-height:30dvh;overflow:auto;
+  }
+}
 .trade-header {grid-template-columns:minmax(0,1fr) minmax(100px,175px);gap:10px;padding:14px 16px;border-bottom:1px solid var(--line);background:var(--panel-soft);border-radius:inherit;}
 .trade-header label,.plain-ticket .fields label {min-width:0;color:var(--dim);}
 .trade-header #plainInstId {font-weight:700;}

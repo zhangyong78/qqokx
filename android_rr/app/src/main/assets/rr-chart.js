@@ -96,7 +96,7 @@
 
   function emitViewport() {
     if (!viewportCallback) return;
-    const state = { start: viewStart, end: Math.min(candles.length, viewStart + visibleCount), visible: Math.min(visibleCount, candles.length), total: candles.length, atLatest: viewStart + visibleCount >= candles.length };
+    const state = { start: viewStart, end: Math.min(candles.length, viewStart + visibleCount), visible: Math.min(visibleCount, candles.length), total: candles.length, atLatest: viewStart === Math.max(0, candles.length - visibleCount) };
     const key = `${state.start}:${state.end}:${state.visible}:${state.total}:${state.atLatest}`;
     if (key === lastViewportKey) return;
     lastViewportKey = key;
@@ -105,7 +105,8 @@
 
   function clampViewport() {
     visibleCount = Math.max(MIN_VISIBLE, Math.min(MAX_VISIBLE, visibleCount));
-    viewStart = Math.max(0, Math.min(Math.max(0, candles.length - visibleCount), viewStart));
+    const futureSlots = Math.max(1, Math.floor(visibleCount * .5));
+    viewStart = Math.max(0, Math.min(Math.max(0, candles.length - visibleCount + futureSlots), Math.round(viewStart)));
   }
 
   function zoomAt(factor, anchorRatio = 1) {
@@ -137,7 +138,7 @@
     const py = Math.max(bounds.plot.y, Math.min(bounds.plot.y + bounds.plot.h, (crosshairPoint.y - rect.top) * sy));
     const localIndex = Math.min(bounds.visibleCount - 1, Math.max(0, Math.floor((px - bounds.plot.x) / bounds.plot.w * bounds.visibleCount)));
     const candle = candles[bounds.viewStart + localIndex];
-    if (!candle) return;
+    if (!candle) { group.setAttribute('visibility', 'hidden'); return; }
     const displayValue = bounds.high - (py - bounds.plot.y) / bounds.plot.h * (bounds.high - bounds.low);
     const price = displayOptions.reverse && bounds.reverseAnchor > 0 ? bounds.reverseAnchor * bounds.reverseAnchor / displayValue : displayValue;
     const vertical = group.querySelector('[data-crosshair-v]'), horizontal = group.querySelector('[data-crosshair-h]');
@@ -232,9 +233,9 @@
     const pad = (high - low) * .07;
     low -= pad; high += pad;
     const y = value => plot.y + (high - displayPrice(value)) / (high - low) * plot.h;
-    const x = index => plot.x + (index + .5) / visibleCandles.length * plot.w;
+    const x = index => plot.x + (index + .5) / visibleCount * plot.w;
     bounds = { plot, low, high, y, width, height, reverseAnchor };
-    bounds.viewStart = viewStart; bounds.visibleCount = visibleCandles.length;
+    bounds.viewStart = viewStart; bounds.visibleCount = visibleCount;
 
     for (let i = 0; i <= 4; i++) {
       const axisPrice = high - (high - low) * i / 4;
@@ -250,7 +251,7 @@
       const open = Number(bar.open), close = Number(bar.close), highPrice = Number(bar.high), lowPrice = Number(bar.low);
       if (![open, close, highPrice, lowPrice].every(Number.isFinite)) continue;
       const cx = x(i);
-      const candleWidth = Math.max(2, Math.min(11, plot.w / visibleCandles.length * .62));
+      const candleWidth = Math.max(2, Math.min(11, plot.w / visibleCount * .62));
       const color = xzzbFormula ? (xzzbFormula.colors[viewStart + i] ? '#ff0000' : '#00ff00') : close >= open ? colors.up : colors.down;
       chart.appendChild(node('line', { x1: cx, y1: y(highPrice), x2: cx, y2: y(lowPrice), stroke: color, 'stroke-width': 1.2 }));
       const topBody = Math.min(y(open), y(close));
@@ -266,7 +267,7 @@
         const volume = volumeValues[i];
         if (!volume) continue;
         const bar = plottedCandles[i], color = Number(bar.close) >= Number(bar.open) ? colors.up : colors.down;
-        const cx = x(i), candleWidth = Math.max(2, Math.min(11, plot.w / visibleCandles.length * .62));
+        const cx = x(i), candleWidth = Math.max(2, Math.min(11, plot.w / visibleCount * .62));
         const barHeight = Math.max(1, volume / maxVolume * (volumePlot.h - 2));
         chart.appendChild(node('rect', { x:cx-candleWidth/2, y:volumePlot.y+volumePlot.h-barHeight, width:candleWidth, height:barHeight, fill:color, opacity:.58, 'data-volume-ts':visibleCandles[i].ts }));
       }
@@ -602,8 +603,10 @@
   function applyCandles(next) {
     if (!candles.length) viewStart = Math.max(0, next.length - visibleCount);
     else if (candles !== next) {
-      const wasAtLatest = viewStart + visibleCount >= candles.length;
-      if (wasAtLatest) viewStart = Math.max(0, next.length - visibleCount);
+      const latestStart = Math.max(0, candles.length - visibleCount);
+      const wasAtLatest = viewStart >= latestStart;
+      const futureOffset = Math.max(0, viewStart - latestStart);
+      if (wasAtLatest) viewStart = Math.max(0, next.length - visibleCount) + futureOffset;
       else {
         const anchorTs = candles[Math.min(candles.length - 1, viewStart + visibleCount - 1)]?.ts;
         if (anchorTs != null) {
