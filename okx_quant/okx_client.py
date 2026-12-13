@@ -851,6 +851,29 @@ class OkxRestClient:
         )
         return self._parse_candles_payload(payload)
 
+    def get_contract_taker_volume(
+        self, inst_id: str, period: str, *, limit: int = 100, end_ms: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return OKX contract taker buy/sell volume buckets (contract units)."""
+        params = {
+            "instId": inst_id.strip().upper(),
+            "period": period.strip(),
+            "unit": "1",
+            "limit": str(max(1, min(int(limit), 100))),
+        }
+        if end_ms is not None and int(end_ms) > 0:
+            params["end"] = str(int(end_ms))
+        payload = self._request(
+            "GET", "/api/v5/rubik/stat/taker-volume-contract", params=params, timeout_seconds=8.0,
+        )
+        rows: list[dict[str, Any]] = []
+        for item in payload.get("data", []):
+            try:
+                rows.append({"ts": int(item[0]), "sellVol": str(item[1]), "buyVol": str(item[2])})
+            except (IndexError, TypeError, ValueError):
+                continue
+        return rows
+
     def get_candles_history(
         self,
         inst_id: str,

@@ -5,6 +5,7 @@ from dataclasses import dataclass, field, replace
 from okx_quant.strategy_catalog import (
     STRATEGY_ADAPTIVE_EMA_RAIL_LONG_ID,
     STRATEGY_BTC_DAILY_4H_LONG_SHORT_ID,
+    STRATEGY_XZZB_BTC_4H_BACKTEST_ID,
     STRATEGY_BTC_EMA15_MA50_PULLBACK_LONG_ID,
     STRATEGY_BTC_EMA15_MA50_PULLBACK_SHORT_ID,
     STRATEGY_BTC_EMA55_SLOPE_SHORT_ID,
@@ -875,6 +876,39 @@ STRATEGY_UI_SCHEMAS: dict[str, StrategyUiSchema] = {
 }
 
 _TRIPLE_EMA_BASE_SCHEMA = STRATEGY_UI_SCHEMAS[STRATEGY_TRIPLE_EMA_ID]
+_xzzb_parameter_defaults = {
+    **_TRIPLE_EMA_BASE_SCHEMA.parameter_defaults,
+    _SCOPE_BACKTEST: {
+        **_TRIPLE_EMA_BASE_SCHEMA.parameter_defaults.get(_SCOPE_BACKTEST, {}),
+        "bar": "4H", "signal_mode": "both", "ema_type": "ema", "ema_period": 2,
+        "trend_ema_type": "ema", "trend_ema_period": 50, "atr_period": 30,
+        "atr_stop_multiplier": "1", "dynamic_two_r_break_even": True,
+        "dynamic_break_even_trigger_r": 3, "dynamic_fee_offset_enabled": False,
+        "dynamic_protection_rules": (
+            {"trigger_r": 3, "action": "break_even", "lock_r": None, "trail_mode": "none", "trail_every_r": None, "trail_add_r": None},
+            {"trigger_r": 5, "action": "lock_profit", "lock_r": 2, "trail_mode": "step", "trail_every_r": 2, "trail_add_r": 2},
+        ),
+        "take_profit_mode": "dynamic",
+    },
+}
+_xzzb_extra_defaults = {
+    **_TRIPLE_EMA_BASE_SCHEMA.extra_defaults,
+    _SCOPE_BACKTEST: {
+        **_TRIPLE_EMA_BASE_SCHEMA.extra_defaults.get(_SCOPE_BACKTEST, {}),
+        "risk_amount": "100", "sizing_mode": "fixed_risk", "take_profit_mode": "dynamic",
+        "dynamic_two_r_break_even": False, "dynamic_break_even_trigger_r": 3,
+        "dynamic_fee_offset_enabled": False, "dynamic_first_lock_r": 2, "dynamic_trailing_step_r": 2,
+        "dynamic_protection_rules": (
+            {"trigger_r": 3, "action": "break_even", "lock_r": None, "trail_mode": "none", "trail_every_r": None, "trail_add_r": None},
+            {"trigger_r": 5, "action": "lock_profit", "lock_r": 2, "trail_mode": "step", "trail_every_r": 2, "trail_add_r": 2},
+        ),
+    },
+}
+STRATEGY_UI_SCHEMAS[STRATEGY_XZZB_BTC_4H_BACKTEST_ID] = replace(
+    _TRIPLE_EMA_BASE_SCHEMA, strategy_id=STRATEGY_XZZB_BTC_4H_BACKTEST_ID,
+    parameter_defaults=_xzzb_parameter_defaults, extra_defaults=_xzzb_extra_defaults,
+    supports_dynamic_take_profit=True,
+)
 for _strategy_id in (STRATEGY_TRIPLE_EMA_LONG_ID, STRATEGY_TRIPLE_EMA_SHORT_ID):
     STRATEGY_UI_SCHEMAS[_strategy_id] = replace(
         _TRIPLE_EMA_BASE_SCHEMA,

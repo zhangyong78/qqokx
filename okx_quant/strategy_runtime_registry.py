@@ -6,6 +6,7 @@ from typing import Literal
 from okx_quant.strategy_catalog import (
     STRATEGY_ADAPTIVE_EMA_RAIL_LONG_ID,
     STRATEGY_BTC_DAILY_4H_LONG_SHORT_ID,
+    STRATEGY_XZZB_BTC_4H_BACKTEST_ID,
     STRATEGY_BTC_EMA15_MA50_PULLBACK_LONG_ID,
     STRATEGY_BTC_EMA15_MA50_PULLBACK_SHORT_ID,
     STRATEGY_BTC_EMA55_SLOPE_SHORT_ID,
@@ -36,6 +37,7 @@ StrategyRuntimeFamily = Literal[
     "ema15_ma50_pullback_dual",
     "ema5_ema8",
     "triple_ema",
+    "xzzb_flip",
 ]
 
 
@@ -136,6 +138,11 @@ _TRIPLE_EMA_PROFILE = StrategyRuntimeProfile(
     signal_only_handler="_run_triple_ema_signal_only",
     local_trade_handler="_run_triple_ema_local_strategy",
 )
+_XZZB_BACKTEST_PROFILE = StrategyRuntimeProfile(
+    family="xzzb_flip",
+    signal_only_handler="",
+    local_trade_handler="",
+)
 
 
 def get_strategy_runtime_profile(strategy_id: str) -> StrategyRuntimeProfile:
@@ -165,6 +172,8 @@ def get_strategy_runtime_profile(strategy_id: str) -> StrategyRuntimeProfile:
         return _ADAPTIVE_EMA_RAIL_PROFILE
     if is_triple_ema_strategy(strategy_id):
         return _TRIPLE_EMA_PROFILE
+    if strategy_id == STRATEGY_XZZB_BTC_4H_BACKTEST_ID:
+        return _XZZB_BACKTEST_PROFILE
     raise KeyError(f"unknown strategy runtime profile: {strategy_id}")
 
 

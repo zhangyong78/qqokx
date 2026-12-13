@@ -69,6 +69,7 @@ from okx_quant.strategy_runtime_registry import (
 from okx_quant.strategy_ui_schema import build_strategy_widget_visibility
 from okx_quant.strategy_catalog import (
     STRATEGY_BTC_DAILY_4H_LONG_SHORT_ID,
+    STRATEGY_XZZB_BTC_4H_BACKTEST_ID,
     STRATEGY_BTC_EMA15_MA50_PULLBACK_LONG_ID,
     STRATEGY_BTC_EMA15_MA50_PULLBACK_SHORT_ID,
     STRATEGY_BTC_EMA55_SLOPE_SHORT_ID,
@@ -767,6 +768,8 @@ def build_dynamic_entry_batch_configs(
 
 
 def _backtest_strategy_family(strategy_id: str) -> str:
+    if strategy_id == STRATEGY_XZZB_BTC_4H_BACKTEST_ID:
+        return "xzzb_flip"
     if is_adaptive_ema_rail_strategy(strategy_id):
         return "adaptive_ema_rail"
     return get_strategy_runtime_profile(strategy_id).family
@@ -1339,6 +1342,10 @@ def _run_backtest_with_loaded_data(
             maker_fee_rate=maker_fee_rate,
             taker_fee_rate=taker_fee_rate,
             mtf_filter_bias=mtf_filter_bias,
+        )
+    elif family == "xzzb_flip":
+        trades, terminal_open_position = _run_xzzb_flip_backtest(
+            candles, instrument, config, maker_fee_rate=maker_fee_rate, taker_fee_rate=taker_fee_rate
         )
     elif family == "dynamic_order":
         trades, terminal_open_position = _run_dynamic_backtest(
@@ -2074,7 +2081,9 @@ def _required_mtf_filter_preload_candles(config: StrategyConfig) -> int:
 
 def _required_backtest_preload_candles(config: StrategyConfig) -> int:
     family = _backtest_strategy_family(config.strategy_id)
-    if strategy_is_cross_family(config.strategy_id):
+    if family == "xzzb_flip":
+        minimum = max(250, config.atr_period) + 1
+    elif strategy_is_cross_family(config.strategy_id):
         minimum = max(
             config.resolved_entry_reference_ema_period() + 2,
             config.atr_period + 2,
@@ -4311,6 +4320,83 @@ def _build_adaptive_rail_backtest_stats(
         rail_broken_exit_pct=rail_broken_exit_pct,
         dominant_period_frequencies=frequencies,
     )
+
+
+def _run_xzzb_flip_backtest(
+    candles: list[Candle], instrument: Instrument, config: StrategyConfig, *,
+    maker_fee_rate: Decimal = Decimal("0"), taker_fee_rate: Decimal = Decimal("0"),
+) -> tuple[list[BacktestTrade], BacktestOpenPosition | None]:
+    minimum = max(int(config.atr_period), 250, 50, 30) + 1
+    if len(candles) < minimum + 1:
+        raise RuntimeError(f"已收盘K线不足，XZZB至少需要{minimum + 1}根。")
+    closes = [c.close for c in candles]
+    a1: list[Decimal | None] = []
+    b1: list[Decimal | None] = []
+    for i, candle in enumerate(candles):
+        window = candles[max(0, i - 29):i + 1]
+        high, low = max(c.high for c in window), min(c.low for c in window)
+        span = high - low
+        a1.append(((candle.close - low) / span * Decimal("10000")) if span else None)
+        b1.append(((high - candle.close) / span * Decimal("10000")) if span else None)
+    a = moving_average([v or Decimal("0") for v in a1], 2, "ema")
+    b = moving_average([v or Decimal("0") for v in b1], 250, "ema")
+    ema50 = moving_average(closes, 50, "ema")
+    atr_values = atr(candles, int(config.atr_period))
+    colors: list[str | None] = []
+    for i, candle in enumerate(candles):
+        if a[i] is None or b[i] is None or ema50[i] is None:
+            colors.append(None)
+        else:
+            colors.append("green" if a[i] < b[i] or candle.close < ema50[i] else "red")
+    start = max(minimum, _backtest_trade_start_index(minimum))
+    trades: list[BacktestTrade] = []
+    position: _OpenPosition | None = None
+    sequence = 0
+    for i in range(start, len(candles)):
+        candle = candles[i]
+        color = colors[i - 1] if i > 0 else None
+        desired = "long" if color == "red" else "short" if color == "green" else None
+        closed_this_bar = False
+        if position is not None:
+            if desired is not None and desired != position.signal:
+                trades.append(_btc_ema15_ma50_close_at_open(position, candle, i, exit_reason="xzzb_color_reverse", exit_fee_rate=taker_fee_rate, exit_fee_type="taker"))
+                position = None
+            else:
+                closed = _try_close_position(position, candle, i, exit_fee_rate=taker_fee_rate, exit_fee_type="taker")
+                if closed is not None:
+                    trades.append(closed)
+                    position = None
+                    closed_this_bar = True
+        if position is not None or closed_this_bar or desired is None or i >= len(candles) - 1:
+            continue
+        atr_value = atr_values[i - 1] if i - 1 < len(atr_values) else None
+        if atr_value is None or atr_value <= 0:
+            continue
+        entry_raw = snap_to_increment(candle.open, instrument.tick_size, "nearest")
+        distance = atr_value * config.atr_stop_multiplier
+        stop = snap_to_increment(entry_raw - distance if desired == "long" else entry_raw + distance, instrument.tick_size, "down" if desired == "long" else "up")
+        if (desired == "long" and stop >= entry_raw) or (desired == "short" and stop <= entry_raw):
+            continue
+        resolved = _resolve_backtest_config(config, trades)
+        size = _determine_backtest_order_size(instrument=instrument, config=resolved, entry_price=entry_raw, stop_loss=stop, risk_price_compatible=True)
+        sequence += 1
+        position = _create_open_position(
+            instrument=instrument, signal=desired, entry_index=i, entry_ts=candle.ts, entry_price_raw=entry_raw,
+            stop_loss=stop, take_profit=entry_raw, atr_value=atr_value, size=size,
+            entry_fee_rate=maker_fee_rate, exit_fee_rate=taker_fee_rate, entry_fee_type="maker",
+            entry_slippage_rate=config.resolved_backtest_entry_slippage_rate(), exit_slippage_rate=config.resolved_backtest_exit_slippage_rate(),
+            funding_rate=config.backtest_funding_rate, entry_sequence=sequence, dynamic_take_profit_enabled=True,
+            take_profit_enabled=False, dynamic_exit_fee_rate=taker_fee_rate, dynamic_two_r_break_even=False,
+            dynamic_break_even_trigger_r=3, dynamic_first_lock_r=2, dynamic_trailing_step_r=2,
+            dynamic_fee_offset_enabled=False, dynamic_protection_rules=_dynamic_protection_rules(resolved),
+            next_dynamic_trigger_r=3, apply_entry_slippage=True,
+            metadata={"xzzb_color": color, "atr_period": config.atr_period, "risk_amount": str(config.risk_amount or 0)},
+        )
+        same_bar_exit = _try_close_position_same_candle_after_fill(position, candle, i, exit_fee_rate=taker_fee_rate, exit_fee_type="taker")
+        if same_bar_exit is not None:
+            trades.append(same_bar_exit)
+            position = None
+    return trades, _build_terminal_open_position(position, candles) if position is not None else None
 
 
 def _run_dynamic_backtest(

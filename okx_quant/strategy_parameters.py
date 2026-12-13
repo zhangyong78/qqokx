@@ -6,6 +6,7 @@ from typing import Literal
 from okx_quant.strategy_catalog import (
     STRATEGY_ADAPTIVE_EMA_RAIL_LONG_ID,
     STRATEGY_BTC_DAILY_4H_LONG_SHORT_ID,
+    STRATEGY_XZZB_BTC_4H_BACKTEST_ID,
     STRATEGY_BTC_EMA15_MA50_PULLBACK_LONG_ID,
     STRATEGY_BTC_EMA15_MA50_PULLBACK_SHORT_ID,
     STRATEGY_BTC_EMA55_SLOPE_SHORT_ID,
@@ -666,6 +667,12 @@ STRATEGY_PARAMETER_PROFILES: dict[str, StrategyParameterProfile] = {
 }
 
 _TRIPLE_EMA_BASE_PROFILE = STRATEGY_PARAMETER_PROFILES[STRATEGY_TRIPLE_EMA_ID]
+STRATEGY_PARAMETER_PROFILES[STRATEGY_XZZB_BTC_4H_BACKTEST_ID] = replace(
+    _TRIPLE_EMA_BASE_PROFILE,
+    strategy_id=STRATEGY_XZZB_BTC_4H_BACKTEST_ID,
+    fixed_values={"bar": "4H", "signal_mode": "both", "ema_type": "ema", "ema_period": 2,
+                  "trend_ema_type": "ema", "trend_ema_period": 50},
+)
 for _strategy_id, _signal_mode in (
     (STRATEGY_TRIPLE_EMA_LONG_ID, "long_only"),
     (STRATEGY_TRIPLE_EMA_SHORT_ID, "short_only"),

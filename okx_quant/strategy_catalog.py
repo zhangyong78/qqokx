@@ -19,6 +19,7 @@ STRATEGY_BODY_RETEST_SHORT_ID = "body_retest_short"
 STRATEGY_BTC_EMA15_MA50_PULLBACK_LONG_ID = "btc_ema15_ma50_pullback_long"
 STRATEGY_BTC_EMA15_MA50_PULLBACK_SHORT_ID = "btc_ema15_ma50_pullback_short"
 STRATEGY_BTC_DAILY_4H_LONG_SHORT_ID = "btc_daily_4h_long_short"
+STRATEGY_XZZB_BTC_4H_BACKTEST_ID = "xzzb_btc_4h_backtest"
 # 旧的双向三均线 ID 仅用于兼容已有配置；新配置使用下面两个独立方向策略。
 STRATEGY_TRIPLE_EMA_ID = "triple_ema_trend"
 STRATEGY_TRIPLE_EMA_LONG_ID = "triple_ema_trend_long"
@@ -452,6 +453,19 @@ ALL_STRATEGY_DEFINITIONS: tuple[StrategyDefinition, ...] = (
         ),
         default_signal_label="双向",
         allowed_signal_labels=("双向", "只做多", "只做空"),
+        supports_trade=False,
+        supports_signal_only=False,
+        supports_backtest=True,
+        supports_batch_observe=False,
+    ),
+    StrategyDefinition(
+        strategy_id=STRATEGY_XZZB_BTC_4H_BACKTEST_ID,
+        name="XZZB颜色反转（BTC 4H回测）",
+        summary="仅供回测的XZZB红绿翻转双向策略。",
+        rule_description="XZZB颜色按A=EMA2((C-LL30)/(HH30-LL30)*10000)、B=EMA250((HH30-C)/(HH30-LL30)*10000)、EMA50(close)计算；A<B或收盘低于EMA50为绿，否则为红。颜色确认后下一根开盘入场/反手。止损触发K线不重新入场，下一根按该K线颜色信号处理。",
+        parameter_hint="默认BTC-USDT-SWAP 4H、ATR30、1×ATR初始止损、固定风险100U；3R保本、5R锁2R，之后每2R推进2R。",
+        default_signal_label="双向",
+        allowed_signal_labels=("双向",),
         supports_trade=False,
         supports_signal_only=False,
         supports_backtest=True,

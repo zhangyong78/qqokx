@@ -19,8 +19,8 @@ from statistics import median
 from typing import Any, Callable
 from uuid import uuid4
 
-from PySide6.QtCore import QDateTime, QMargins, QObject, QPointF, QRectF, QSettings, QTimer, Qt, QThread, Signal, Slot
-from PySide6.QtGui import QAction, QColor, QGuiApplication, QPainter, QPen, QPolygonF
+from PySide6.QtCore import QDateTime, QMargins, QObject, QPointF, QRect, QRectF, QSettings, QTimer, Qt, QThread, Signal, Slot
+from PySide6.QtGui import QAction, QColor, QGuiApplication, QPainter, QPainterPath, QPen, QPolygonF
 try:
     from PySide6.QtCharts import QCandlestickSeries, QCandlestickSet, QChart, QChartView, QDateTimeAxis, QLineSeries, QValueAxis
 except Exception:  # pragma: no cover - fallback for environments without QtCharts
@@ -77,6 +77,7 @@ from okx_quant.analysis.box_detector import BoxDetectionConfig, detect_boxes
 from okx_quant.strategy_live_chart import build_auto_channel_live_chart_snapshot
 from okx_quant.deribit_client import DeribitRestClient, DeribitVolatilityCandle
 from okx_quant.models import Candle, EmailNotificationConfig
+from roll_terminal_qt.orderflow_indicators import build_anchored_vwap, build_cvd_bars, cvd_segment_starts
 from okx_quant.notifications import EmailNotifier
 from okx_quant.trade_notifications import (
     TradeNotificationQueue, merged_recipients, normalize_plan_notification_events,
@@ -4266,11 +4267,13 @@ def _reverse_kline_chart_payload(payload: KlineChartPayload) -> KlineChartPayloa
 if QChartView is not None:
     class InteractiveKlineChartView(QChartView):
         chartPointClicked = Signal(float, float)
+        anchorPointClicked = Signal(float, float)
         chartDoubleClicked = Signal(float, float)
         hoverTimeChanged = Signal(object)
         xRangeChanged = Signal(float, float)
         chartActivated = Signal()
         drawToolCancelled = Signal()
+        anchorSelectionCancelled = Signal()
         chartPointerPressed = Signal(float, float)
         chartPointerMoved = Signal(float, float)
         chartPointerReleased = Signal(float, float)
@@ -4317,6 +4320,16 @@ if QChartView is not None:
             self._volume_profile_selection_start: int | None = None
             self._volume_profile_selection_current: int | None = None
             self._volume_profile_cache: dict[tuple[Any, ...], dict[str, Any] | None] = {}
+            self._orderflow_raw_candles: list[Candle] = []
+            self._avwap_anchor_ms: int | None = None
+            self._avwap_visible = False
+            self._avwap_show_name = True
+            self._avwap_show_value = True
+            self._avwap_show_reference_line = True
+            self._avwap_show_fill = True
+            self._avwap_values_by_time: dict[int, tuple[float, float]] = {}
+            self._avwap_anchor_index: int | None = None
+            self._avwap_anchor_selection_enabled = False
             self._workspace_rr_items: list[dict[str, object]] = []
             self._signal_markers: list[dict[str, Any]] = []
             self._history_trade_markers: list[dict[str, Any]] = []
@@ -4404,6 +4417,53 @@ if QChartView is not None:
                     draw_mode_enabled=self._draw_mode_enabled,
                 ))
             self.viewport().update()
+
+        def set_anchored_vwap_state(
+            self, *, anchor_ms: int | None, visible: bool, show_name: bool, show_value: bool,
+            show_reference_line: bool,
+            show_fill: bool = True,
+        ) -> None:
+            self._avwap_anchor_ms = int(anchor_ms) if anchor_ms else None
+            self._avwap_visible = bool(visible)
+            self._avwap_show_name = bool(show_name)
+            self._avwap_show_value = bool(show_value)
+            self._avwap_show_reference_line = bool(show_reference_line)
+            self._avwap_show_fill = bool(show_fill)
+            self._rebuild_anchored_vwap()
+            self.viewport().update()
+
+        def _rebuild_anchored_vwap(self) -> None:
+            self._avwap_values_by_time = {}
+            self._avwap_anchor_index = None
+            if not self._avwap_visible or self._avwap_anchor_ms is None:
+                return
+            try:
+                step_ms = bar_step_ms(self._period)
+            except ValueError:
+                return
+            if self._orderflow_raw_candles:
+                rows = [
+                    {"time": _to_ms_seconds(item.ts), "high": float(item.high), "low": float(item.low),
+                     "close": float(item.close), "volume": float(item.volume)}
+                    for item in self._orderflow_raw_candles
+                    if isinstance(item, Candle)
+                ]
+            else:
+                rows = self._candles
+            values = build_anchored_vwap(rows, self._avwap_anchor_ms, step_ms=step_ms)
+            self._avwap_values_by_time = {
+                int(item["time"]): (value, float(item["close"]))
+                for item, value in zip(rows, values) if value is not None
+            }
+            for index, candle in enumerate(self._candles):
+                start_ms = int(candle["time"]) * 1000
+                if start_ms <= self._avwap_anchor_ms < start_ms + step_ms:
+                    self._avwap_anchor_index = index
+                    break
+
+        def set_avwap_anchor_selection_enabled(self, enabled: bool) -> None:
+            self._avwap_anchor_selection_enabled = bool(enabled)
+            self.viewport().setCursor(Qt.CursorShape.CrossCursor if enabled else Qt.CursorShape.ArrowCursor)
 
         def set_interaction_locked(self, locked: bool) -> None:
             self._interaction_locked = bool(locked)
@@ -4595,15 +4655,28 @@ if QChartView is not None:
             hovered_workspace_line_index: int = -1,
             hovered_workspace_drag_mode: str | None = None,
             latest_price: float | None = None,
+            raw_candles: list[Candle] | None = None,
+            avwap_anchor_ms: int | None = None,
+            avwap_visible: bool = False,
+            avwap_show_name: bool = True,
+            avwap_show_value: bool = True,
+            avwap_show_reference_line: bool = True,
+            avwap_show_fill: bool = True,
             restore_state: dict[str, float | bool] | None = None,
         ) -> None:
             self._axis_x = axis_x
             self._axis_y = axis_y
             self._candles = list(candles)
+            self._period = period.strip() or "15m"
+            self._orderflow_raw_candles = raw_candles or []
+            self.set_anchored_vwap_state(
+                anchor_ms=avwap_anchor_ms, visible=avwap_visible, show_name=avwap_show_name,
+                show_value=avwap_show_value, show_reference_line=avwap_show_reference_line,
+                show_fill=avwap_show_fill,
+            )
             self._volume_profile_cache.clear()
             self._overlay_values = [list(item) for item in overlay_values]
             self._display_times_ms = list(display_times_ms)
-            self._period = period.strip() or "15m"
             self._trading_day_spans = _build_trading_day_spans(self._candles, self._period)
             if self._period.strip().upper() == "1H" and restore_state is None:
                 self._right_padding_bars = _one_hour_right_padding_bars(len(candles))
@@ -4867,6 +4940,10 @@ if QChartView is not None:
 
         def mousePressEvent(self, event) -> None:  # noqa: ANN001
             if event.button() == Qt.MouseButton.RightButton:
+                if self._avwap_anchor_selection_enabled:
+                    self._avwap_anchor_selection_enabled = False
+                    self.anchorSelectionCancelled.emit()
+                    self.viewport().setCursor(Qt.CursorShape.ArrowCursor)
                 self.drawToolCancelled.emit()
                 super().mousePressEvent(event)
                 return
@@ -4879,6 +4956,14 @@ if QChartView is not None:
             plot_area = self.chart().plotArea()
             if event.button() == Qt.MouseButton.LeftButton and plot_area.contains(event.position()):
                 self.chartActivated.emit()
+                if self._avwap_anchor_selection_enabled:
+                    if self._display_times_ms and not self._is_right_padding_position(float(event.position().x()), plot_area):
+                        point = self.chart().mapToValue(event.position())
+                        half_bar_ms = max(1, self._display_step_ms) / 2.0
+                        if float(point.x()) >= self._display_times_ms[0] - half_bar_ms:
+                            self.anchorPointClicked.emit(float(point.x()), float(point.y()))
+                    event.accept()
+                    return
                 if self._volume_profile_selection_enabled and self._candles and not self._interaction_locked:
                     point = self.chart().mapToValue(event.position())
                     candle_index = self.nearest_candle_index_for_x_value(float(point.x()))
@@ -5121,6 +5206,7 @@ if QChartView is not None:
                 painter = QPainter(self.viewport())
                 painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
                 self._draw_volume_profiles(painter, plot_area)
+                self._draw_anchored_vwap(painter, plot_area)
                 self._draw_latest_price_indicator(painter, plot_area)
                 self._draw_account_order_position_lines(painter, plot_area)
                 self._draw_visible_extrema(painter, plot_area)
@@ -5179,6 +5265,7 @@ if QChartView is not None:
                     self._draw_chart_header(painter, plot_area, self._candles[-1], len(self._candles) - 1)
                     painter.end()
                     self._hide_hover_overlays()
+
                     return
                 candle, hover_index, hover_value, hover_y = hover_context
                 self._draw_chart_header(painter, plot_area, candle, hover_index)
@@ -5230,6 +5317,115 @@ if QChartView is not None:
                 )
             except Exception:
                 self._hide_hover_overlays()
+
+        def _draw_anchored_vwap(self, painter: QPainter, plot_area: QRectF) -> None:
+            if not self._avwap_visible:
+                return
+            if self._avwap_anchor_ms is None:
+                self._draw_orderflow_badge(
+                    painter, plot_area, "AVWAP：点击“选锚点”后选择一根 K 线",
+                    QColor(self._chart_theme["text"]), right_aligned=True,
+                )
+                return
+            by_time = self._avwap_values_by_time
+            if not by_time:
+                self._draw_orderflow_badge(
+                    painter, plot_area, "AVWAP：当前历史范围内暂无锚定均价",
+                    QColor(self._chart_theme["text"]), right_aligned=True,
+                )
+                return
+            painter.save()
+            painter.setClipRect(plot_area)
+            points: list[tuple[float, float, float, float, float] | None] = []
+            visible_first, visible_last = self._visible_index_range()
+            first_index = max(0, visible_first - 1)
+            last_index = min(len(self._candles) - 1, visible_last + 1)
+            for index in range(first_index, last_index + 1):
+                candle = self._candles[index]
+                candle_time = int(candle.get("time", 0) or 0)
+                row = by_time.get(candle_time)
+                if row is None:
+                    points.append(None)
+                    continue
+                value, raw_close = row
+                points.append((
+                    self._x_for_index(index, plot_area),
+                    self._y_for_value(float(value), plot_area),
+                    self._y_for_value(float(raw_close), plot_area),
+                    float(value),
+                    float(raw_close),
+                ))
+            fills = _orderflow_fill_colors(self._chart_theme)
+            line_path = QPainterPath()
+            previous: tuple[float, float, float, float, float] | None = None
+            last_visible: tuple[float, float, float, float, float] | None = None
+            for index, point in enumerate(points, start=first_index):
+                if point is None:
+                    previous = None
+                    continue
+                x, y_vwap, y_close, value, raw_close = point
+                if previous is None:
+                    line_path.moveTo(x, y_vwap)
+                else:
+                    if self._avwap_show_fill:
+                        _draw_orderflow_fill(
+                            painter, (previous[0], previous[2], previous[1]),
+                            (x, y_close, y_vwap), (previous[4] - previous[3], raw_close - value), fills,
+                        )
+                    line_path.lineTo(x, y_vwap)
+                if visible_first <= index <= visible_last:
+                    last_visible = point
+                previous = point
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            line_color = QColor(self._chart_theme["note"])
+            painter.setPen(QPen(line_color, 2.2))
+            painter.drawPath(line_path)
+            anchor_index = self._avwap_anchor_index
+            if anchor_index is not None and visible_first <= anchor_index <= visible_last:
+                anchor_x = self._x_for_index(anchor_index, plot_area)
+                anchor_color = QColor(line_color)
+                anchor_color.setAlpha(145)
+                anchor_pen = QPen(anchor_color, 1.0, Qt.PenStyle.DotLine)
+                painter.setPen(anchor_pen)
+                painter.drawLine(QPointF(anchor_x, plot_area.top()), QPointF(anchor_x, plot_area.bottom()))
+            if last_visible is not None:
+                _, value_y, _, value, _ = last_visible
+                if self._avwap_show_reference_line:
+                    ref_color = QColor(line_color)
+                    ref_color.setAlpha(110)
+                    painter.setPen(QPen(ref_color, 1.0, Qt.PenStyle.DashLine))
+                    painter.drawLine(QPointF(plot_area.left(), value_y), QPointF(plot_area.right(), value_y))
+                if self._avwap_show_name:
+                    self._draw_orderflow_badge(
+                        painter, plot_area,
+                        f"AVWAP · {_format_chart_time(self._avwap_anchor_ms // 1000)}",
+                        line_color, right_aligned=True,
+                    )
+            painter.restore()
+            if last_visible is not None and self._avwap_show_value:
+                _, value_y, _, value, _ = last_visible
+                _draw_orderflow_axis_value(
+                    painter, self.viewport().rect(), plot_area, value_y,
+                    self._format_hover_value(value), self._chart_theme,
+                )
+
+        def _draw_orderflow_badge(
+            self, painter: QPainter, plot_area: QRectF, text: str, foreground: QColor, *, right_aligned: bool = False,
+        ) -> None:
+            painter.save()
+            metrics = painter.fontMetrics()
+            text = metrics.elidedText(text, Qt.TextElideMode.ElideRight, max(1, int(plot_area.width()) - 26))
+            width = float(metrics.horizontalAdvance(text)) + 12.0
+            x = max(float(plot_area.left()) + 4.0, float(plot_area.right()) - width - 8.0) if right_aligned else float(plot_area.left()) + 8.0
+            rect = QRectF(x, float(plot_area.top()) + 24.0, width, 20.0)
+            painter.setPen(Qt.PenStyle.NoPen)
+            background = QColor(self._chart_theme["background"])
+            background.setAlpha(230)
+            painter.setBrush(background)
+            painter.drawRoundedRect(rect, 4.0, 4.0)
+            painter.setPen(foreground)
+            painter.drawText(QPointF(rect.left() + 6.0, rect.bottom() - 5.0), text)
+            painter.restore()
 
         def _draw_account_order_position_lines(self, painter: QPainter, plot_area: QRectF) -> None:
             if not self._account_order_position_lines or self._axis_y is None:
@@ -7470,6 +7666,210 @@ else:
     InteractiveKlineChartView = None  # type: ignore[assignment]
 
 
+def _orderflow_fill_colors(theme: dict[str, str]) -> tuple[QColor, QColor]:
+    above = QColor(theme["up"])
+    below = QColor(theme["down"])
+    above.setAlpha(52)
+    below.setAlpha(52)
+    return above, below
+
+
+def _draw_orderflow_fill(
+    painter: QPainter,
+    left: tuple[float, float, float],
+    right: tuple[float, float, float],
+    differences: tuple[float, float],
+    fills: tuple[QColor, QColor],
+) -> None:
+    left_x, left_value_y, left_reference_y = left
+    right_x, right_value_y, right_reference_y = right
+    left_difference, right_difference = differences
+    left_value = QPointF(left_x, left_value_y)
+    left_reference = QPointF(left_x, left_reference_y)
+    right_value = QPointF(right_x, right_value_y)
+    right_reference = QPointF(right_x, right_reference_y)
+    painter.setPen(Qt.PenStyle.NoPen)
+    if left_difference * right_difference < 0:
+        fraction = left_difference / (left_difference - right_difference)
+        crossing = QPointF(
+            left_x + (right_x - left_x) * fraction,
+            left_value_y + (right_value_y - left_value_y) * fraction,
+        )
+        painter.setBrush(fills[left_difference < 0])
+        painter.drawPolygon(QPolygonF([left_value, crossing, left_reference]))
+        painter.setBrush(fills[right_difference < 0])
+        painter.drawPolygon(QPolygonF([crossing, right_value, right_reference]))
+    else:
+        painter.setBrush(fills[left_difference + right_difference < 0])
+        painter.drawPolygon(QPolygonF([left_value, right_value, right_reference, left_reference]))
+
+
+def _draw_orderflow_axis_value(
+    painter: QPainter, bounds: QRect, plot: QRectF, y: float, text: str, theme: dict[str, str],
+) -> None:
+    metrics = painter.fontMetrics()
+    width = metrics.horizontalAdvance(text) + 12.0
+    height = metrics.height() + 4.0
+    x = min(float(plot.right()) + 3.0, float(bounds.right()) - width - 2.0)
+    top = _clamp(y - height / 2.0, float(plot.top()), max(float(plot.top()), float(plot.bottom()) - height))
+    rect = QRectF(x, top, width, height)
+    painter.save()
+    painter.setBrush(QColor(theme["frame"]))
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.drawRoundedRect(rect, 4.0, 4.0)
+    painter.setPen(QColor(theme["foreground"]))
+    painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, text)
+    painter.restore()
+
+
+class CvdChartStrip(QWidget):
+    """A compact lower pane aligned to the primary native chart's time axis."""
+
+    def __init__(self, chart_view: Any, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._chart_view = chart_view
+        self._times_ms: list[int] = []
+        self._cvd: list[float | None] = []
+        self._ema: list[float | None] = []
+        self._segment_starts: set[int] = set()
+        self._status = "等待真实主动买卖量数据"
+        self._theme = _KLINE_CHART_THEMES["original"]
+        self._show_fill = True
+        self._show_name = True
+        self._show_value = True
+        self._show_reference_line = False
+        self.setFixedHeight(106)
+        chart_view.chart().plotAreaChanged.connect(self.update)
+        chart_view.xRangeChanged.connect(self.update)
+
+    def set_style(
+        self, *, show_fill: bool, show_name: bool, show_value: bool, show_reference_line: bool,
+    ) -> None:
+        self._show_fill = show_fill
+        self._show_name = show_name
+        self._show_value = show_value
+        self._show_reference_line = show_reference_line
+        self.update()
+
+    def set_data(
+        self, *, times_ms: list[int], cvd: list[float | None], ema: list[float | None],
+        status: str, theme: dict[str, str],
+        segment_starts: set[int] | None = None,
+    ) -> None:
+        self._times_ms = list(times_ms)
+        self._cvd = list(cvd)
+        self._ema = list(ema)
+        self._segment_starts = segment_starts or set()
+        self._status = status
+        self._theme = dict(theme)
+        self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: ANN001
+        del event
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.fillRect(self.rect(), QColor(self._theme["background"]))
+        view = self._chart_view
+        if view is None or not self._times_ms or len(self._times_ms) != len(self._cvd):
+            painter.setPen(QColor(self._theme["text"]))
+            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, f"CVD 合约张数 | {self._status}")
+            painter.end()
+            return
+        plot = view.chart().plotArea()
+        left = max(0.0, float(plot.left()))
+        right = min(float(self.width()), float(plot.right()))
+        top = float(painter.fontMetrics().height()) + 9.0
+        bottom = float(self.height()) - 5.0
+        x_min, x_max = view.current_x_range()
+        span_x = max(float(x_max - x_min), 1.0)
+        start = max(0, bisect_right(self._times_ms, x_min) - 1)
+        stop = min(len(self._times_ms), bisect_right(self._times_ms, x_max) + 1)
+        visible = [
+            i for i in range(start, stop)
+            if x_min <= self._times_ms[i] <= x_max and self._cvd[i] is not None
+        ]
+        valid_values = [float(value) for i in visible for value in (self._cvd[i], self._ema[i]) if value is not None]
+        if not valid_values:
+            painter.setPen(QColor(self._theme["text"]))
+            painter.drawText(QRectF(left + 4, top, max(right - left - 8, 10), bottom - top), Qt.AlignmentFlag.AlignCenter,
+                             f"CVD · 当前可见区无数据 · {self._status}")
+            painter.end()
+            return
+        low, high = min(valid_values), max(valid_values)
+        pad = max((high - low) * 0.12, 1e-9)
+        low -= pad
+        high += pad
+        def point(index: int, value: float) -> QPointF:
+            x = left + (float(self._times_ms[index]) - float(x_min)) / span_x * max(right - left, 1.0)
+            y = bottom - (value - low) / max(high - low, 1e-9) * (bottom - top)
+            return QPointF(x, y)
+
+        pane_plot = QRectF(left, top, max(right - left, 1.0), max(bottom - top, 1.0))
+        painter.save()
+        painter.setClipRect(pane_plot)
+        if low <= 0 <= high:
+            zero = point(0, 0.0).y()
+            grid = QColor(self._theme["grid"])
+            painter.setPen(QPen(grid, 1.0, Qt.PenStyle.DotLine))
+            painter.drawLine(QPointF(left, zero), QPointF(right, zero))
+        line = QPainterPath()
+        ema_line = QPainterPath()
+        fills = _orderflow_fill_colors(self._theme)
+        last_valid: int | None = None
+        for index in range(start, stop):
+            value, ema_value = self._cvd[index], self._ema[index]
+            if index in self._segment_starts:
+                last_valid = None
+            if value is None or ema_value is None:
+                last_valid = None
+                continue
+            p = point(index, float(value))
+            q = point(index, float(ema_value))
+            if last_valid is None:
+                line.moveTo(p)
+                ema_line.moveTo(q)
+            else:
+                prior = point(last_valid, float(self._cvd[last_valid]))
+                prior_ema = point(last_valid, float(self._ema[last_valid]))
+                if self._show_fill:
+                    _draw_orderflow_fill(
+                        painter, (prior.x(), prior.y(), prior_ema.y()), (p.x(), p.y(), q.y()),
+                        (float(self._cvd[last_valid]) - float(self._ema[last_valid]), value - ema_value),
+                        fills,
+                    )
+                line.lineTo(p)
+                ema_line.lineTo(q)
+            last_valid = index
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        foreground = QColor(self._theme["foreground"])
+        painter.setPen(QPen(foreground, 1.75))
+        painter.drawPath(line)
+        ema_pen = QPen(QColor(self._theme["note"]), 1.2, Qt.PenStyle.DashLine)
+        painter.setPen(ema_pen)
+        painter.drawPath(ema_line)
+        last_index = visible[-1]
+        last_value = float(self._cvd[last_index])
+        last_point = point(last_index, last_value)
+        if self._show_reference_line:
+            painter.setPen(QPen(QColor(self._theme["text"]), 1.0, Qt.PenStyle.DashLine))
+            painter.drawLine(QPointF(left, last_point.y()), QPointF(right, last_point.y()))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(foreground)
+        painter.drawEllipse(last_point, 2.6, 2.6)
+        painter.restore()
+        if self._show_value:
+            _draw_orderflow_axis_value(
+                painter, self.rect(), pane_plot, last_point.y(), f"{last_value:+,.2f}", self._theme,
+            )
+        painter.setPen(QColor(self._theme["text"]))
+        prefix = "CVD（张） · EMA 14 · " if self._show_name else ""
+        header_text = painter.fontMetrics().elidedText(
+            prefix + self._status, Qt.TextElideMode.ElideRight, max(1, int(right - left - 8)),
+        )
+        painter.drawText(QPointF(left + 4.0, painter.fontMetrics().ascent() + 4.0), header_text)
+        painter.end()
+
+
 def _build_source_report(
     *,
     requested_limit: int,
@@ -7750,6 +8150,57 @@ class KlineDataLoader(QThread):
             )
         except Exception as exc:  # noqa: BLE001
             self.failed.emit(self._request_id, str(exc))
+
+
+class ContractTakerVolumeLoader(QThread):
+    loaded = Signal(str, str, object, str)
+    failed = Signal(str, str, str)
+
+    _MAX_HISTORY_BARS = 1000
+    _PERIODS = {
+        "5M": "5m", "15M": "15m", "30M": "30m", "1H": "1H", "2H": "2H", "4H": "4H",
+        "1D": "1D", "1DUTC": "1Dutc", "1W": "1W", "1WUTC": "1Wutc",
+    }
+
+    def __init__(self, *, symbol: str, period: str, initial: bool) -> None:
+        super().__init__()
+        self._symbol = symbol.strip().upper()
+        self._period = period.strip().upper()
+        self._initial = bool(initial)
+
+    def run(self) -> None:
+        if self._period not in self._PERIODS or infer_inst_type(self._symbol) not in {"SWAP", "FUTURES"}:
+            self.failed.emit(self._symbol, self._period, "CVD 合约统计目前支持 OKX 永续/交割合约及 5m、15m、30m、1H、2H、4H、1D、1W。")
+            return
+        try:
+            client = OkxRestClient()
+            rows: dict[int, dict[str, Any]] = {}
+            cursor: int | None = None
+            page_limit = self._MAX_HISTORY_BARS // 100 if self._initial else 1
+            for page in range(page_limit):
+                if self.isInterruptionRequested():
+                    return
+                batch = client.get_contract_taker_volume(
+                    self._symbol, self._PERIODS[self._period], limit=100, end_ms=cursor,
+                )
+                if not batch:
+                    break
+                for item in batch:
+                    rows[int(item["ts"])] = item
+                if not self._initial or len(batch) < 100:
+                    break
+                oldest = min(int(item["ts"]) for item in batch)
+                if cursor is not None and oldest >= cursor:
+                    break
+                cursor = oldest
+                if page + 1 < page_limit:
+                    self.msleep(450)
+            ordered = [rows[key] for key in sorted(rows)]
+            coverage = f"历史回补最多 {self._MAX_HISTORY_BARS} 根" if self._initial else "实时更新"
+            self.loaded.emit(self._symbol, self._period, ordered, coverage)
+        except Exception as exc:  # noqa: BLE001
+            if not self.isInterruptionRequested():
+                self.failed.emit(self._symbol, self._period, str(exc))
 
 
 class WeeklyCacheBackfillLoader(QThread):
@@ -8351,6 +8802,16 @@ class KlineAnalysisWindow(QMainWindow):
             }
             for target in ("primary", "secondary", "tertiary", "quaternary")
         }
+        self._cvd_buckets_by_context: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        self._cvd_loader: ContractTakerVolumeLoader | None = None
+        self._cvd_loader_context: tuple[str, str] | None = None
+        self._cvd_active_context: tuple[str, str] | None = None
+        self._cvd_refresh_timer = QTimer(self)
+        self._cvd_refresh_timer.setInterval(30_000)
+        self._cvd_refresh_timer.timeout.connect(self._poll_cvd_data)
+        self._cvd_status_text = "等待启用"
+        self._cvd_source_text = ""
+        self._avwap_anchor_selecting = False
         self._trade_recommendation_dialog: KlineTradeRecommendationDialog | None = None
         self._symbol_tab_bar: QTabBar | None = None
         self._view_preset_bar: QTabBar | None = None
@@ -8625,9 +9086,11 @@ class KlineAnalysisWindow(QMainWindow):
             set_reconcile_interval(60 if self._page_active else 300)
         if not active:
             self._refresh_timer.stop()
+            self._refresh_cvd_collection()
             if self._load_request_timer.isActive():
                 self._load_request_timer.stop()
             return
+        self._refresh_cvd_collection()
         if getattr(self, "_network_recovery_pending_read", False):
             self._network_recovery_pending_read = False
             self.on_network_recovered()
@@ -8896,6 +9359,7 @@ class KlineAnalysisWindow(QMainWindow):
             "_account_prefetch_timer",
             "_area_shape_demo_refresh_timer",
             "_symbol_prices_timer",
+            "_cvd_refresh_timer",
         ):
             timer = getattr(self, name, None)
             if timer is not None:
@@ -8915,6 +9379,7 @@ class KlineAnalysisWindow(QMainWindow):
             getattr(self, "_history_trade_loader", None),
             getattr(self, "_weekly_cache_backfill_loader", None),
             getattr(self, "_local_history_backfill_loader", None),
+            getattr(self, "_cvd_loader", None),
             getattr(self, "_symbol_prices_loader", None),
             *tuple(getattr(self, "_area_shape_demo_workers", ())),
         )
@@ -8974,6 +9439,7 @@ class KlineAnalysisWindow(QMainWindow):
             getattr(self, "_history_trade_loader", None),
             getattr(self, "_weekly_cache_backfill_loader", None),
             getattr(self, "_local_history_backfill_loader", None),
+            getattr(self, "_cvd_loader", None),
             getattr(self, "_symbol_prices_loader", None),
             getattr(self, "_rr_execution_thread", None),
             *tuple(getattr(self, "_area_shape_demo_workers", ())),
@@ -9798,7 +10264,7 @@ class KlineAnalysisWindow(QMainWindow):
 
         self._prefer_local_checkbox = QCheckBox("本地优先")
         self._prefer_local_checkbox.setChecked(False)
-        self._prefer_local_checkbox.toggled.connect(self._load_data)
+        self._prefer_local_checkbox.toggled.connect(self._on_local_preference_changed)
         data_options_row.addWidget(self._prefer_local_checkbox)
         data_options_action = QWidgetAction(data_options_menu)
         data_options_action.setDefaultWidget(data_options_widget)
@@ -10003,6 +10469,72 @@ class KlineAnalysisWindow(QMainWindow):
         self._volume_profile_select_button.setCheckable(True)
         self._volume_profile_select_button.setToolTip("点击后在当前图表按住左键拖选时间范围；松开完成。拖动区间顶部圆点可调整两端。")
         self._volume_profile_select_button.toggled.connect(self._on_volume_profile_select_toggled)
+        self._avwap_check = QCheckBox("AVWAP")
+        self._avwap_check.setToolTip("锚定成交量加权均价。需要选一个当前图表内的真实K线作为锚点；锚点按图窗和标的保存。")
+        self._avwap_check.toggled.connect(self._on_avwap_visibility_changed)
+        self._avwap_anchor_button = QPushButton("选锚点")
+        self._avwap_anchor_button.setCheckable(True)
+        self._avwap_anchor_button.setToolTip("开启后在当前选中K线图上单击真实K线设置锚点；右键取消。")
+        self._avwap_anchor_button.toggled.connect(self._on_avwap_anchor_select_toggled)
+        self._avwap_name_check = QCheckBox("名称")
+        self._avwap_name_check.setChecked(True)
+        self._avwap_name_check.toggled.connect(lambda _checked: self._sync_orderflow_display())
+        self._avwap_value_check = QCheckBox("数值")
+        self._avwap_value_check.setChecked(True)
+        self._avwap_value_check.toggled.connect(lambda _checked: self._sync_orderflow_display())
+        self._avwap_reference_line_check = QCheckBox("末值线")
+        self._avwap_reference_line_check.setChecked(True)
+        self._avwap_reference_line_check.toggled.connect(lambda _checked: self._sync_orderflow_display())
+        self._avwap_fill_check = QCheckBox("色带")
+        self._avwap_fill_check.setChecked(True)
+        self._avwap_fill_check.toggled.connect(lambda _checked: self._sync_orderflow_display())
+        self._avwap_clear_button = QPushButton("清除锚点")
+        self._avwap_clear_button.clicked.connect(self._clear_avwap_anchor)
+        self._cvd_check = QCheckBox("CVD")
+        self._cvd_check.setToolTip("仅主图；来自 OKX 合约主动买入量减主动卖出量统计，单位为合约张数；不使用K线涨跌近似。")
+        self._cvd_check.setChecked(QSettings("qqokx", "roll-terminal-qt").value("kline/cvd_enabled", False, type=bool))
+        self._cvd_check.toggled.connect(self._on_cvd_visibility_changed)
+        self._cvd_name_check = QCheckBox("名称")
+        self._cvd_name_check.setChecked(True)
+        self._cvd_name_check.toggled.connect(lambda _checked: self._sync_cvd_style())
+        self._cvd_value_check = QCheckBox("数值")
+        self._cvd_value_check.setChecked(True)
+        self._cvd_value_check.toggled.connect(lambda _checked: self._sync_cvd_style())
+        self._cvd_reference_line_check = QCheckBox("末值线")
+        self._cvd_reference_line_check.setChecked(True)
+        self._cvd_reference_line_check.toggled.connect(lambda _checked: self._sync_cvd_style())
+        self._cvd_fill_check = QCheckBox("多空填色")
+        self._cvd_fill_check.setChecked(True)
+        self._cvd_fill_check.toggled.connect(lambda _checked: self._sync_cvd_style())
+        self._cvd_daily_reset_check = QCheckBox("按日重置")
+        self._cvd_daily_reset_check.setToolTip("按北京时间 00:00 重新累计，仅适用于日线以下周期。")
+        self._cvd_daily_reset_check.toggled.connect(lambda _checked: self._sync_cvd_style())
+
+        self._orderflow_settings_button = QPushButton("订单流")
+        self._orderflow_settings_button.setToolTip("设置锚定 VWAP 和主图 CVD")
+        self._orderflow_settings_button.setEnabled(InteractiveKlineChartView is not None and self._use_native_chart)
+        orderflow_menu = QMenu(self._orderflow_settings_button)
+        orderflow_options = QWidget(orderflow_menu)
+        orderflow_layout = QVBoxLayout(orderflow_options)
+        orderflow_layout.setContentsMargins(8, 6, 8, 6)
+        for controls in (
+            (self._avwap_check, self._avwap_anchor_button, self._avwap_clear_button),
+            (QLabel("AVWAP 显示"), self._avwap_fill_check, self._avwap_name_check,
+             self._avwap_value_check, self._avwap_reference_line_check),
+            (self._cvd_check, self._cvd_fill_check, self._cvd_name_check,
+             self._cvd_value_check, self._cvd_reference_line_check, self._cvd_daily_reset_check),
+        ):
+            row = QHBoxLayout()
+            for control in controls:
+                row.addWidget(control)
+            row.addStretch(1)
+            orderflow_layout.addLayout(row)
+        orderflow_action = QWidgetAction(orderflow_menu)
+        orderflow_action.setDefaultWidget(orderflow_options)
+        orderflow_menu.addAction(orderflow_action)
+        self._orderflow_settings_button.setMenu(orderflow_menu)
+        self._avwap_anchor_button.clicked.connect(orderflow_menu.hide)
+
         ma_group = QWidget()
         ma_group.setStyleSheet(
             "QFrame#IndicatorGroup { background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 6px; }"
@@ -10022,6 +10554,7 @@ class KlineAnalysisWindow(QMainWindow):
             ),
             (
                 ("", (self._hide_advanced_indicators_check,)),
+                ("", (self._orderflow_settings_button,)),
                 ("结构与背景", (
                     self._swing_breakout_check, self._swing_atr_buffers_check,
                     self._swing_ema60_check, self._swing_higher_context_check,
@@ -11550,6 +12083,8 @@ class KlineAnalysisWindow(QMainWindow):
             drawer_height = max(int(total_height * 0.28), 180)
             splitter.setSizes([max(total_height - drawer_height, 240), drawer_height])
         self._hide_chart_btn.setText("显示图表" if hidden else "隐藏图表")
+        if hasattr(self, "_cvd_check"):
+            self._refresh_cvd_collection()
 
     @Slot()
     def _toggle_chart_fullscreen(self) -> None:
@@ -11768,6 +12303,366 @@ class KlineAnalysisWindow(QMainWindow):
         options = self._chart_display_options[target]
         return not (options.get("bare_k", False) or options.get("hide_advanced_indicators", False))
 
+    def _orderflow_settings(self) -> QSettings:
+        return QSettings("qqokx", "roll-terminal-qt")
+
+    def _active_chart_view(self) -> Any:
+        return {
+            "primary": self._native_chart_view,
+            "secondary": self._secondary_native_chart_view,
+            "tertiary": self._tertiary_native_chart_view,
+            "quaternary": self._quaternary_native_chart_view,
+        }.get(self._active_chart_target)
+
+    def _avwap_anchor_key(self, target: str | None = None, symbol: str | None = None) -> str:
+        target = target or self._active_chart_target
+        symbol = (symbol or self._symbol_for_chart_target(target)).strip().upper()
+        return f"kline/avwap/{target}/{symbol}/anchor_ms"
+
+    def _sync_orderflow_controls(self) -> None:
+        settings = self._orderflow_settings()
+        target = self._active_chart_target
+        for widget, key, default in (
+            (self._avwap_check, f"kline/avwap/{target}/enabled", False),
+            (self._avwap_name_check, "kline/avwap/show_name", True),
+            (self._avwap_value_check, "kline/avwap/show_value", True),
+            (self._avwap_reference_line_check, "kline/avwap/show_reference", True),
+            (self._avwap_fill_check, "kline/avwap/show_fill", True),
+        ):
+            widget.blockSignals(True)
+            widget.setChecked(settings.value(key, default, type=bool))
+            widget.blockSignals(False)
+        primary_only = target == "primary"
+        self._cvd_check.setEnabled(primary_only and self._use_native_chart)
+        if not primary_only:
+            self._cvd_check.setToolTip("CVD 当前只显示在主图下方的独立面板，请先选中主图。")
+        else:
+            self._cvd_check.setToolTip("OKX 永续/交割合约主动买卖量差；单位合约张数；主图专用，历史最多回补 1000 根，不用K线方向估算。")
+        view = self._active_chart_view()
+        price_chart = (
+            InteractiveKlineChartView is not None and isinstance(view, InteractiveKlineChartView)
+            and view._venue_label != "DERIBIT"
+        )
+        self._avwap_check.setEnabled(price_chart)
+        self._avwap_anchor_button.setEnabled(price_chart)
+        self._avwap_clear_button.setEnabled(price_chart)
+        self._cvd_check.blockSignals(True)
+        self._cvd_check.setChecked(settings.value("kline/cvd_enabled", False, type=bool))
+        self._cvd_check.blockSignals(False)
+        for widget, key in (
+            (self._cvd_name_check, "kline/cvd/show_name"),
+            (self._cvd_value_check, "kline/cvd/show_value"),
+            (self._cvd_reference_line_check, "kline/cvd/show_reference"),
+            (self._cvd_fill_check, "kline/cvd/show_fill"),
+        ):
+            widget.blockSignals(True)
+            widget.setChecked(settings.value(key, True, type=bool))
+            widget.blockSignals(False)
+            widget.setEnabled(primary_only)
+        self._cvd_daily_reset_check.blockSignals(True)
+        self._cvd_daily_reset_check.setChecked(settings.value("kline/cvd/reset_each_day", False, type=bool))
+        self._cvd_daily_reset_check.blockSignals(False)
+        self._cvd_daily_reset_check.setEnabled(primary_only and self._cvd_intraday_step_seconds() > 0)
+
+    def _sync_orderflow_display(self) -> None:
+        settings = self._orderflow_settings()
+        target = self._active_chart_target
+        settings.setValue(f"kline/avwap/{target}/enabled", self._avwap_check.isChecked())
+        settings.setValue("kline/avwap/show_name", self._avwap_name_check.isChecked())
+        settings.setValue("kline/avwap/show_value", self._avwap_value_check.isChecked())
+        settings.setValue("kline/avwap/show_reference", self._avwap_reference_line_check.isChecked())
+        settings.setValue("kline/avwap/show_fill", self._avwap_fill_check.isChecked())
+        view = self._active_chart_view()
+        if InteractiveKlineChartView is not None and isinstance(view, InteractiveKlineChartView):
+            anchor_value = settings.value(self._avwap_anchor_key(target), None)
+            try:
+                anchor_ms = int(anchor_value) if anchor_value is not None else None
+            except (TypeError, ValueError):
+                anchor_ms = None
+            view.set_anchored_vwap_state(
+                anchor_ms=anchor_ms,
+                visible=self._avwap_check.isChecked()
+                and not self._chart_display_options[target].get("bare_k", False)
+                and view._venue_label != "DERIBIT",
+                show_name=self._avwap_name_check.isChecked(),
+                show_value=self._avwap_value_check.isChecked(),
+                show_reference_line=self._avwap_reference_line_check.isChecked(),
+                show_fill=self._avwap_fill_check.isChecked(),
+            )
+
+    def _on_avwap_visibility_changed(self, _enabled: bool) -> None:
+        self._sync_orderflow_display()
+
+    def _on_avwap_anchor_select_toggled(self, enabled: bool) -> None:
+        self._avwap_anchor_selecting = bool(enabled)
+        self._avwap_anchor_selecting_target = self._active_chart_target if enabled else None
+        view = self._active_chart_view()
+        if isinstance(view, InteractiveKlineChartView):
+            view.set_avwap_anchor_selection_enabled(enabled)
+        if enabled and self._draw_tool != "none":
+            self._set_draw_tool("none")
+        self._avwap_anchor_button.setText("点选K线…" if enabled else "选锚点")
+        if enabled:
+            self._set_status("AVWAP 锚点选择已开启：在当前选中图窗的真实K线上单击；空白区无效，右键取消。")
+
+    def _on_avwap_anchor_selection_cancelled(self, target: str) -> None:
+        if self._avwap_anchor_selecting and target == getattr(self, "_avwap_anchor_selecting_target", None):
+            self._avwap_anchor_selecting = False
+            self._avwap_anchor_selecting_target = None
+            self._avwap_anchor_button.blockSignals(True)
+            self._avwap_anchor_button.setChecked(False)
+            self._avwap_anchor_button.blockSignals(False)
+            self._avwap_anchor_button.setText("选锚点")
+            self._set_status("已取消 AVWAP 锚点选择，原锚点保留。")
+
+    def _on_avwap_chart_point_clicked(self, target: str, x_value: float, _y_value: float) -> None:
+        if not self._avwap_anchor_selecting or target != getattr(self, "_avwap_anchor_selecting_target", None):
+            return
+        view = {
+            "primary": self._native_chart_view,
+            "secondary": self._secondary_native_chart_view,
+            "tertiary": self._tertiary_native_chart_view,
+            "quaternary": self._quaternary_native_chart_view,
+        }.get(target)
+        if not isinstance(view, InteractiveKlineChartView) or not view._candles:
+            self._set_status("未能读取当前图窗的真实K线，锚点未修改。")
+            return
+        index = view.nearest_candle_index_for_x_value(float(x_value))
+        if index < 0 or index >= len(view._candles):
+            self._set_status("锚点必须选择真实K线，空白区不接受。")
+            return
+        candle = view._candles[index]
+        candle_time = int(candle.get("time", 0) or 0)
+        if candle_time <= 0:
+            self._set_status("所选K线时间无效，锚点未修改。")
+            return
+        symbol = self._symbol_for_chart_target(target).strip().upper()
+        if view._symbol.strip().upper() != symbol:
+            self._set_status("正在切换交易对，请等对应 K 线加载后再选锚点。")
+            return
+        anchor_ms = candle_time * 1000
+        self._orderflow_settings().setValue(self._avwap_anchor_key(target, symbol), anchor_ms)
+        view.set_anchored_vwap_state(
+            anchor_ms=anchor_ms,
+            visible=self._orderflow_settings().value(f"kline/avwap/{target}/enabled", False, type=bool)
+                and not self._chart_display_options[target].get("bare_k", False),
+            show_name=self._orderflow_settings().value("kline/avwap/show_name", True, type=bool),
+            show_value=self._orderflow_settings().value("kline/avwap/show_value", True, type=bool),
+            show_reference_line=self._orderflow_settings().value("kline/avwap/show_reference", True, type=bool),
+            show_fill=self._orderflow_settings().value("kline/avwap/show_fill", True, type=bool),
+        )
+        if self._avwap_anchor_button.isChecked():
+            self._avwap_anchor_button.setChecked(False)
+        self._set_status(f"AVWAP 锚点已设为 {symbol} · {_format_chart_time(candle_time)}。")
+
+    def _clear_avwap_anchor(self) -> None:
+        settings = self._orderflow_settings()
+        settings.remove(self._avwap_anchor_key())
+        self._sync_orderflow_display()
+        self._set_status("已清除当前图窗、标的的 AVWAP 锚点。")
+
+    def _on_cvd_visibility_changed(self, enabled: bool) -> None:
+        self._orderflow_settings().setValue("kline/cvd_enabled", bool(enabled))
+        self._refresh_cvd_collection()
+        self._update_cvd_strip()
+
+    @Slot(bool)
+    def _on_local_preference_changed(self, _enabled: bool) -> None:
+        self._refresh_cvd_collection()
+        self._load_data()
+
+    def _sync_cvd_style(self) -> None:
+        settings = self._orderflow_settings()
+        for widget, key in (
+            (self._cvd_name_check, "kline/cvd/show_name"),
+            (self._cvd_value_check, "kline/cvd/show_value"),
+            (self._cvd_reference_line_check, "kline/cvd/show_reference"),
+            (self._cvd_fill_check, "kline/cvd/show_fill"),
+            (self._cvd_daily_reset_check, "kline/cvd/reset_each_day"),
+        ):
+            settings.setValue(key, widget.isChecked())
+        self._update_cvd_strip()
+
+    def _cvd_context(self) -> tuple[str, str]:
+        return self._selected_symbol().strip().upper(), self._period_combo.currentText().strip().upper()
+
+    def _cvd_intraday_step_seconds(self) -> int:
+        _, period = self._cvd_context()
+        api_period = ContractTakerVolumeLoader._PERIODS.get(period)
+        if api_period is None:
+            return 0
+        step = bar_step_ms(api_period) // 1000
+        return step if 0 < step < 86_400 and 86_400 % step == 0 else 0
+
+    def _cvd_should_run(self) -> bool:
+        return bool(
+            self._use_native_chart and self._page_active and not self._preview_mode
+            and self._cvd_check.isChecked()
+            and not self._hide_chart_btn.isChecked()
+            and not self._prefer_local_checkbox.isChecked()
+            and not self._chart_display_options["primary"].get("bare_k", False)
+            and not self._all_charts_volatility_enabled()
+            and not bool(getattr(self, "_shutdown_requested", False))
+        )
+
+    def _refresh_cvd_collection(self) -> None:
+        strip = getattr(self, "_cvd_strip", None)
+        should_run = self._cvd_should_run()
+        if strip is not None:
+            strip.setVisible(should_run)
+        if not should_run:
+            self._cvd_active_context = None
+            self._cvd_refresh_timer.stop()
+            loader = self._cvd_loader
+            if loader is not None and loader.isRunning():
+                loader.requestInterruption()
+            if self._cvd_check.isChecked() and self._chart_display_options["primary"].get("bare_k", False):
+                self._cvd_status_text = "裸K已暂停采集；关闭裸K后可继续"
+            elif self._cvd_check.isChecked() and self._prefer_local_checkbox.isChecked():
+                self._cvd_status_text = "本地优先/离线模式：没有本地CVD缓存，外部采集已暂停"
+            elif not self._page_active:
+                self._cvd_status_text = "页面未活动，采集已暂停"
+            elif self._cvd_check.isChecked():
+                self._set_status(self._cvd_status_text)
+            return
+        context = self._cvd_context()
+        if context[1] not in ContractTakerVolumeLoader._PERIODS or infer_inst_type(context[0]) not in {"SWAP", "FUTURES"}:
+            self._cvd_refresh_timer.stop()
+            if self._cvd_loader is not None and self._cvd_loader.isRunning():
+                self._cvd_loader.requestInterruption()
+            self._cvd_active_context = context
+            self._cvd_status_text = "当前仅支持 OKX 永续/交割合约；周期支持 5m、15m、30m、1H、2H、4H、1D、1W。"
+            self._update_cvd_strip()
+            return
+        if not self._cvd_refresh_timer.isActive():
+            self._cvd_refresh_timer.start()
+        if self._cvd_loader is not None and self._cvd_loader.isRunning():
+            if self._cvd_loader_context == context:
+                return
+            self._cvd_loader.requestInterruption()
+            return
+        if self._cvd_active_context == context:
+            return
+        self._cvd_active_context = context
+        cached = self._cvd_buckets_by_context.get(context, [])
+        self._request_cvd_data(initial=not cached)
+
+    def _request_cvd_data(self, *, initial: bool) -> None:
+        if not self._cvd_should_run():
+            return
+        context = self._cvd_context()
+        if context[1] not in ContractTakerVolumeLoader._PERIODS or infer_inst_type(context[0]) not in {"SWAP", "FUTURES"}:
+            self._cvd_status_text = "当前仅支持 OKX 永续/交割合约；周期支持 5m、15m、30m、1H、2H、4H、1D、1W。"
+            self._update_cvd_strip()
+            return
+        loader = self._cvd_loader
+        if loader is not None:
+            if loader.isRunning():
+                return
+            self._cvd_loader = None
+            self._cvd_loader_context = None
+        self._cvd_loader_context = context
+        self._cvd_status_text = "正在读取 OKX 主动买卖量统计…"
+        loader = ContractTakerVolumeLoader(symbol=context[0], period=context[1], initial=initial)
+        self._cvd_loader = loader
+        loader.loaded.connect(self._on_cvd_data_loaded)
+        loader.failed.connect(self._on_cvd_data_failed)
+        loader.finished.connect(self._on_cvd_loader_finished)
+        loader.start()
+        self._update_cvd_strip()
+
+    @Slot(str, str, object, str)
+    def _on_cvd_data_loaded(self, symbol: str, period: str, data: object, coverage: str) -> None:
+        context = (symbol.strip().upper(), period.strip().upper())
+        if self.sender() is not self._cvd_loader or context != self._cvd_context() or not self._cvd_should_run():
+            return
+        old = self._cvd_buckets_by_context.get(context, [])
+        merged = {int(item["ts"]): dict(item) for item in old}
+        for item in data if isinstance(data, list) else []:
+            try:
+                merged[int(item["ts"])] = dict(item)
+            except (KeyError, TypeError, ValueError):
+                continue
+        ordered = [merged[key] for key in sorted(merged)[-1000:]]
+        self._cvd_buckets_by_context[context] = ordered
+        while len(self._cvd_buckets_by_context) > 4:
+            oldest_context = next(iter(self._cvd_buckets_by_context))
+            if oldest_context == context and len(self._cvd_buckets_by_context) > 1:
+                oldest_context = next(iter(list(self._cvd_buckets_by_context)[1:]))
+            self._cvd_buckets_by_context.pop(oldest_context, None)
+        self._cvd_status_text = f"{coverage}；当前缓存 {len(ordered)} 根，合约张数"
+        self._cvd_source_text = coverage
+        self._update_cvd_strip()
+
+    @Slot(str, str, str)
+    def _on_cvd_data_failed(self, symbol: str, period: str, message: str) -> None:
+        if self.sender() is self._cvd_loader and (symbol.strip().upper(), period.strip().upper()) == self._cvd_context():
+            self._cvd_status_text = f"CVD 不可用：{message}"
+            self._update_cvd_strip()
+
+    @Slot()
+    def _on_cvd_loader_finished(self) -> None:
+        loader = self.sender()
+        finished_context = self._cvd_loader_context
+        if loader is self._cvd_loader:
+            self._cvd_loader = None
+            self._cvd_loader_context = None
+        if loader is not None:
+            loader.deleteLater()
+        if self._cvd_should_run() and finished_context is not None and finished_context != self._cvd_context():
+            QTimer.singleShot(0, self._refresh_cvd_collection)
+
+    def _poll_cvd_data(self) -> None:
+        if not self._cvd_should_run():
+            self._refresh_cvd_collection()
+            return
+        self._request_cvd_data(initial=not bool(self._cvd_buckets_by_context.get(self._cvd_context())))
+
+    def _update_cvd_strip(self) -> None:
+        strip = getattr(self, "_cvd_strip", None)
+        view = getattr(self, "_native_chart_view", None)
+        if strip is None or not isinstance(view, InteractiveKlineChartView):
+            return
+        context = self._cvd_context()
+        intraday_step = self._cvd_intraday_step_seconds()
+        self._cvd_daily_reset_check.setEnabled(self._active_chart_target == "primary" and intraday_step > 0)
+        if not self._cvd_check.isChecked():
+            return
+        if view._symbol.strip().upper() != context[0] or view._period.strip().upper() != context[1]:
+            strip.set_data(times_ms=[], cvd=[], ema=[], status="主图正在切换标的或周期，等待对应K线", theme=self._chart_theme())
+            return
+        buckets = self._cvd_buckets_by_context.get(context, [])
+        candles = view._candles
+        api_period = ContractTakerVolumeLoader._PERIODS.get(context[1])
+        step_seconds = bar_step_ms(api_period) // 1000 if api_period else 0
+        reset_each_day = intraday_step > 0 and self._cvd_daily_reset_check.isChecked()
+        segment_starts = cvd_segment_starts(
+            [int(candle["time"]) for candle in candles], step_seconds, reset_each_day=reset_each_day,
+        )
+        cvd, ema, loaded = build_cvd_bars(candles, buckets, segment_starts=segment_starts)
+        if candles:
+            count = len(candles)
+            if self._cvd_status_text.startswith(("CVD 不可用", "当前仅支持", "本地优先", "裸K", "页面未活动")):
+                visible_status = self._cvd_status_text
+            elif not buckets:
+                visible_status = "等待真实合约主动买卖量数据"
+            else:
+                reset_label = "北京时间按日累计" if reset_each_day else "连续累计"
+                visible_status = f"覆盖 {loaded}/{count} 根 · {reset_label} · {self._cvd_source_text or 'OKX真实统计'} · 缺失区间断线"
+        else:
+            visible_status = self._cvd_status_text
+        times = list(view._display_times_ms[:len(candles)])
+        strip.set_data(
+            times_ms=times, cvd=cvd, ema=ema, status=visible_status, theme=self._chart_theme(),
+            segment_starts=segment_starts,
+        )
+        strip.set_style(
+            show_fill=self._cvd_fill_check.isChecked(),
+            show_name=self._cvd_name_check.isChecked(),
+            show_value=self._cvd_value_check.isChecked(),
+            show_reference_line=self._cvd_reference_line_check.isChecked(),
+        )
+
     def _sync_chart_display_controls(self) -> None:
         options = self._chart_display_options[self._active_chart_target]
         for widget, key in (
@@ -11792,6 +12687,7 @@ class KlineAnalysisWindow(QMainWindow):
             widget.blockSignals(previous)
         for section in self._advanced_indicator_sections:
             section.setEnabled(not options["hide_advanced_indicators"])
+        self._sync_orderflow_controls()
         self._refresh_indicator_menu_labels()
 
     def _on_chart_indicator_toggled(self, key: str, enabled: bool) -> None:
@@ -11822,6 +12718,10 @@ class KlineAnalysisWindow(QMainWindow):
             self._volume_profile_select_button.setChecked(False)
             self._volume_profile_select_button.blockSignals(False)
         self._sync_chart_options()
+        if key in {"bare_k", "hide_advanced_indicators"}:
+            self._sync_orderflow_display()
+            self._refresh_cvd_collection()
+            self._update_cvd_strip()
         if key == "fixed_volume_profile" and enabled:
             fixed_range = self._chart_display_options[self._active_chart_target].get("volume_profile_fixed_range")
             if not fixed_range and not self._volume_profile_select_button.isChecked():
@@ -15476,6 +16376,9 @@ class KlineAnalysisWindow(QMainWindow):
             allow_draw_clicks=True,
         )
         primary_layout.addWidget(self._native_chart_view, 1)
+        self._cvd_strip = CvdChartStrip(self._native_chart_view, primary_frame)
+        self._cvd_strip.hide()
+        primary_layout.addWidget(self._cvd_strip, 0)
         chart_splitter.addWidget(primary_frame)
 
         secondary_frame = QFrame()
@@ -15515,6 +16418,14 @@ class KlineAnalysisWindow(QMainWindow):
             ("quaternary", self._quaternary_native_chart_view),
         ):
             if isinstance(view, InteractiveKlineChartView):
+                view.anchorPointClicked.connect(
+                    lambda x_value, y_value, target=target: self._on_avwap_chart_point_clicked(
+                        target, x_value, y_value,
+                    )
+                )
+                view.anchorSelectionCancelled.connect(
+                    lambda target=target: self._on_avwap_anchor_selection_cancelled(target)
+                )
                 view.volumeProfileRangeSelected.connect(
                     lambda start, end, target=target: self._on_native_volume_profile_range_selected(target, start, end)
                 )
@@ -15610,6 +16521,8 @@ class KlineAnalysisWindow(QMainWindow):
             ),
             source_payload=payload,
         )
+        self._update_cvd_strip()
+        self._refresh_cvd_collection()
 
     def _render_secondary_chart(self, payload: KlineChartPayload) -> None:
         if (
@@ -16232,6 +17145,17 @@ class KlineAnalysisWindow(QMainWindow):
             )
             if show_structure_overlay:
                 chart_signal_markers = [*chart_signal_markers, *structure_overlay.get("markers", [])]
+            raw_payload = source_payload or payload
+            avwap_enabled = bool(
+                QSettings("qqokx", "roll-terminal-qt").value(f"kline/avwap/{display_target}/enabled", False, type=bool)
+                and not bare_k and venue_label.upper() != "DERIBIT"
+            )
+            anchor_key = f"kline/avwap/{display_target}/{symbol}/anchor_ms"
+            anchor_ms_value = QSettings("qqokx", "roll-terminal-qt").value(anchor_key, None)
+            try:
+                anchor_ms = int(anchor_ms_value) if anchor_ms_value is not None else None
+            except (TypeError, ValueError):
+                anchor_ms = None
             chart_view.set_trading_day_separators_visible(self._trading_day_separators_check.isChecked())
             chart_view.set_chart_context(
                 axis_x=axis_x,
@@ -16259,6 +17183,13 @@ class KlineAnalysisWindow(QMainWindow):
                 hovered_workspace_line_index=self._hovered_line_index if show_workspace_lines else -1,
                 hovered_workspace_drag_mode=self._hovered_line_drag_mode if show_workspace_lines else None,
                 latest_price=float(candles[-1]["close"]) if candles else None,
+                raw_candles=raw_payload.raw_candles,
+                avwap_anchor_ms=anchor_ms,
+                avwap_visible=avwap_enabled,
+                avwap_show_name=QSettings("qqokx", "roll-terminal-qt").value("kline/avwap/show_name", True, type=bool),
+                avwap_show_value=QSettings("qqokx", "roll-terminal-qt").value("kline/avwap/show_value", True, type=bool),
+                avwap_show_reference_line=QSettings("qqokx", "roll-terminal-qt").value("kline/avwap/show_reference", True, type=bool),
+                avwap_show_fill=QSettings("qqokx", "roll-terminal-qt").value("kline/avwap/show_fill", True, type=bool),
                 restore_state=restore_state,
             )
             if chart_view is self._native_chart_view:

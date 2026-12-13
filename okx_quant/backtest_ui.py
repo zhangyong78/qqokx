@@ -69,6 +69,7 @@ from okx_quant.strategy_catalog import (
     ALL_STRATEGY_DEFINITIONS,
     BACKTEST_STRATEGY_DEFINITIONS,
     STRATEGY_BTC_DAILY_4H_LONG_SHORT_ID,
+    STRATEGY_XZZB_BTC_4H_BACKTEST_ID,
     STRATEGY_BTC_EMA15_MA50_PULLBACK_LONG_ID,
     STRATEGY_BTC_EMA15_MA50_PULLBACK_SHORT_ID,
     STRATEGY_BTC_EMA55_SLOPE_SHORT_ID,
@@ -5629,7 +5630,7 @@ class BacktestWindow:
     def _apply_selected_strategy_definition(self) -> None:
         definition = self._selected_strategy_definition()
         strategy_id = definition.strategy_id
-        if strategy_id == STRATEGY_BTC_DAILY_4H_LONG_SHORT_ID:
+        if strategy_id in {STRATEGY_BTC_DAILY_4H_LONG_SHORT_ID, STRATEGY_XZZB_BTC_4H_BACKTEST_ID}:
             if self.symbol.get().strip().upper() != "BTC-USDT-SWAP":
                 self.symbol.set("BTC-USDT-SWAP")
         has_saved_draft = strategy_id in self._strategy_parameter_scope_drafts()
@@ -5637,6 +5638,35 @@ class BacktestWindow:
         if previous_strategy_id and previous_strategy_id != strategy_id:
             self._save_strategy_parameter_draft(previous_strategy_id)
         self._restore_strategy_parameter_draft(strategy_id)
+        if strategy_id == STRATEGY_XZZB_BTC_4H_BACKTEST_ID:
+            # This backtest entry has an intentional ready-to-run preset. Replace any
+            # stale draft created before the preset was registered (for example SL=0).
+            self.symbol.set("BTC-USDT-SWAP")
+            self.bar_label.set(_normalize_backtest_bar_label("4H"))
+            self.signal_mode_label.set(SIGNAL_VALUE_TO_LABEL.get("both", "双向"))
+            self.ema_type.set("EMA")
+            self.ema_period.set("2")
+            self.trend_ema_type.set("EMA")
+            self.trend_ema_period.set("50")
+            self.atr_period.set("30")
+            self.stop_atr.set("1")
+            self.take_atr.set("1")
+            self.start_time_text.set("20260101")
+            self.end_time_text.set("")
+            self.take_profit_mode_label.set(TAKE_PROFIT_MODE_VALUE_TO_LABEL.get("dynamic", "动态止盈"))
+            self.sizing_mode_label.set(BACKTEST_SIZING_VALUE_TO_LABEL.get("fixed_risk", "固定风险金"))
+            self.risk_amount.set("100")
+            self.dynamic_two_r_break_even.set(False)
+            self.dynamic_break_even_trigger_r.set("3")
+            self.ema55_slope_lock_profit_trigger_r.set("5")
+            self.dynamic_first_lock_r.set("2")
+            self.dynamic_trailing_step_r.set("2")
+            self.dynamic_fee_offset_enabled.set(False)
+            self.dynamic_protection_rules_json.set(json.dumps((
+                {"trigger_r": 3, "action": "break_even", "lock_r": None, "trail_mode": "none", "trail_every_r": None, "trail_add_r": None},
+                {"trigger_r": 5, "action": "lock_profit", "lock_r": 2, "trail_mode": "step", "trail_every_r": 2, "trail_add_r": 2},
+            ), ensure_ascii=False))
+            self._rebuild_dynamic_protection_rule_editor()
         visibility = build_strategy_widget_visibility(strategy_id, "backtest")
         self.signal_combo["values"] = definition.allowed_signal_labels
         fixed_signal_mode = strategy_fixed_value(strategy_id, "signal_mode")
