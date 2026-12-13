@@ -4268,6 +4268,7 @@ if QChartView is not None:
     class InteractiveKlineChartView(QChartView):
         chartPointClicked = Signal(float, float)
         anchorPointClicked = Signal(float, float)
+        anchorPointDragged = Signal(float)
         chartDoubleClicked = Signal(float, float)
         hoverTimeChanged = Signal(object)
         xRangeChanged = Signal(float, float)
@@ -4330,6 +4331,7 @@ if QChartView is not None:
             self._avwap_values_by_time: dict[int, tuple[float, float]] = {}
             self._avwap_anchor_index: int | None = None
             self._avwap_anchor_selection_enabled = False
+            self._avwap_anchor_dragging = False
             self._workspace_rr_items: list[dict[str, object]] = []
             self._signal_markers: list[dict[str, Any]] = []
             self._history_trade_markers: list[dict[str, Any]] = []
@@ -4964,6 +4966,18 @@ if QChartView is not None:
                             self.anchorPointClicked.emit(float(point.x()), float(point.y()))
                     event.accept()
                     return
+                if self._avwap_anchor_index is not None and not self._interaction_locked:
+                    anchor_x = self._x_for_index(self._avwap_anchor_index, plot_area)
+                    anchor_candle = self._candles[self._avwap_anchor_index]
+                    anchor_y = self._y_for_value(float(anchor_candle.get("low", 0) or 0), plot_area)
+                    if math.hypot(float(event.position().x()) - anchor_x,
+                                  float(event.position().y()) - anchor_y) <= 11.0:
+                        self._avwap_anchor_dragging = True
+                        self._pan_anchor_x = None
+                        self._right_padding_drag = None
+                        self.viewport().setCursor(Qt.CursorShape.ClosedHandCursor)
+                        event.accept()
+                        return
                 if self._volume_profile_selection_enabled and self._candles and not self._interaction_locked:
                     point = self.chart().mapToValue(event.position())
                     candle_index = self.nearest_candle_index_for_x_value(float(point.x()))
@@ -5025,6 +5039,19 @@ if QChartView is not None:
                 event.accept()
                 return
             plot_area = self.chart().plotArea()
+            if self._avwap_anchor_dragging and event.buttons() & Qt.MouseButton.LeftButton:
+                if self._display_times_ms and not self._is_right_padding_position(float(event.position().x()), plot_area):
+                    point = self.chart().mapToValue(event.position())
+                    candle_index = self.nearest_candle_index_for_x_value(float(point.x()))
+                    if 0 <= candle_index < len(self._candles):
+                        candle_time = int(self._candles[candle_index].get("time", 0) or 0)
+                        if candle_time > 0:
+                            self._avwap_anchor_ms = candle_time * 1000
+                            self._rebuild_anchored_vwap()
+                            self.anchorPointDragged.emit(float(self._avwap_anchor_ms))
+                            self.viewport().update()
+                event.accept()
+                return
             if self._volume_profile_selection_start is not None and event.buttons() & Qt.MouseButton.LeftButton:
                 point = self.chart().mapToValue(event.position())
                 candle_index = self.nearest_candle_index_for_x_value(float(point.x()))
@@ -5114,6 +5141,11 @@ if QChartView is not None:
             super().mouseMoveEvent(event)
 
         def mouseReleaseEvent(self, event) -> None:  # noqa: ANN001
+            if event.button() == Qt.MouseButton.LeftButton and self._avwap_anchor_dragging:
+                self._avwap_anchor_dragging = False
+                self.viewport().setCursor(Qt.CursorShape.ArrowCursor)
+                event.accept()
+                return
             if event.button() == Qt.MouseButton.LeftButton and self._area_replay_label_pressed:
                 self._area_replay_label_pressed = False
                 event.accept()
@@ -5383,11 +5415,16 @@ if QChartView is not None:
             anchor_index = self._avwap_anchor_index
             if anchor_index is not None and visible_first <= anchor_index <= visible_last:
                 anchor_x = self._x_for_index(anchor_index, plot_area)
+                anchor_low = float(self._candles[anchor_index].get("low", 0) or 0)
+                anchor_y = self._y_for_value(anchor_low, plot_area)
                 anchor_color = QColor(line_color)
                 anchor_color.setAlpha(145)
                 anchor_pen = QPen(anchor_color, 1.0, Qt.PenStyle.DotLine)
                 painter.setPen(anchor_pen)
                 painter.drawLine(QPointF(anchor_x, plot_area.top()), QPointF(anchor_x, plot_area.bottom()))
+                painter.setPen(QPen(line_color, 1.5))
+                painter.setBrush(QColor(self._chart_theme["background"]))
+                painter.drawEllipse(QPointF(anchor_x, anchor_y), 5.0, 5.0)
             if last_visible is not None:
                 _, value_y, _, value, _ = last_visible
                 if self._avwap_show_reference_line:
@@ -10510,18 +10547,22 @@ class KlineAnalysisWindow(QMainWindow):
         self._cvd_daily_reset_check.setToolTip("按北京时间 00:00 重新累计，仅适用于日线以下周期。")
         self._cvd_daily_reset_check.toggled.connect(lambda _checked: self._sync_cvd_style())
 
-        self._orderflow_settings_button = QPushButton("订单流")
-        self._orderflow_settings_button.setToolTip("设置锚定 VWAP 和主图 CVD")
+        self._orderflow_settings_button = QPushButton("参数⌄")
+        self._orderflow_settings_button.setToolTip("设置 AVWAP 与 CVD 的显示参数")
         self._orderflow_settings_button.setEnabled(InteractiveKlineChartView is not None and self._use_native_chart)
+        self._avwap_help_button = QPushButton("AVWAP帮助")
+        self._avwap_help_button.setToolTip("查看锚定 VWAP 的简单用法")
+        self._avwap_help_button.setEnabled(InteractiveKlineChartView is not None and self._use_native_chart)
+        self._avwap_help_button.clicked.connect(self._show_avwap_help)
         orderflow_menu = QMenu(self._orderflow_settings_button)
         orderflow_options = QWidget(orderflow_menu)
         orderflow_layout = QVBoxLayout(orderflow_options)
         orderflow_layout.setContentsMargins(8, 6, 8, 6)
         for controls in (
-            (self._avwap_check, self._avwap_anchor_button, self._avwap_clear_button),
+            (self._avwap_anchor_button, self._avwap_clear_button),
             (QLabel("AVWAP 显示"), self._avwap_fill_check, self._avwap_name_check,
              self._avwap_value_check, self._avwap_reference_line_check),
-            (self._cvd_check, self._cvd_fill_check, self._cvd_name_check,
+            (self._cvd_fill_check, self._cvd_name_check,
              self._cvd_value_check, self._cvd_reference_line_check, self._cvd_daily_reset_check),
         ):
             row = QHBoxLayout()
@@ -10554,7 +10595,8 @@ class KlineAnalysisWindow(QMainWindow):
             ),
             (
                 ("", (self._hide_advanced_indicators_check,)),
-                ("", (self._orderflow_settings_button,)),
+                ("订单流", (self._avwap_check, self._cvd_check,
+                            self._orderflow_settings_button, self._avwap_help_button)),
                 ("结构与背景", (
                     self._swing_breakout_check, self._swing_atr_buffers_check,
                     self._swing_ema60_check, self._swing_higher_context_check,
@@ -12390,6 +12432,37 @@ class KlineAnalysisWindow(QMainWindow):
                 show_fill=self._avwap_fill_check.isChecked(),
             )
 
+    def _show_avwap_help(self) -> None:
+        dialog = QDialog(self)
+        dialog.setWindowTitle("AVWAP 简单用法")
+        dialog.resize(560, 390)
+        layout = QVBoxLayout(dialog)
+        help_text = QTextEdit(dialog)
+        help_text.setReadOnly(True)
+        help_text.setPlainText(
+            "AVWAP（锚定成交量加权均价）从你选定的一根 K 线开始，按成交量加权计算之后的平均价格。\n\n"
+            "1. 先选有意义的锚点\n"
+            "• 重要低点：观察这段上涨以来的成交均价。\n"
+            "• 重要高点：观察这段下跌以来的成交均价。\n"
+            "• 也可以选突破、跳空或重大消息发生的 K 线。锚点应能说明你要观察哪一段行情。\n\n"
+            "2. 看价格在 AVWAP 上方还是下方\n"
+            "• 价格多数时间在上方：当前价格高于锚点以来的成交均价；回踩时可观察是否企稳。\n"
+            "• 价格多数时间在下方：当前价格低于锚点以来的成交均价；反弹时可观察是否受阻。\n\n"
+            "3. 等待确认，不只看一次碰线\n"
+            "结合收盘位置、成交量和高低点结构观察。短暂穿越后收回，与持续运行在线的另一侧，情况不同。\n\n"
+            "4. 行情结构变化时重新评估锚点\n"
+            "旧锚点不再代表当前要分析的行情时，可另选一个有明确含义的锚点。不同锚点回答的是不同问题。\n\n"
+            "5. 锚点少而清楚\n"
+            "可先保留一个重要高点和一个重要低点，避免多条线互相干扰。\n\n"
+            "提示：AVWAP 是观察参考，不保证构成支撑或压力，也不应单独作为买卖信号。"
+        )
+        layout.addWidget(help_text)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close, parent=dialog)
+        buttons.rejected.connect(dialog.reject)
+        buttons.accepted.connect(dialog.accept)
+        layout.addWidget(buttons)
+        dialog.exec()
+
     def _on_avwap_visibility_changed(self, _enabled: bool) -> None:
         self._sync_orderflow_display()
 
@@ -12441,7 +12514,9 @@ class KlineAnalysisWindow(QMainWindow):
             self._set_status("正在切换交易对，请等对应 K 线加载后再选锚点。")
             return
         anchor_ms = candle_time * 1000
-        self._orderflow_settings().setValue(self._avwap_anchor_key(target, symbol), anchor_ms)
+        settings = self._orderflow_settings()
+        settings.setValue(self._avwap_anchor_key(target, symbol), anchor_ms)
+        settings.setValue(f"kline/avwap/{target}/{symbol}/anchor_mode", "manual")
         view.set_anchored_vwap_state(
             anchor_ms=anchor_ms,
             visible=self._orderflow_settings().value(f"kline/avwap/{target}/enabled", False, type=bool)
@@ -12455,11 +12530,27 @@ class KlineAnalysisWindow(QMainWindow):
             self._avwap_anchor_button.setChecked(False)
         self._set_status(f"AVWAP 锚点已设为 {symbol} · {_format_chart_time(candle_time)}。")
 
+    def _on_avwap_anchor_dragged(self, target: str, anchor_ms: float) -> None:
+        symbol = self._symbol_for_chart_target(target).strip().upper()
+        settings = self._orderflow_settings()
+        settings.setValue(self._avwap_anchor_key(target, symbol), int(anchor_ms))
+        settings.setValue(f"kline/avwap/{target}/{symbol}/anchor_mode", "manual")
+
     def _clear_avwap_anchor(self) -> None:
         settings = self._orderflow_settings()
-        settings.remove(self._avwap_anchor_key())
+        target = self._active_chart_target
+        symbol = self._symbol_for_chart_target(target).strip().upper()
+        view = self._active_chart_view()
+        rows = (view._orderflow_raw_candles[-100:] if isinstance(view, InteractiveKlineChartView)
+                and view._orderflow_raw_candles else [])
+        if rows:
+            anchor_ms = int(min(rows, key=lambda item: float(item.low)).ts)
+            settings.setValue(self._avwap_anchor_key(target, symbol), anchor_ms)
+        else:
+            settings.remove(self._avwap_anchor_key(target, symbol))
+        settings.setValue(f"kline/avwap/{target}/{symbol}/anchor_mode", "auto")
         self._sync_orderflow_display()
-        self._set_status("已清除当前图窗、标的的 AVWAP 锚点。")
+        self._set_status("已恢复自动锚定最近 100 根 K 线的最低点。")
 
     def _on_cvd_visibility_changed(self, enabled: bool) -> None:
         self._orderflow_settings().setValue("kline/cvd_enabled", bool(enabled))
@@ -16423,6 +16514,9 @@ class KlineAnalysisWindow(QMainWindow):
                         target, x_value, y_value,
                     )
                 )
+                view.anchorPointDragged.connect(
+                    lambda anchor_ms, target=target: self._on_avwap_anchor_dragged(target, anchor_ms)
+                )
                 view.anchorSelectionCancelled.connect(
                     lambda target=target: self._on_avwap_anchor_selection_cancelled(target)
                 )
@@ -17156,6 +17250,19 @@ class KlineAnalysisWindow(QMainWindow):
                 anchor_ms = int(anchor_ms_value) if anchor_ms_value is not None else None
             except (TypeError, ValueError):
                 anchor_ms = None
+            anchor_mode = QSettings("qqokx", "roll-terminal-qt").value(
+                f"kline/avwap/{display_target}/{symbol}/anchor_mode", "auto"
+            )
+            if anchor_mode != "manual":
+                anchor_rows = raw_payload.raw_candles or []
+                if anchor_rows:
+                    recent = sorted(anchor_rows, key=lambda item: int(item.ts))[-100:]
+                    low_row = min(recent, key=lambda item: float(item.low))
+                    anchor_ms = int(low_row.ts)
+                elif candles:
+                    recent = candles[-100:]
+                    low_row = min(recent, key=lambda item: float(item.get("low", float("inf"))))
+                    anchor_ms = int(low_row.get("time", 0) or 0) * 1000 or None
             chart_view.set_trading_day_separators_visible(self._trading_day_separators_check.isChecked())
             chart_view.set_chart_context(
                 axis_x=axis_x,
