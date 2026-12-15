@@ -23,7 +23,13 @@ def project_root() -> Path:
 
 
 def default_data_root() -> Path:
-    return project_root().parent / DEFAULT_DATA_DIR_NAME
+    root = project_root()
+    # Packages built inside the repository's dist directory share the same
+    # data directory as the source checkout. Otherwise each dist launch would
+    # create a separate, empty runtime data directory.
+    if root.parent.name.lower() == "dist" and (root.parent.parent / "main.py").is_file():
+        root = root.parent.parent
+    return root.parent / DEFAULT_DATA_DIR_NAME
 
 
 def configure_data_root(path: str | Path | None) -> Path:
