@@ -4271,6 +4271,7 @@ if QChartView is not None:
         anchorPointDragged = Signal(float)
         chartDoubleClicked = Signal(float, float)
         hoverTimeChanged = Signal(object)
+        externalHoverChanged = Signal()
         xRangeChanged = Signal(float, float)
         chartActivated = Signal()
         drawToolCancelled = Signal()
@@ -4497,6 +4498,7 @@ if QChartView is not None:
             self.viewport().setCursor(cursor_map.get(mode, Qt.CursorShape.ArrowCursor))
 
         def set_external_hover_time(self, candle_time: int | None, price: float | None = None) -> None:
+            previous_time = self._external_hover_time
             self._external_hover_time = int(candle_time) if candle_time is not None else None
             self._external_hover_price = (
                 float(price)
@@ -4505,6 +4507,8 @@ if QChartView is not None:
             )
             if self._hover_pos is None:
                 self.viewport().update()
+            if self._external_hover_time != previous_time:
+                self.externalHoverChanged.emit()
 
         def hover_price_for_link(self) -> float | None:
             context = self._resolve_hover_context()
@@ -5914,6 +5918,10 @@ if QChartView is not None:
                 return None
             snapped_x = self._x_for_index(hover_index, plot_area)
             return candle, hover_index, external_time, snapped_x
+
+        def crosshair_candle_index(self) -> int | None:
+            hover = self._resolve_hover_context() or self._resolve_external_hover_context()
+            return hover[1] if hover is not None else None
 
         def _emit_hover_time_from_position(self, hover_pos: QPointF) -> None:
             if not self._candles:
@@ -7760,7 +7768,7 @@ def _draw_orderflow_axis_value(
 
 
 class CvdChartStrip(QWidget):
-    """A compact lower pane aligned to the primary native chart's time axis."""
+    """CVD pane aligned to the primary native chart's time axis."""
 
     def __init__(self, chart_view: Any, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -7775,9 +7783,11 @@ class CvdChartStrip(QWidget):
         self._show_name = True
         self._show_value = True
         self._show_reference_line = False
-        self.setFixedHeight(106)
+        self.setMinimumHeight(106)
         chart_view.chart().plotAreaChanged.connect(self.update)
         chart_view.xRangeChanged.connect(self.update)
+        chart_view.hoverTimeChanged.connect(lambda _time: self.update())
+        chart_view.externalHoverChanged.connect(self.update)
 
     def set_style(
         self, *, show_fill: bool, show_name: bool, show_value: bool, show_reference_line: bool,
@@ -7813,12 +7823,20 @@ class CvdChartStrip(QWidget):
             painter.end()
             return
         plot = view.chart().plotArea()
-        left = max(0.0, float(plot.left()))
-        right = min(float(self.width()), float(plot.right()))
-        top = float(painter.fontMetrics().height()) + 9.0
+        x_offset = view.viewport().mapToGlobal(QPointF(0, 0)).x() - self.mapToGlobal(QPointF(0, 0)).x()
+        left = float(plot.left()) + x_offset
+        right = float(plot.right()) + x_offset
+        top = float(painter.fontMetrics().height()) + 13.0
         bottom = float(self.height()) - 5.0
         x_min, x_max = view.current_x_range()
         span_x = max(float(x_max - x_min), 1.0)
+        pane_plot = QRectF(left, top, max(right - left, 1.0), max(bottom - top, 1.0))
+        hover_index = view.crosshair_candle_index()
+        hover_x: float | None = None
+        if hover_index is not None and hover_index < len(self._times_ms):
+            hover_x = view._x_for_index(hover_index, plot) + x_offset
+        painter.setPen(QPen(QColor(self._theme["axis"]), 1.0))
+        painter.drawLine(QPointF(left, top), QPointF(right, top))
         start = max(0, bisect_right(self._times_ms, x_min) - 1)
         stop = min(len(self._times_ms), bisect_right(self._times_ms, x_max) + 1)
         visible = [
@@ -7828,8 +7846,9 @@ class CvdChartStrip(QWidget):
         valid_values = [float(value) for i in visible for value in (self._cvd[i], self._ema[i]) if value is not None]
         if not valid_values:
             painter.setPen(QColor(self._theme["text"]))
-            painter.drawText(QRectF(left + 4, top, max(right - left - 8, 10), bottom - top), Qt.AlignmentFlag.AlignCenter,
-                             f"CVD · 当前可见区无数据 · {self._status}")
+            painter.drawText(pane_plot, Qt.AlignmentFlag.AlignCenter, f"CVD · 当前可见区无数据 · {self._status}")
+            if hover_x is not None:
+                self._draw_crosshair(painter, hover_x, top, bottom)
             painter.end()
             return
         low, high = min(valid_values), max(valid_values)
@@ -7841,7 +7860,6 @@ class CvdChartStrip(QWidget):
             y = bottom - (value - low) / max(high - low, 1e-9) * (bottom - top)
             return QPointF(x, y)
 
-        pane_plot = QRectF(left, top, max(right - left, 1.0), max(bottom - top, 1.0))
         painter.save()
         painter.setClipRect(pane_plot)
         if low <= 0 <= high:
@@ -7879,9 +7897,9 @@ class CvdChartStrip(QWidget):
             last_valid = index
         painter.setBrush(Qt.BrushStyle.NoBrush)
         foreground = QColor(self._theme["foreground"])
-        painter.setPen(QPen(foreground, 1.75))
+        painter.setPen(QPen(foreground, 2.0))
         painter.drawPath(line)
-        ema_pen = QPen(QColor(self._theme["note"]), 1.2, Qt.PenStyle.DashLine)
+        ema_pen = QPen(QColor(self._theme["note"]), 1.4, Qt.PenStyle.DashLine)
         painter.setPen(ema_pen)
         painter.drawPath(ema_line)
         last_index = visible[-1]
@@ -7893,18 +7911,35 @@ class CvdChartStrip(QWidget):
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(foreground)
         painter.drawEllipse(last_point, 2.6, 2.6)
+        value_point, displayed_value = last_point, last_value
+        if hover_x is not None and hover_index is not None:
+            self._draw_crosshair(painter, hover_x, top, bottom)
+            displayed_value = self._cvd[hover_index]
+            if displayed_value is not None:
+                value_point = point(hover_index, displayed_value)
+                painter.setPen(QPen(QColor(self._theme["note"]), 2.0))
+                painter.setBrush(QColor(self._theme["background"]))
+                painter.drawEllipse(value_point, 4.0, 4.0)
         painter.restore()
-        if self._show_value:
+        if self._show_value and displayed_value is not None:
             _draw_orderflow_axis_value(
-                painter, self.rect(), pane_plot, last_point.y(), f"{last_value:+,.2f}", self._theme,
+                painter, self.rect(), pane_plot, value_point.y(), f"{displayed_value:+,.2f}", self._theme,
             )
         painter.setPen(QColor(self._theme["text"]))
         prefix = "CVD（张） · EMA 14 · " if self._show_name else ""
+        hover_label = ""
+        if hover_x is not None and self._show_value:
+            hover_label = "选中缺数据 · " if displayed_value is None else f"选中 {displayed_value:+,.2f} · "
         header_text = painter.fontMetrics().elidedText(
-            prefix + self._status, Qt.TextElideMode.ElideRight, max(1, int(right - left - 8)),
+            prefix + hover_label + self._status, Qt.TextElideMode.ElideRight, max(1, int(right - left - 8)),
         )
         painter.drawText(QPointF(left + 4.0, painter.fontMetrics().ascent() + 4.0), header_text)
         painter.end()
+
+    @staticmethod
+    def _draw_crosshair(painter: QPainter, x: float, top: float, bottom: float) -> None:
+        painter.setPen(QPen(QColor(_CHART_CROSSHAIR_COLOR), 1.0, Qt.PenStyle.DashLine))
+        painter.drawLine(QPointF(x, top), QPointF(x, bottom))
 
 
 def _build_source_report(
@@ -10551,7 +10586,7 @@ class KlineAnalysisWindow(QMainWindow):
         self._orderflow_settings_button.setToolTip("设置 AVWAP 与 CVD 的显示参数")
         self._orderflow_settings_button.setEnabled(InteractiveKlineChartView is not None and self._use_native_chart)
         self._avwap_help_button = QPushButton("AVWAP帮助")
-        self._avwap_help_button.setToolTip("查看锚定 VWAP 的简单用法")
+        self._avwap_help_button.setToolTip("查看 AVWAP 和 CVD 的用法")
         self._avwap_help_button.setEnabled(InteractiveKlineChartView is not None and self._use_native_chart)
         self._avwap_help_button.clicked.connect(self._show_avwap_help)
         orderflow_menu = QMenu(self._orderflow_settings_button)
@@ -12434,10 +12469,11 @@ class KlineAnalysisWindow(QMainWindow):
 
     def _show_avwap_help(self) -> None:
         dialog = QDialog(self)
-        dialog.setWindowTitle("AVWAP 简单用法")
-        dialog.resize(560, 390)
+        dialog.setWindowTitle("AVWAP 与 CVD 帮助")
+        dialog.resize(680, 530)
         layout = QVBoxLayout(dialog)
-        help_text = QTextEdit(dialog)
+        tabs = QTabWidget(dialog)
+        help_text = QTextEdit(tabs)
         help_text.setReadOnly(True)
         help_text.setPlainText(
             "AVWAP（锚定成交量加权均价）从你选定的一根 K 线开始，按成交量加权计算之后的平均价格。\n\n"
@@ -12452,11 +12488,35 @@ class KlineAnalysisWindow(QMainWindow):
             "结合收盘位置、成交量和高低点结构观察。短暂穿越后收回，与持续运行在线的另一侧，情况不同。\n\n"
             "4. 行情结构变化时重新评估锚点\n"
             "旧锚点不再代表当前要分析的行情时，可另选一个有明确含义的锚点。不同锚点回答的是不同问题。\n\n"
-            "5. 锚点少而清楚\n"
-            "可先保留一个重要高点和一个重要低点，避免多条线互相干扰。\n\n"
+            "5. 在本地版调整锚点\n"
+            "默认从最近 100 根 K 线里找最低点。拖动图上的圆点可改用手动锚点，清除锚点后恢复自动定位。\n\n"
             "提示：AVWAP 是观察参考，不保证构成支撑或压力，也不应单独作为买卖信号。"
         )
-        layout.addWidget(help_text)
+        tabs.addTab(help_text, "AVWAP")
+        cvd_help = QTextEdit(tabs)
+        cvd_help.setReadOnly(True)
+        cvd_help.setPlainText(
+            "CVD（累计成交量差）\n"
+            "本地版取 OKX 对应永续或交割合约的主动买卖量，单位为张。每根 K 线用主动买入量减去主动卖出量，"
+            "再把差值逐根累加。EMA 14 是 CVD 本身的平滑线。\n\n"
+            "统计周期和数据覆盖\n"
+            "切到 5 分钟图，取每 5 分钟的买卖量；切到 1 小时图，取每小时的买卖量。"
+            "本地最多回补 1,000 个统计点，所以 5 分钟图最多约 3.5 天，1 小时图最多约 41.7 天。\n"
+            "覆盖 1000/1200 根，表示主图加载了 1,200 根 K 线，其中 1,000 根有对应的 CVD 数据。"
+            "缺失处断线，下一段有效数据重新累计。\n\n"
+            "何时开启每日重置\n"
+            "1 小时或 4 小时图看跨天趋势和背离，通常用默认的连续累计。"
+            "专看当天的主动买卖力量时，可在日线以下周期开启按日重置，每天北京时间 00:00 重新累计。"
+            "比较背离时，在同一段连续数据里对照两个高点或低点。\n\n"
+            "结合价格看主动买卖力量\n"
+            "• 价格与 CVD 同向，说明这段价格变化得到该合约主动买卖量差的配合。\n"
+            "• 价格创新高但 CVD 未同步创新高，或价格创新低但 CVD 未同步创新低，可以留意是否出现背离。\n"
+            "• 在 AVWAP 或 VP 成交密集区附近，CVD 明显变化而价格推进有限，可以观察是否有被动挂单吸收。"
+            "再结合价格能否守住或收回关键位置。\n\n"
+            "在主图移动光标，CVD 会标出同一根 K 线及其数值。拖动两图之间的分隔条可调整 CVD 高度。"
+        )
+        tabs.addTab(cvd_help, "CVD")
+        layout.addWidget(tabs)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close, parent=dialog)
         buttons.rejected.connect(dialog.reject)
         buttons.accepted.connect(dialog.accept)
@@ -16466,10 +16526,19 @@ class KlineAnalysisWindow(QMainWindow):
             title="正在准备主图...",
             allow_draw_clicks=True,
         )
-        primary_layout.addWidget(self._native_chart_view, 1)
-        self._cvd_strip = CvdChartStrip(self._native_chart_view, primary_frame)
+        primary_splitter = QSplitter(Qt.Orientation.Vertical, primary_frame)
+        primary_splitter.setChildrenCollapsible(False)
+        primary_splitter.setHandleWidth(7)
+        primary_splitter.setStyleSheet(
+            "QSplitter::handle { background: #d7e0ea; }"
+            "QSplitter::handle:hover { background: #93c5fd; }"
+        )
+        primary_splitter.addWidget(self._native_chart_view)
+        self._cvd_strip = CvdChartStrip(self._native_chart_view, primary_splitter)
+        primary_splitter.addWidget(self._cvd_strip)
+        primary_splitter.setSizes([360, 165])
         self._cvd_strip.hide()
-        primary_layout.addWidget(self._cvd_strip, 0)
+        primary_layout.addWidget(primary_splitter, 1)
         chart_splitter.addWidget(primary_frame)
 
         secondary_frame = QFrame()
