@@ -12139,11 +12139,8 @@ class UiStrategySessionsMixin:
             for record in getattr(self, "_strategy_trade_ledger_records", [])
             if str(record.session_id or "").strip() and str(record.exit_order_id or "").strip()
         }
-        credential_by_api = {
-            str(record.api_name or "").strip(): self._credentials_for_profile_or_none(str(record.api_name or "").strip())
-            for record in history_records
-            if str(record.api_name or "").strip()
-        }
+        api_names = dict.fromkeys(str(record.api_name or "").strip() for record in history_records)
+        credential_by_api = {name: self._credentials_for_profile_or_none(name) for name in api_names if name}
         threading.Thread(
             target=self._historical_manual_close_repair_worker,
             args=(history_records, known_exit_orders, credential_by_api),
@@ -12156,7 +12153,11 @@ class UiStrategySessionsMixin:
         known_exit_orders: set[tuple[str, str]],
         credential_by_api: dict[str, Credentials | None],
     ) -> None:
-        from okx_quant.strategy_trade_ledger_backfill import backfill_strategy_trade_ledger, parse_trade_rounds_for_history_record
+        from okx_quant.strategy_trade_ledger_backfill import (
+            backfill_strategy_trade_ledger,
+            index_session_logs,
+            parse_trade_rounds_for_history_record,
+        )
         from okx_quant.app_paths import state_dir_path
 
         repaired_count = 0
@@ -12167,6 +12168,8 @@ class UiStrategySessionsMixin:
         cache_order_ids: dict[tuple[str, str], set[str]] = {}
         strategy_ids: set[str] = set()
         try:
+            state_dir = state_dir_path()
+            log_index = index_session_logs(state_dir)
             for history in history_records:
                 if queried_count >= 20:
                     notes.append("待回补人工平仓超过 20 笔，本次仅处理前 20 笔。")
@@ -12190,7 +12193,8 @@ class UiStrategySessionsMixin:
                 }
                 rounds = parse_trade_rounds_for_history_record(
                     history_payload,
-                    state_dir=state_dir_path(),
+                    state_dir=state_dir,
+                    log_index=log_index,
                 )
                 for round_info in rounds:
                     exit_order_id = str(round_info.exit_order_id or "").strip()
@@ -12447,22 +12451,32 @@ class UiStrategySessionsMixin:
         self,
         records: list[StrategyTradeLedgerRecord],
     ) -> list[StrategyTradeLedgerRecord]:
+        def keys(row: StrategyTradeLedgerRecord) -> set[tuple[str, ...]]:
+            result = UiStrategySessionsMixin._strategy_trade_ledger_link_keys(row)
+            result.add(UiStrategySessionsMixin._strategy_trade_ledger_business_key(row))
+            return result
+
         deduped: list[StrategyTradeLedgerRecord] = []
+        # A replacement may share a different order with another row. Preserve
+        # the old first-match rule, and remove keys of the superseded row.
+        by_key: dict[tuple[str, ...], set[int]] = {}
         for record in records:
-            duplicate_index = next(
-                (
-                    index
-                    for index, existing in enumerate(deduped)
-                    if self._strategy_trade_ledger_same_trade(existing, record)
-                ),
-                None,
-            )
-            if duplicate_index is None:
+            record_keys = keys(record)
+            index = min((i for key in record_keys for i in by_key.get(key, ())), default=None)
+            if index is None:
+                index = len(deduped)
                 deduped.append(record)
-                continue
-            existing = deduped[duplicate_index]
-            if self._strategy_trade_ledger_record_quality(record) >= self._strategy_trade_ledger_record_quality(existing):
-                deduped[duplicate_index] = record
+            else:
+                existing = deduped[index]
+                if self._strategy_trade_ledger_record_quality(record) < self._strategy_trade_ledger_record_quality(existing):
+                    continue
+                for key in keys(existing):
+                    by_key[key].remove(index)
+                    if not by_key[key]:
+                        del by_key[key]
+                deduped[index] = record
+            for key in record_keys:
+                by_key.setdefault(key, set()).add(index)
         deduped.sort(
             key=lambda item: (item.closed_at.isoformat(timespec="seconds"), item.record_id),
             reverse=True,

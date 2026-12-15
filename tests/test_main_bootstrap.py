@@ -10,6 +10,18 @@ from okx_quant import app_meta, server_console
 
 
 class MainBootstrapTest(unittest.TestCase):
+    def test_server_workbench_import_does_not_require_analysis_libraries(self) -> None:
+        subprocess.run(
+            [
+                bootstrap.sys.executable,
+                "-c",
+                "import sys; from okx_quant import app_meta; app_meta.APP_DISTRIBUTION = 'server'; "
+                "sys.modules.update(pandas=None, numpy=None); from okx_quant.ui import QuantApp",
+            ],
+            cwd=bootstrap.ROOT,
+            check=True,
+        )
+
     def test_installed_dependencies_launch_without_pip_and_preserve_arguments(self) -> None:
         with (
             patch.object(bootstrap, "_dependencies_ready", return_value=True),

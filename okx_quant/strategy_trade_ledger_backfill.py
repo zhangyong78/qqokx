@@ -120,7 +120,7 @@ def _line_datetime_from_match(match: re.Match[str], *, default_year: int) -> dat
     month = int(match.group("month"))
     day = int(match.group("day"))
     clock = match.group("clock")
-    return datetime.strptime(f"{default_year:04d}-{month:02d}-{day:02d} {clock}", "%Y-%m-%d %H:%M:%S")
+    return datetime.fromisoformat(f"{default_year:04d}-{month:02d}-{day:02d} {clock}")
 
 
 def _extract_regex_decimal(pattern: re.Pattern[str], text: str) -> Decimal | None:
@@ -142,7 +142,7 @@ def _extract_signal_bar_at(message: str) -> datetime | None:
     if matched is None:
         return None
     try:
-        return datetime.strptime(matched.group("value"), "%Y-%m-%d %H:%M:%S")
+        return datetime.fromisoformat(matched.group("value"))
     except ValueError:
         return None
 
@@ -188,25 +188,22 @@ def _close_reason_hint(message: str) -> str:
 def _parse_session_log_events(path: Path, *, session_id: str, api_name: str) -> list[SessionLogEvent]:
     if not path.exists():
         return []
-    try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except UnicodeDecodeError:
-        lines = path.read_text(encoding="utf-8-sig").splitlines()
     default_year = _parse_year_from_log_path(path) or datetime.now().year
     events: list[SessionLogEvent] = []
-    for line in lines:
-        matched = _SESSION_LOG_LINE_RE.match(line.strip())
-        if matched is None:
-            continue
-        if matched.group("session") != session_id or matched.group("api") != api_name:
-            continue
-        events.append(
-            SessionLogEvent(
-                at=_line_datetime_from_match(matched, default_year=default_year),
-                message=matched.group("message").strip(),
-                symbol=matched.group("symbol").strip().upper(),
+    with path.open(encoding="utf-8-sig") as lines:
+        for line in lines:
+            matched = _SESSION_LOG_LINE_RE.match(line.strip())
+            if matched is None:
+                continue
+            if matched.group("session") != session_id or matched.group("api") != api_name:
+                continue
+            events.append(
+                SessionLogEvent(
+                    at=_line_datetime_from_match(matched, default_year=default_year),
+                    message=matched.group("message").strip(),
+                    symbol=matched.group("symbol").strip().upper(),
+                )
             )
-        )
     return events
 
 
@@ -220,26 +217,39 @@ def _parse_year_from_log_path(path: Path) -> int | None:
     return int(matched.group(0))
 
 
+def index_session_logs(state_dir: Path) -> dict[str, list[Path]]:
+    """Scan once per repair pass. Never reuse a directory snapshot across launches."""
+    index: dict[str, list[Path]] = {}
+    for path in (state_dir.parent / "logs" / "strategy_sessions").rglob("*.log"):
+        for session_id in re.findall(r"__(S\d+)(?=__)", path.name, re.IGNORECASE):
+            index.setdefault(session_id.upper(), []).append(path)
+    return index
+
+
 def _candidate_session_log_paths(
     *,
     state_dir: Path,
     session_id: str,
     api_name: str,
     explicit_log_file: str,
+    log_index: dict[str, list[Path]] | None,
 ) -> list[Path]:
     paths: dict[str, Path] = {}
     explicit = Path(explicit_log_file) if explicit_log_file else None
     if explicit is not None:
         paths[str(explicit)] = explicit
     logs_root = state_dir.parent / "logs" / "strategy_sessions"
-    if logs_root.exists():
-        pattern = f"**/*__{api_name}__{session_id}__*.log"
-        for item in logs_root.glob(pattern):
+    pattern = f"*__{api_name}__{session_id}__*.log"
+    candidates = logs_root.rglob(pattern) if log_index is None else log_index.get(session_id, ())
+    for item in candidates:
+        if item.match(pattern):
             paths[str(item)] = item
     return sorted(paths.values(), key=lambda item: str(item))
 
 
-def parse_trade_rounds_for_history_record(history_record: dict[str, object], *, state_dir: Path) -> list[ParsedTradeRound]:
+def parse_trade_rounds_for_history_record(
+    history_record: dict[str, object], *, state_dir: Path, log_index: dict[str, list[Path]] | None = None
+) -> list[ParsedTradeRound]:
     session_id = str(history_record.get("session_id") or "").strip()
     api_name = str(history_record.get("api_name") or "").strip()
     if not session_id or not api_name:
@@ -250,6 +260,7 @@ def parse_trade_rounds_for_history_record(history_record: dict[str, object], *, 
         session_id=session_id,
         api_name=api_name,
         explicit_log_file=str(history_record.get("log_file_path") or ""),
+        log_index=log_index,
     ):
         events.extend(_parse_session_log_events(path, session_id=session_id, api_name=api_name))
     if not events:
@@ -814,23 +825,25 @@ def backfill_strategy_trade_ledger(
 
     normalized_targets = {str(item).strip() for item in strategy_ids if str(item).strip()}
     existing_ids = {str(item.get("record_id") or "").strip() for item in ledger_records}
-    existing_keys = {_business_key(item) for item in ledger_records}
-    existing_trade_links = {
-        link_key
-        for item in ledger_records
-        for link_key in _trade_link_keys(item)
-    }
+    # Both duplicate checks include session_id. Keep original first-match order
+    # and read the current row even after replacing a manual-close placeholder.
+    ledger_indices: dict[str, list[int]] = {}
+    for index, item in enumerate(ledger_records):
+        ledger_indices.setdefault(str(item.get("session_id") or "").strip(), []).append(index)
 
     caches: dict[tuple[str, str], _ApiEnvironmentHistoryCache] = {}
     scanned_history_count = 0
     candidate_round_count = 0
     added_record_count = 0
+    log_index = None
     for history_record in history_records:
         strategy_id = str(history_record.get("strategy_id") or "").strip()
         if strategy_id not in normalized_targets:
             continue
         scanned_history_count += 1
-        rounds = parse_trade_rounds_for_history_record(history_record, state_dir=resolved_state_dir)
+        if log_index is None:
+            log_index = index_session_logs(resolved_state_dir)
+        rounds = parse_trade_rounds_for_history_record(history_record, state_dir=resolved_state_dir, log_index=log_index)
         if not rounds:
             continue
         environment = str((history_record.get("config_snapshot") or {}).get("environment") or "").strip() or "live"
@@ -850,12 +863,13 @@ def backfill_strategy_trade_ledger(
                 continue
             business_key = _business_key(record)
             record_trade_links = _trade_link_keys(record)
+            indices = ledger_indices.setdefault(round_info.session_id, [])
             duplicate_index = next(
                 (
                     index
-                    for index, existing_record in enumerate(ledger_records)
-                    if _business_key(existing_record) == business_key
-                    or bool(_trade_link_keys(existing_record) & record_trade_links)
+                    for index in indices
+                    if _business_key(ledger_records[index]) == business_key
+                    or bool(_trade_link_keys(ledger_records[index]) & record_trade_links)
                 ),
                 None,
             )
@@ -865,13 +879,10 @@ def backfill_strategy_trade_ledger(
                     record["record_id"] = str(existing_record.get("record_id") or record["record_id"])
                     record["round_id"] = str(existing_record.get("round_id") or record.get("round_id") or "")
                     ledger_records[duplicate_index] = record
-                    existing_keys.add(business_key)
-                    existing_trade_links.update(record_trade_links)
                     added_record_count += 1
                 continue
+            indices.append(len(ledger_records))
             ledger_records.append(record)
-            existing_keys.add(business_key)
-            existing_trade_links.update(record_trade_links)
             added_record_count += 1
 
     updated_history_count = _rebuild_history_financials(history_records, ledger_records)

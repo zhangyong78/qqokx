@@ -7568,6 +7568,14 @@ class StrategyTradeTrackingTest(TestCase):
         self.assertEqual(len(result), 1)
         self.assertEqual(result[0].record_id, "S01-round-1")
 
+        # Once replaced, the old placeholder's order ID can no longer match.
+        from dataclasses import replace
+
+        placeholder = replace(recovered, exit_order_id="OLD")
+        other = replace(native, record_id="other", round_id="round-2", entry_order_id="ENTRY-2", exit_order_id="OLD")
+        result = QuantApp._dedupe_strategy_trade_ledger_records(app, [placeholder, native, other])
+        self.assertEqual({row.record_id for row in result}, {"S01-round-1", "other"})
+
     def test_dedupe_strategy_trade_ledger_matches_recovery_session_by_exchange_order(self) -> None:
         original = StrategyTradeLedgerRecord(
             record_id="S238-round-1",

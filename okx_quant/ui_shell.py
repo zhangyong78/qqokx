@@ -41,7 +41,6 @@ if APP_DISTRIBUTION != "server":
     from okx_quant.btc_research_workbench_ui import BtcResearchWorkbenchWindow
     from okx_quant.deribit_volatility_monitor_ui import DeribitVolatilityMonitorWindow
     from okx_quant.deribit_volatility_ui import DeribitVolatilityWindow
-from okx_quant.email_schedule_manager_ui import EmailScheduleManagerWindow
 from okx_quant.daily_filters import daily_boundary_anchor_offset_ms
 from okx_quant.daily_trade_report import (
     DailyTrade,
@@ -73,7 +72,6 @@ from okx_quant.engine import (
     supports_fixed_entry_side_mode,
 )
 from okx_quant.indicators import atr
-from okx_quant.journal_ui import JournalWindow
 from okx_quant.log_utils import (
     append_log_line,
     append_preformatted_log_line,
@@ -182,9 +180,6 @@ from okx_quant.protection_replay_ui import ProtectionReplayLaunchState, Protecti
 from okx_quant.pricing import format_decimal, format_decimal_by_increment, format_decimal_fixed, snap_to_increment
 from okx_quant.stop_execution import assess_stop_execution
 from okx_quant.strategy_profiles import StrategyProfile, build_strategy_profile_from_config
-from okx_quant.signal_monitor_ui import SignalMonitorWindow
-from okx_quant.signal_replay_mock_ui import SignalReplayMockWindow
-from okx_quant.replay_training_ui import ReplayTrainingWindow
 from okx_quant.trader_desk import (
     TraderDeskSnapshot,
     TraderDraftRecord,
@@ -203,7 +198,6 @@ from okx_quant.trader_desk import (
     trader_slots_for,
     trader_used_quota_steps,
 )
-from okx_quant.trader_desk_ui import TraderDeskWindow
 from okx_quant.semi_auto_desk import (
     SemiAutoDeskSnapshot,
     SemiAutoPoolRecord,
@@ -8619,6 +8613,8 @@ class QuantApp(UiPositionsMixin, UiProtectionMixin, UiBacktestEntryMixin, UiStra
             self._signal_monitor_window.show()
             return
 
+        from okx_quant.signal_monitor_ui import SignalMonitorWindow
+
         self._signal_monitor_window = SignalMonitorWindow(
             self.root,
             logger=self._enqueue_log,
@@ -8661,6 +8657,8 @@ class QuantApp(UiPositionsMixin, UiProtectionMixin, UiBacktestEntryMixin, UiStra
             self._journal_window.show()
             return
 
+        from okx_quant.journal_ui import JournalWindow
+
         self._journal_window = JournalWindow(
             self.root,
             logger=self._enqueue_log,
@@ -8670,6 +8668,8 @@ class QuantApp(UiPositionsMixin, UiProtectionMixin, UiBacktestEntryMixin, UiStra
         if self._email_schedule_manager_window is not None and self._email_schedule_manager_window.window.winfo_exists():
             self._email_schedule_manager_window.show()
             return
+
+        from okx_quant.email_schedule_manager_ui import EmailScheduleManagerWindow
 
         self._email_schedule_manager_window = EmailScheduleManagerWindow(
             self.root,
@@ -8681,12 +8681,16 @@ class QuantApp(UiPositionsMixin, UiProtectionMixin, UiBacktestEntryMixin, UiStra
         if self._replay_training_window is not None and self._replay_training_window.win.winfo_exists():
             self._replay_training_window.win.lift()
             return
+        from okx_quant.replay_training_ui import ReplayTrainingWindow
+
         self._replay_training_window = ReplayTrainingWindow(self.root, configured_data_root() or data_root())
 
     def open_signal_replay_mock_window(self) -> None:
         if self._signal_replay_mock_window is not None and self._signal_replay_mock_window.window.winfo_exists():
             self._signal_replay_mock_window.show()
             return
+
+        from okx_quant.signal_replay_mock_ui import SignalReplayMockWindow
 
         self._signal_replay_mock_window = SignalReplayMockWindow(
             self.root,
@@ -8698,6 +8702,8 @@ class QuantApp(UiPositionsMixin, UiProtectionMixin, UiBacktestEntryMixin, UiStra
         if self._trader_desk_window is not None and self._trader_desk_window.window.winfo_exists():
             self._trader_desk_window.show()
             return
+
+        from okx_quant.trader_desk_ui import TraderDeskWindow
 
         self._trader_desk_window = TraderDeskWindow(
             self.root,

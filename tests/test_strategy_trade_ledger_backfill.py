@@ -4,11 +4,39 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from okx_quant.strategy_trade_ledger_backfill import backfill_strategy_trade_ledger, parse_trade_rounds_for_history_record
 
 
 class StrategyTradeLedgerBackfillTest(unittest.TestCase):
+    def test_backfill_scans_log_tree_once_and_refreshes_it_next_pass(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            state = root / "state"
+            state.mkdir()
+            logs = root / "logs" / "strategy_sessions" / "2026-09-10"
+            logs.mkdir(parents=True)
+            records = [
+                dict(record_id=f"H{i}", session_id=f"S{i}", api_name="test", strategy_id="ema55_slope_short",
+                     strategy_name="均线斜率做空", started_at="2026-09-10T03:00:00", direction_label="只做空")
+                for i in (1, 10)
+            ]
+            (state / "strategy_history.json").write_text(json.dumps({"records": records}), encoding="utf-8")
+            for i in (1, 10):
+                (logs / f"a__test__S{i}__open.log").write_text(
+                    f"[09-10 03:00:32] [test] [S{i} 做空 BTC-USDT-SWAP] 本地下单成交 | ordId=E{i} | 成交均价=50000 | 成交数量=1张",
+                    encoding="utf-8",
+                )
+            with patch.object(Path, "rglob", autospec=True, side_effect=Path.rglob) as scan:
+                self.assertEqual(backfill_strategy_trade_ledger(state_dir=state).candidate_round_count, 0)
+                self.assertEqual(scan.call_count, 1)
+            (logs / "b__test__S10__close.log").write_text(
+                "[09-10 05:00:00] [test] [S10 做空 BTC-USDT-SWAP] 平仓已成交 | ordId=X10 | 成交均价=49500 | 成交数量=1张",
+                encoding="utf-8",
+            )
+            self.assertEqual(backfill_strategy_trade_ledger(state_dir=state).candidate_round_count, 1)
+
     def test_parse_manual_close_submission_is_backfilled_only_when_cache_confirms_fill(self) -> None:
         with TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)

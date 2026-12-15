@@ -2,9 +2,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
-import pandas as pd
+if TYPE_CHECKING:
+    import pandas as pd
 
 from okx_quant.indicators import atr, ema
 from okx_quant.models import Candle, SignalDecision, StrategyConfig
@@ -87,6 +88,8 @@ def calculate_triple_ema(
 
 def get_latest_snapshot(signal_frame: pd.DataFrame) -> TripleTrendSnapshot:
     """获取最新一根 K 线的三均线状态。"""
+    import pandas as pd
+
     if signal_frame.empty:
         raise ValueError("signal_frame 为空")
 
@@ -110,6 +113,8 @@ def generate_signal(
     allow_short: bool = True,
 ) -> TripleTrendSignal | None:
     """按最新趋势生成开仓信号；持仓后不因趋势状态变化退出或反手。"""
+    import pandas as pd
+
     if signal_frame.empty:
         return None
 
