@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import os
 import re
+import sys
 import threading
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -10,6 +13,7 @@ from okx_quant.app_paths import logs_dir_path as _logs_dir_path
 
 _TIMESTAMP_PREFIX_RE = re.compile(r"^\[(?:\d{4}-)?\d{2}-\d{2} \d{2}:\d{2}:\d{2}\](?:\s|$)")
 _LOG_FILE_LOCK = threading.Lock()
+_next_daily_log_warning_at = 0.0
 _STRATEGY_LOGS_DIR_NAME = "strategy_sessions"
 _SAFE_LOG_TOKEN_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
@@ -127,6 +131,7 @@ def append_log_line(
     now: datetime | None = None,
     base_dir: str | Path | None = None,
 ) -> str:
+    global _next_daily_log_warning_at
     target_time = now or datetime.now()
     line = ensure_log_timestamp(
         message,
@@ -134,9 +139,30 @@ def append_log_line(
     )
     if not line:
         return line
-    path = daily_log_file_path(for_time=target_time, base_dir=base_dir)
+    warning = None
     with _LOG_FILE_LOCK:
-        _append_line_to_file(path, line)
+        try:
+            path = daily_log_file_path(for_time=target_time, base_dir=base_dir)
+            _append_line_to_file(path, line)
+        except OSError as exc:
+            # A sharing or permission failure must not interrupt a strategy or its notifier.
+            try:
+                fallback = logs_dir(base_dir=base_dir) / (
+                    f"{target_time:%Y-%m-%d}.fallback-{os.getpid()}.log"
+                )
+                _append_line_to_file(fallback, line)
+                detail = f"本条已写入备用日志 {fallback}"
+            except OSError as fallback_exc:
+                detail = f"备用日志也无法写入 | {fallback_exc}"
+            now_monotonic = time.monotonic()
+            if now_monotonic >= _next_daily_log_warning_at:
+                _next_daily_log_warning_at = now_monotonic + 60
+                warning = ensure_log_timestamp(f"[总日志写入失败] {exc} | {detail}")
+    if warning is not None:
+        try:
+            print(warning, file=sys.stderr, flush=True)
+        except (OSError, ValueError):
+            pass
     return line
 
 

@@ -49,6 +49,7 @@
   const bookReads=new Map();
   let bookOrdersRequest=null;
   function dockChartInBook(show){
+    if (!show && avwapSelecting) { avwapSelecting = false; syncAvwap(); }
     bookChartShown=!!show;
     if(bookChartShown){syncBookInstrumentToChart();bookChartSlot.append(chartCard);chartCard.hidden=false;$('bookChartPane').hidden=false;}
     else{mainChartSlot.append(chartCard);$('bookChartPane').hidden=true;}
@@ -62,7 +63,7 @@
     const {instId,instType}=bookSelection;
     if(!instId)return;
     if(!catalog.some(row=>row.instId===instId))catalog.unshift({instId,instType,code:instId.split('-')[0],name:instId,tickSz:'',equity:false,tradable:false});
-    if(symbol!==instId){resetQuickPosition();resetChartOrders();symbol=instId;renderPairs();loadChart(false);}
+    if(symbol!==instId){avwapSelecting=false;resetQuickPosition();resetChartOrders();symbol=instId;renderPairs();loadChart(false);}
   }
   async function openBookInstrumentInMain(){
     const {instId,instType}=bookSelection;
@@ -90,12 +91,41 @@
   let marketQuoteUsable = false;
   let chartOrders = [];
   let chartOrderRequest = null;
-  const chartDisplay = {orders:true,position:false,average:false,reverse:false,ema:true,xzzb:false,structure:false};
+  const chartDisplay = {orders:true,position:false,average:false,reverse:false,ema:true,xzzb:false,structure:false,visibleVp:false,fixedVp:false};
   try {Object.assign(chartDisplay,JSON.parse(localStorage.getItem('rrChartDisplay')||'{}'));} catch {}
   chartDisplay.orders=chartDisplay.orders!==false;
+  chartDisplay.orderLabels=chartDisplay.orderLabels!==false;
   chartDisplay.position=chartDisplay.position===true;
-  for (const key of ['average','reverse','xzzb','structure','ema15ma50']) chartDisplay[key]=chartDisplay[key]===true;
+  for (const key of ['average','reverse','xzzb','structure','ema15ma50','visibleVp','fixedVp']) chartDisplay[key]=chartDisplay[key]===true;
   chartDisplay.ema=chartDisplay.ema!==false;
+  const avwapPrefs = {enabled:false, showName:true, showValue:true, showReference:true, showFill:true};
+  const avwapAnchors = {};
+  try {
+    Object.assign(avwapPrefs, JSON.parse(localStorage.getItem('rrAvwapDisplay') || '{}'));
+    Object.assign(avwapAnchors, JSON.parse(localStorage.getItem('rrAvwapAnchors') || '{}'));
+  } catch {}
+  const avwapSteps = {'5m':300000, '15m':900000, '1H':3600000, '4H':14400000, '1D':86400000, '1W':604800000};
+  let avwapSelecting = false;
+  function saveAvwapAnchor(ms) {
+    if (ms === null) delete avwapAnchors[symbol];
+    else if (Number.isFinite(ms)) avwapAnchors[symbol] = ms;
+    else return;
+    localStorage.setItem('rrAvwapAnchors', JSON.stringify(avwapAnchors));
+    avwapSelecting = false;
+    syncAvwap();
+  }
+  function syncAvwap() {
+    const anchorMs = Number.isFinite(avwapAnchors[symbol]) ? avwapAnchors[symbol] : null;
+    $('avwapDetails').hidden = !avwapPrefs.enabled;
+    $('avwapPicking').hidden = !avwapSelecting;
+    $('selectAvwapAnchor').disabled = !data?.candles.length;
+    $('resetAvwapAnchor').disabled = anchorMs === null;
+    $('avwapAnchorStatus').textContent = anchorMs === null ? '自动 · 近 100 根最低点'
+      : '手动 · ' + new Date(anchorMs).toLocaleString('zh-CN',{year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'});
+    RRChart.setAvwap?.({...avwapPrefs, anchorMs, stepMs:avwapSteps[tf], selecting:avwapSelecting, symbol,
+      onAnchor:saveAvwapAnchor, onStatus:text => { $('avwapStatus').textContent = text; }
+    });
+  }
   let quickPositionRows=[]; const quickPositionCache=new Map();
   const prices = ['entry','stop','target'];
   const item = () => catalog.find(row => row.instId === symbol);
@@ -162,6 +192,7 @@
   function toggleFavorite(row){const exists=favorites.some(item=>item.instId===row.instId);favorites=exists?favorites.filter(item=>item.instId!==row.instId):[...favorites,{instId:row.instId,instType:row.instType}];localStorage.setItem('rrWatchlist',JSON.stringify(favorites));renderPairs();}
   function select(id) {
     if (id !== symbol) {
+      avwapSelecting=false;
       resetQuickPosition();
       resetChartOrders();
     }
@@ -575,6 +606,8 @@
     if(!rrSummary){rrSummary=make('p','','status');rrSummary.id='rrChartSummary';rrSummary.style.margin='8px 16px';$('footEntry').closest('.chart-foot').after(rrSummary);}
     if(valid){const risk=Number($('risk').value),ratio=Math.abs(plan.target-plan.entry)/Math.abs(plan.entry-plan.stop);rrSummary.textContent='盈亏比 '+ratio.toFixed(2)+' R · 预计盈利 ≈ '+(risk*ratio).toFixed(2)+' USDT · 预计亏损 ≈ '+risk.toFixed(2)+' USDT（按风险金额估算，未计手续费和滑点）';rrSummary.hidden=false;}else{rrSummary.hidden=true;rrSummary.textContent='';}
     RRChart.setDisplayOptions(chartDisplay);
+    syncVolumeProfile();
+    syncAvwap();
     RRChart.draw(data?.candles || [], valid?plan:null,settings.ema,tick(),adjust,chartViewChanged,chartDisplay.orders?chartOrders:[],settings.ema.map(period=>settings.emaPeriods.indexOf(period)),chartDisplay.position?currentChartPositions():[],item()?.instType==='OPTION'?{type:'OPTION',family:data?.underlyingFamily,reference:data?.underlyingRef}:null,(order,price,field)=>RROrders.beginChartProtection(order,price,activeAccountRevision,field));
   }
   function currentChartPositions(){const cache=quickPositionCache.get(String(activeAccountRevision)+'/'+symbol);const rows=cache?cache.rows:positionSnapshot;return rows.filter(row=>row.instId===symbol&&Number(row.avgPx)>0&&Number(row.pos)!==0);}
@@ -657,7 +690,7 @@
     let changed = false;
     for (const bar of recent) {
       const prior = existing.get(bar.ts);
-      if (!prior || prior.closed !== bar.closed || ['open', 'high', 'low', 'close'].some(key => bar[key] !== prior[key])) {
+      if (!prior || prior.closed !== bar.closed || ['open', 'high', 'low', 'close', 'volume', 'avwapVolume'].some(key => !Object.is(bar[key],prior[key]))) {
         existing.set(bar.ts, bar);
         changed = true;
       }
@@ -795,7 +828,7 @@
   $('refresh').onclick = () => {schedulePublicRecovery('手动刷新',true);refreshChartOrders(true);};
   window.onAndroidNetworkChanged=()=>schedulePublicRecovery('网络已恢复');
   document.querySelectorAll('[data-tf]').forEach(button=>button.onclick=()=>{
-    tf=button.dataset.tf; document.querySelectorAll('[data-tf]').forEach(b=>b.classList.toggle('active',b===button));loadChart(false);
+    tf=button.dataset.tf; avwapSelecting=false; document.querySelectorAll('[data-tf]').forEach(b=>b.classList.toggle('active',b===button));loadChart(false);
   });
   function createPlan(side) {
     if(plan?.side===side){plan=null;preview=null;if($('review').open)$('review').close();$('entry').value=$('stop').value=$('target').value='';renderPlan();return;}
@@ -843,12 +876,66 @@
   function enablePositionOverlay(){chartDisplay.position=true;$('showPositionOverlay').checked=true;localStorage.setItem('rrChartDisplay',JSON.stringify(chartDisplay));}
   for(const [btn,id] of Object.entries(panelMap)) $(btn).onclick=()=>{$(id).hidden=!$(id).hidden;syncPanels();if(id==='quickPositions'&&!$(id).hidden){enablePositionOverlay();refreshQuickPosition();}};
   $('showOrdersOverlay').checked=chartDisplay.orders;
+  const orderLabelsButton = $('toggleOrderLabels');
+  function syncOrderLabelsButton() {
+    orderLabelsButton.hidden = !$('showOrdersOverlay').checked;
+    orderLabelsButton.textContent = chartDisplay.orderLabels ? '隐藏委托标签' : '显示委托标签';
+  }
+  $('showOrdersOverlay').addEventListener('change', syncOrderLabelsButton);
+  orderLabelsButton.onclick = () => {
+    chartDisplay.orderLabels = !chartDisplay.orderLabels;
+    localStorage.setItem('rrChartDisplay', JSON.stringify(chartDisplay));
+    RRChart.setDisplayOptions(chartDisplay);
+    syncOrderLabelsButton();
+  };
+  syncOrderLabelsButton();
   $('showPositionOverlay').checked=chartDisplay.position;
   const displayInputs={average:'showAverageCandles',reverse:'showReverseCandles',ema:'showEmaLines',ema15ma50:'showEma15Ma50',xzzb:'showXzzb',structure:'showStructure'};
   for(const [key,id] of Object.entries(displayInputs)){const input=$(id);input.checked=chartDisplay[key];input.onchange=()=>{chartDisplay[key]=input.checked;localStorage.setItem('rrChartDisplay',JSON.stringify(chartDisplay));RRChart.setDisplayOptions(chartDisplay);};}
   RRChart.setDisplayOptions(chartDisplay);
+  const vpRangeKey=()=>`${symbol}|${tf}`;
+  function syncVolumeProfile(){
+    const visible=$('showVisibleVp').checked,fixed=$('showFixedVp').checked;
+    RRChart.setVolumeProfileOptions({visible,fixed,rangeKey:vpRangeKey(),onRange:range=>{
+      $('drawVpRange').setAttribute('aria-pressed','false');
+      $('drawVpRange').textContent='画区间';
+      $('vpRangeStatus').textContent=range?'已选定区间':'尚未选择区间';
+    }});
+    $('drawVpRange').disabled=!fixed;
+    if($('drawVpRange').getAttribute('aria-pressed')!=='true')$('vpRangeStatus').textContent=RRChart.getVolumeProfileRange()?'已选定区间':fixed?'尚未选择区间':'';
+  }
+  $('showVisibleVp').checked=chartDisplay.visibleVp;
+  $('showFixedVp').checked=chartDisplay.fixedVp;
+  $('showVisibleVp').onchange=()=>{chartDisplay.visibleVp=$('showVisibleVp').checked;localStorage.setItem('rrChartDisplay',JSON.stringify(chartDisplay));syncVolumeProfile();};
+  $('showFixedVp').onchange=()=>{chartDisplay.fixedVp=$('showFixedVp').checked;localStorage.setItem('rrChartDisplay',JSON.stringify(chartDisplay));if(!chartDisplay.fixedVp){RRChart.cancelVolumeProfileSelection();$('drawVpRange').setAttribute('aria-pressed','false');$('drawVpRange').textContent='画区间';}syncVolumeProfile();};
+  $('drawVpRange').onclick=()=>{
+    if(!$('showFixedVp').checked){$('showFixedVp').checked=true;chartDisplay.fixedVp=true;localStorage.setItem('rrChartDisplay',JSON.stringify(chartDisplay));syncVolumeProfile();}
+    const active=$('drawVpRange').getAttribute('aria-pressed')==='true';
+    if(active){RRChart.cancelVolumeProfileSelection();$('drawVpRange').setAttribute('aria-pressed','false');$('drawVpRange').textContent='画区间';syncVolumeProfile();return;}
+    if(RRChart.startVolumeProfileSelection()){$('drawVpRange').setAttribute('aria-pressed','true');$('drawVpRange').textContent='拖动选区间';$('vpRangeStatus').textContent='在图表上拖动选择K线范围';document.querySelector('.chart-display-settings').open=false;}
+  };
   $('showOrdersOverlay').onchange=()=>{chartDisplay.orders=$('showOrdersOverlay').checked;localStorage.setItem('rrChartDisplay',JSON.stringify(chartDisplay));if(chartDisplay.orders)refreshChartOrders(true);else{chartOrderRequest=null;chartOrders=[];$('chartOrdersStatus').textContent='';renderPlan();}};
   $('showPositionOverlay').onchange=()=>{chartDisplay.position=$('showPositionOverlay').checked;localStorage.setItem('rrChartDisplay',JSON.stringify(chartDisplay));renderPlan();if(chartDisplay.position)refreshQuickPosition(true);};
+  const avwapInputs = {enabled:'showAvwap', showName:'avwapShowName', showValue:'avwapShowValue',
+    showReference:'avwapShowReference', showFill:'avwapShowFill'};
+  for (const [key,id] of Object.entries(avwapInputs)) {
+    const input = $(id);
+    input.checked = avwapPrefs[key];
+    input.onchange = () => {
+      avwapPrefs[key] = input.checked;
+      localStorage.setItem('rrAvwapDisplay', JSON.stringify(avwapPrefs));
+      if (!avwapPrefs.enabled) avwapSelecting = false;
+      syncAvwap();
+    };
+  }
+  $('selectAvwapAnchor').onclick = () => {
+    avwapSelecting = true;
+    document.querySelector('.chart-display-settings').open = false;
+    syncAvwap();
+  };
+  $('cancelAvwapAnchor').onclick = () => { avwapSelecting = false; syncAvwap(); };
+  $('resetAvwapAnchor').onclick = () => saveAvwapAnchor(null);
+  syncAvwap();
   $('expandChart').onclick=()=>{const full=$('app').classList.toggle('full');$('expandChart').setAttribute('aria-pressed',String(full));$('expandChart').textContent=full?'退出全屏':'⛶ 全屏';};
   $('zoomOut').onclick = () => RRChart.zoom(0.8);
   $('zoomIn').onclick = () => RRChart.zoom(1.25);
@@ -1364,6 +1451,7 @@
     }
   };
   document.querySelectorAll('[data-tab]').forEach(b=>b.onclick=()=>{
+    if (avwapSelecting) { avwapSelecting = false; syncAvwap(); }
     const next=b.dataset.tab;document.querySelectorAll('[data-tab]').forEach(n=>{if(n===b)n.setAttribute('aria-current','page');else n.removeAttribute('aria-current');});
     if(!$('orderbookView').hidden&&next!=='orderbook'&&chartCard.parentElement===bookChartSlot){mainChartSlot.append(chartCard);$('bookChartPane').hidden=true;document.getElementById('orderbookView').classList.remove('book-chart-maximized');}
     if(next==='orderbook'&&bookChartShown)dockChartInBook(true);

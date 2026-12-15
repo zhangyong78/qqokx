@@ -102,21 +102,26 @@ def build_package(version: str) -> tuple[Path, Path]:
         stage_dir / "RUN.bat",
         (
             "@echo off\r\n"
+            "setlocal\r\n"
             "cd /d \"%~dp0\"\r\n"
             "where py >nul 2>&1\r\n"
             "if %errorlevel%==0 (\r\n"
             "    py -3 run_main_bootstrap.py %*\r\n"
-            "    goto :end\r\n"
+            "    goto :launched\r\n"
             ")\r\n"
             "where python >nul 2>&1\r\n"
             "if %errorlevel%==0 (\r\n"
             "    python run_main_bootstrap.py %*\r\n"
-            "    goto :end\r\n"
+            "    goto :launched\r\n"
             ")\r\n"
             "echo Python 3.11+ not found in PATH.\r\n"
             "echo Install Python and enable Add Python to PATH, then run again.\r\n"
-            ":end\r\n"
             "pause\r\n"
+            "exit /b 1\r\n"
+            ":launched\r\n"
+            "set \"QQOKX_LAUNCH_EXIT=%errorlevel%\"\r\n"
+            "pause\r\n"
+            "exit /b %QQOKX_LAUNCH_EXIT%\r\n"
         ),
         encoding="utf-8",
     )
@@ -219,6 +224,8 @@ def build_package(version: str) -> tuple[Path, Path]:
             "- Python 3.11+\n"
             "- Windows: run RUN.bat for the workbench, RUN_QT.bat for Roll Terminal QT\n"
             "- RUN.bat / RUN.ps1 automatically install missing numpy, pandas and websockets using the same Python\n"
+            "- The Windows workbench runs independently of the launcher window. Use the workbench Exit command to stop it.\n"
+            "- Startup and runtime output is saved under the data directory in logs/server_console. The launcher displays the paths.\n"
             "- RUN_QT.bat automatically installs missing Qt runtime dependencies using the detected Python\n"
             "- Linux server: this GUI app requires a desktop environment\n"
             "- Linux Tk install example: sudo apt-get install -y python3-tk\n"

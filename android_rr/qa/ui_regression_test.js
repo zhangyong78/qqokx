@@ -117,7 +117,7 @@ test('chart display settings show current position cost line when the position p
   const html = read('index.html'), terminal = read('terminal.js'), chart = read('rr-chart.js'), marketData = read('market-data.js');
   assert.match(html, /id="showOrdersOverlay" type="checkbox" checked/);
   assert.match(html, /id="showPositionOverlay" type="checkbox"/);
-  assert.match(terminal, /const chartDisplay = \{orders:true,position:false,average:false,reverse:false,ema:true,xzzb:false,structure:false\}/);
+  assert.match(terminal, /const chartDisplay = \{orders:true,position:false,average:false,reverse:false,ema:true,xzzb:false,structure:false,visibleVp:false,fixedVp:false\}/);
   assert.match(terminal, /chartDisplay\.ema=chartDisplay\.ema!==false/);
   assert.match(terminal, /RRChart\.setDisplayOptions\(chartDisplay\)/);
   assert.match(terminal, /displayInputs=\{average:'showAverageCandles',reverse:'showReverseCandles',ema:'showEmaLines',ema15ma50:'showEma15Ma50',xzzb:'showXzzb',structure:'showStructure'\}/);
@@ -137,6 +137,14 @@ test('chart display settings show current position cost line when the position p
   assert.match(chart,/\[4,8,16,'#facc15'\].*\[13,26,52,'#fb923c'\]/);
   assert.match(chart,/data-xzzb-var':ep/);
   assert.match(chart,/xzzbValues\(allPlottedCandles\)/);
+  assert.match(html,/id="showVisibleVp" type="checkbox">可视区 VP/);
+  assert.match(html,/id="showFixedVp" type="checkbox">固定区间 VP/);
+  assert.match(html,/id="drawVpRange" type="button"/);
+  assert.match(chart,/function volumeProfile\(rows, rowCount = 24\)/);
+  assert.match(chart,/function drawVolumeProfile\(profile, plot, y, first, last, mode\)/);
+  assert.match(chart,/rrVpRange:\$\{vpOptions\.rangeKey\}/);
+  assert.match(chart,/setVolumeProfileOptions\(options = \{\}\)/);
+  assert.match(chart,/chart\.addEventListener\('pointerdown',event=>\{/);
   assert.match(chart,/emaSeries\(allPlottedCandles,ep\)/);
   assert.match(chart,/emaValues\(Number\(period\),allPlottedCandles\)/);
   assert.match(chart,/if \(displayOptions\.ema !== false\) emaPeriods\.forEach/);
@@ -151,7 +159,8 @@ test('chart display settings show current position cost line when the position p
   assert.match(chart,/const activeEma = \[\]/);
   assert.match(chart,/emaValues\(Number\(period\), emaCandlesSource\)\[index\]/);
   assert.match(chart,/if \(value != null && Number\.isFinite\(value\)\) activeEma\.push\(`EMA\$\{period\}/);
-  assert.match(chart,/chart\.addEventListener\('pointermove', event => \{\s*if \(activeLine\) return;\s*crosshairPoint = \{ x: event\.clientX, y: event\.clientY \};\s*updateCrosshair\(\);/);
+  assert.match(chart,/if \(activeLine \|\| activeAvwapPointerId != null \|\| avwapOptions\.selecting\) return;\s*const localX/);
+  assert.match(chart,/localX>bounds\.plot\.x\+bounds\.plot\.w\)\{[\s\S]*?crosshairPoint=null;[\s\S]*?return;\s*\}\s*crosshairPoint = \{ x: event\.clientX, y: event\.clientY \};\s*updateCrosshair\(\);/);
   assert.match(chart,/formatAxisTime = ts => .*weekdayFormatter\.format\(date\).*date\.getFullYear\(\)/);
   assert.match(chart,/structureSignals\(allPlottedCandles\)/);
   assert.match(chart,/Number\(candles\[0\]\?\.close\)/);
@@ -180,7 +189,7 @@ test('chart display settings show current position cost line when the position p
   assert.match(chart, /持仓\$\{side\} 均价 \$\{formatPrice\(price\)\}/);
   assert.match(chart, /overlayLabel\.startsWith\('止损'\) \? '#e2555d'/);
   assert.match(chart, /overlayLabel\.startsWith\('止盈'\) \? '#37cf9d'/);
-  assert.match(chart, /draw\(nextCandles, nextPlan, nextEmaPeriods, nextTick, onDrag, onViewportChange, orderRows, nextEmaSlots, nextPositions, nextCursorInstrument\)/);
+  assert.match(chart, /draw\(nextCandles, nextPlan, nextEmaPeriods, nextTick, onDrag, onViewportChange, orderRows, nextEmaSlots, nextPositions, nextCursorInstrument, onOrderDrag\)/);
 });
 
 test('position page loads close-fee estimates on entry with a 15-second details cache',()=>{
@@ -382,14 +391,45 @@ test('option chart cursor uses instrument tick size and shows mark OHLC with cur
   assert.match(chart,/activeEma\.push\(`EMA\$\{period\} \$\{formatPrice\(value\)\}`\)/);
 });
 
-test('option chart uses OKX mark-price candles for current and historical data',()=>{
+test('AVWAP follows the desktop anchor interval, HLC3 and original volume across gaps', () => {
+  const source = read('rr-chart.js').match(/function buildAvwap\(candles, anchorMs, step\) \{[\s\S]*?\n  \}/)[0];
+  const calculate = vm.runInNewContext('(' + source + ')');
+  const bars = [
+    {ts:1000,high:12,low:7,close:11,volume:1,avwapVolume:2},
+    {ts:2000,high:21,low:19,close:20,volume:1,avwapVolume:3},
+    {ts:4000,high:22,low:20,close:21,volume:1,avwapVolume:0},
+    {ts:5000,high:20,low:18,close:19,volume:1,avwapVolume:NaN},
+    {ts:6000,high:23,low:21,close:22,volume:1,avwapVolume:1}
+  ];
+  const calculated = calculate(bars, 1999, 1000);
+  assert.deepEqual(Array.from(bars, (_,i) => calculated.result[i]?.value), [10,16,16,undefined,17]);
+  assert.equal(calculate(bars,2000,1000).result[1].value,20);
+  assert.equal(calculate(bars,3000,1000).anchor,-1);
+  assert.equal(calculate(bars.slice(2,4),null,1000).result.length,0);
+  const recent = Array.from({length:103},(_,i)=>({...bars[0], ts:i*1000, low:i===0?1:i===7||i===15?3:6}));
+  assert.equal(calculate(recent,null,1000).anchor,7);
+});
+
+test('option chart uses OKX mark-price candles for current and historical data',async()=>{
   const market=read('market-data.js'),terminal=read('terminal.js');
   assert.match(market,/const markPrice = instType === 'OPTION'/);
   assert.match(market,/const markLimit = Math\.min\(limit, 100\)/);
   assert.match(market,/markPrice \? '\/api\/v5\/market\/mark-price-candles' : '\/api\/v5\/market\/candles'/);
   assert.match(market,/markPrice \? '\/api\/v5\/market\/history-mark-price-candles' : '\/api\/v5\/market\/history-candles'/);
   assert.match(market,/function normalizeMarkCandles\(rows, volumeRows, beforeTs, includeForming = false\)/);
-  assert.match(market,/return marks\.map\(row => \(\{ \.\.\.row, volume: volumes\.get\(row\.ts\) \|\| 0 \}\)\)/);
+  const context = {window:{}, URLSearchParams, fetch:async url => ({
+    ok:true, json:async () => ({code:'0', data:url.includes('mark-price-candles')
+      ? [[3000,10,12,9,11,'1'], [2000,9,11,8,10,'1'], [1000,8,10,7,9,'1']]
+      : [[3000,12,14,11,13,'0','0','0','1'], [1000,7,8,6,8,'25','0.25','0','1']]})
+  })};
+  vm.runInNewContext(market,context);
+  const rows = await context.window.RRMarket.olderCandles('BTC-USD-261225-50000-C','1H',4000,undefined,'OPTION');
+  assert.equal(rows[0].close,9);
+  assert.equal(rows[0].volume,0.25);
+  assert.equal(rows[0].avwapVolume,25);
+  assert.equal(rows[1].volume,0);
+  assert.ok(Number.isNaN(rows[1].avwapVolume));
+  assert.equal(rows[2].avwapVolume,0);
   assert.match(terminal,/olderCandles\(instId, timeframe, oldest, controller\.signal, item\(\)\?\.instType\)/);
 });
 

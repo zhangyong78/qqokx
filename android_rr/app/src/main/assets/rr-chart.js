@@ -37,6 +37,12 @@
   let crosshairPoint = null;
   let cursorInstrument = null;
   let displayOptions = { average: false, reverse: false, xzzb: false, structure: false, ema15ma50:false };
+  let vpOptions = { visible: false, fixed: false, rangeKey: '', range: null, selecting: false, onRange: null };
+  let vpSelection = null;
+  let vpCache = new Map();
+  let avwapOptions = { enabled: false, showName: true, showValue: true, showReference: true, showFill: true, anchorMs: null, stepMs: 0, selecting: false, onAnchor: null, onStatus: null };
+  let activeAvwapPointerId = null, dragAnchorMs = null, avwapCache = null;
+  let lastAvwapStatus = null;
   let pendingCandles = null;
   const MIN_VISIBLE = 20, MAX_VISIBLE = 240;
 
@@ -70,6 +76,30 @@
   function formatPrice(value) {
     const digits = priceDigits(tickSize);
     return Number(value).toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits });
+  }
+
+  // Use the same font as the SVG, without forcing layout of the chart on every pan.
+  const labelContext = document.createElement('canvas').getContext('2d');
+  function labelWidth(text, size = 9, weight = 700) {
+    labelContext.font = `${weight} ${size}px system-ui, sans-serif`;
+    return Math.ceil(labelContext.measureText(text).width);
+  }
+
+  function orderTag(order) {
+    const price = Number(order.px);
+    const size = order.sz == null || order.sz === '' ? NaN : Number(order.sz);
+    const remaining = Number.isFinite(size) ? Math.max(0, size - (Number(order.accFillSz) || 0)) : null;
+    if (!Number.isFinite(price) || remaining === 0) return null;
+    const side = String(order.side || '').toLowerCase();
+    const direction = order.overlayLabel || (side === 'buy' ? '买' : side === 'sell' ? '卖' : '挂单');
+    const contracts = remaining == null ? '' : `${Number(remaining.toPrecision(8))}张`;
+    let first = direction;
+    if (order.coinQty != null && order.coinQty !== '' && Number.isFinite(Number(order.coinQty))) {
+      const qty = Number(order.coinQty).toLocaleString('en-US', {useGrouping:false, maximumSignificantDigits:8});
+      const unit = order.coinCcy || 'BTC';
+      first = `${direction} ${qty} ${unit}`;
+    }
+    return {order, price, side, first, second:contracts, priceText:formatPrice(price)};
   }
 
   function emaValues(period, source = candles) {
@@ -128,6 +158,100 @@
     parent.appendChild(node('text', { x, y, fill: colors.text, 'font-size': 10, 'font-family': 'system-ui, sans-serif', 'text-anchor': anchor, ...extra }, value));
   }
 
+  function volumeProfile(rows, rowCount = 24) {
+    const valid = rows.map(bar => ({ low:Number(bar.low), high:Number(bar.high), open:Number(bar.open), close:Number(bar.close), volume:Number(bar.avwapVolume ?? bar.volume ?? bar.vol) }))
+      .filter(bar => [bar.low,bar.high,bar.open,bar.close,bar.volume].every(Number.isFinite) && bar.high >= bar.low && bar.volume > 0);
+    if (!valid.length) return null;
+    const low = Math.min(...valid.map(bar => bar.low)), high = Math.max(...valid.map(bar => bar.high));
+    if (!(high > low)) return null;
+    const step = (high - low) / rowCount;
+    const bins = Array.from({length:rowCount},(_,i)=>({low:low+i*step,high:low+(i+1)*step,up:0,down:0}));
+    for (const bar of valid) {
+      const side = bar.close >= bar.open ? 'up' : 'down', span = bar.high - bar.low;
+      if (span <= 0) { const i=Math.max(0,Math.min(rowCount-1,Math.floor((bar.close-low)/step))); bins[i][side]+=bar.volume; continue; }
+      const first=Math.max(0,Math.min(rowCount-1,Math.floor((bar.low-low)/step)));
+      const last=Math.max(0,Math.min(rowCount-1,Math.ceil((bar.high-low)/step)-1));
+      for(let i=first;i<=last;i++){const overlap=Math.max(0,Math.min(bar.high,bins[i].high)-Math.max(bar.low,bins[i].low));if(overlap>0)bins[i][side]+=bar.volume*overlap/span;}
+    }
+    const totals=bins.map(bin=>bin.up+bin.down), total=totals.reduce((a,b)=>a+b,0);
+    if (!(total>0)) return null;
+    const poc=totals.indexOf(Math.max(...totals)), target=total*.70;let first=poc,last=poc,acc=totals[poc];
+    while(acc<target&&(first>0||last<rowCount-1)){const above=first>0?totals[first-1]:-1,below=last<rowCount-1?totals[last+1]:-1;if(above>=below&&first>0){first--;acc+=totals[first];}else if(last<rowCount-1){last++;acc+=totals[last];}else break;}
+    return {bins,poc:(bins[poc].low+bins[poc].high)/2,val:bins[first].low,vah:bins[last].high,max:Math.max(...totals)};
+  }
+
+  function volumeProfileAt(key, first, last) {
+    const cacheKey=`${key}:${first}:${last}:${candles.length}:${candles.at(-1)?.ts}`;
+    if(!vpCache.has(cacheKey)){if(vpCache.size>8)vpCache.clear();vpCache.set(cacheKey,volumeProfile(candles.slice(first,last+1)));}
+    return vpCache.get(cacheKey);
+  }
+
+  function drawVolumeProfile(profile, plot, y, first, last, mode) {
+    if(!profile)return;
+    const xAt=index=>plot.x+(index-viewStart+.5)/visibleCount*plot.w;
+    const maxWidth=Math.min(170,Math.max(56,plot.w*.2));
+    const selectionWidth=(last-first+1)/visibleCount*plot.w;
+    const widthCap=mode==='visible'?maxWidth:Math.min(maxWidth,Math.max(2,selectionWidth));
+    const leftEdge=mode==='visible'?plot.x+plot.w-widthCap:Math.max(plot.x,Math.min(plot.x+plot.w-widthCap,xAt(first)-selectionWidth/2));
+    const rightEdge=mode==='visible'?plot.x+plot.w:leftEdge+widthCap;
+    const group=node('g',{'data-volume-profile':mode,'pointer-events':'none'});
+    const upColor=document.documentElement.dataset.theme==='light'?'#0f9d79':'#20c997';
+    const downColor=document.documentElement.dataset.theme==='light'?'#e45b72':'#f05b78';
+    for(const bin of profile.bins){
+      const total=bin.up+bin.down;if(!(total>0))continue;
+      const width=widthCap*Math.min(1,total/profile.max), y1=y(bin.high),y2=y(bin.low), top=Math.min(y1,y2),height=Math.max(1,Math.abs(y2-y1)-.4);
+      const base=mode==='visible'?rightEdge-width:leftEdge, downWidth=width*bin.down/total, upWidth=width-downWidth;
+      const opacity=(bin.high>profile.val&&bin.low<profile.vah) ? 0.36 : 0.22;
+      group.appendChild(node('rect',{x:base,y:top,width:downWidth,height,fill:downColor,opacity}));
+      group.appendChild(node('rect',{x:base+downWidth,y:top,width:upWidth,height,fill:upColor,opacity}));
+    }
+    const lineStart=mode==='visible'?rightEdge-maxWidth:leftEdge,lineEnd=mode==='visible'?rightEdge:rightEdge;
+    for(const price of [profile.val,profile.vah]){const py=y(price);group.appendChild(node('line',{x1:lineStart,y1:py,x2:lineEnd,y2:py,stroke:colors.text,'stroke-dasharray':'3 3','stroke-width':1,opacity:.65}));}
+    const pocY=y(profile.poc);group.appendChild(node('line',{x1:mode==='visible'?plot.x:lineStart,y1:pocY,x2:mode==='visible'?plot.x+plot.w:lineEnd,y2:pocY,stroke:'#e9a92d','stroke-width':1.5}));
+    addText(group,Math.min(plot.x+plot.w-4,Math.max(plot.x+5,lineStart+3)),Math.max(plot.y+11,pocY-4),`${mode==='visible'?'VP':'固定VP'} POC ${formatPrice(profile.poc)}`,'start',{fill:'#bd8414','font-size':9,'font-weight':700,stroke:colors.surface,'stroke-width':2,'paint-order':'stroke'});
+    chart.appendChild(group);
+  }
+
+  function vpBarAt(event) {
+    if(!bounds)return null;
+    const rect=chart.getBoundingClientRect(),px=(event.clientX-rect.left)*bounds.width/Math.max(1,rect.width),py=(event.clientY-rect.top)*bounds.height/Math.max(1,rect.height),plot=bounds.plot;
+    if(px<plot.x||px>=plot.x+plot.w||py<plot.y||py>plot.y+plot.h)return null;
+    return Math.max(0,Math.min(candles.length-1,bounds.viewStart+Math.floor((px-plot.x)/plot.w*bounds.visibleCount)));
+  }
+
+  function persistVpRange(range) {
+    vpOptions.range=range;
+    if(vpOptions.rangeKey){try{if(range)localStorage.setItem(`rrVpRange:${vpOptions.rangeKey}`,JSON.stringify(range));else localStorage.removeItem(`rrVpRange:${vpOptions.rangeKey}`);}catch(_){}}
+    vpOptions.onRange?.(range);
+    queueRender();
+  }
+
+  chart.addEventListener('pointerdown',event=>{
+    if(!vpOptions.selecting||event.button!==0||activeLine||activeAvwapPointerId!=null)return;
+    const index=vpBarAt(event);if(index==null)return;
+    event.preventDefault();event.stopImmediatePropagation();
+    vpSelection={pointerId:event.pointerId,start:index,current:index};
+    crosshairPoint=null;chart.querySelector('[data-crosshair]')?.setAttribute('visibility','hidden');
+    chart.setPointerCapture?.(event.pointerId);queueRender();
+  },true);
+  chart.addEventListener('pointermove',event=>{
+    if(!vpSelection||vpSelection.pointerId!==event.pointerId)return;
+    event.preventDefault();event.stopImmediatePropagation();
+    const index=vpBarAt(event);if(index!=null&&index!==vpSelection.current){vpSelection.current=index;queueRender();}
+  },true);
+  const endVpSelection=event=>{
+    if(!vpSelection||vpSelection.pointerId!==event.pointerId)return;
+    event.preventDefault();event.stopImmediatePropagation();
+    const selected=vpSelection;vpSelection=null;vpOptions.selecting=false;
+    if(event.type==='pointerup'){
+      const a=candles[selected.start]?.ts,b=candles[selected.current]?.ts;
+      if(Number.isFinite(Number(a))&&Number.isFinite(Number(b)))persistVpRange([Math.min(Number(a),Number(b)),Math.max(Number(a),Number(b))]);
+    }
+    queueRender();
+  };
+  chart.addEventListener('pointerup',endVpSelection,true);
+  chart.addEventListener('pointercancel',endVpSelection,true);
+
   function updateCrosshair() {
     const group = chart.querySelector('[data-crosshair]');
     if (!crosshairPoint || !bounds || !group) return;
@@ -144,7 +268,9 @@
     const vertical = group.querySelector('[data-crosshair-v]'), horizontal = group.querySelector('[data-crosshair-h]');
     vertical.setAttribute('x1', px); vertical.setAttribute('x2', px); vertical.setAttribute('y1', bounds.plot.y); vertical.setAttribute('y2', bounds.plot.y + bounds.plot.h);
     horizontal.setAttribute('x1', bounds.plot.x); horizontal.setAttribute('x2', bounds.plot.x + bounds.plot.w); horizontal.setAttribute('y1', py); horizontal.setAttribute('y2', py);
-    const right = Math.min(84, Math.max(64, bounds.width * .19)), labelX = bounds.width - right + 3;
+    const priceEdge = bounds.plot.x + bounds.plot.w;
+    const occupied = bounds.tags.some(tag => Math.abs(tag.cy - py) < tag.h / 2 + 10);
+    const labelX = occupied ? priceEdge - bounds.tagWidth - 2 : priceEdge + 3;
     const priceBg = group.querySelector('[data-crosshair-price-bg]'), priceText = group.querySelector('[data-crosshair-price]');
     priceBg.setAttribute('x', labelX); priceBg.setAttribute('y', py - 9);
     priceText.setAttribute('x', labelX + 3); priceText.setAttribute('y', py + 3); priceText.textContent = formatPrice(price);
@@ -183,6 +309,10 @@
       `开 ${formatPrice(candle.open)}  高 ${formatPrice(candle.high)}`,
       `低 ${formatPrice(candle.low)}  收 ${formatPrice(candle.close)}${Number.isFinite(volume) ? `  量 ${volume.toLocaleString('en-US',{maximumFractionDigits:4})}` : ''}`
     ];
+    if (avwapOptions.enabled) {
+      const item = bounds.avwap?.result[index];
+      if (item) rows.push(`AVWAP ${formatPrice(item.value)}`);
+    }
     const activeEma = [];
     if (displayOptions.ema !== false) emaPeriods.forEach((period, seriesIndex) => {
       const slot = emaSlots[seriesIndex] ?? seriesIndex;
@@ -199,6 +329,103 @@
     group.setAttribute('visibility', 'visible');
   }
 
+  function calculateAvwap() {
+    const anchorMs = dragAnchorMs ?? avwapOptions.anchorMs;
+    const step = avwapOptions.stepMs;
+    if (avwapCache?.source === candles && avwapCache.anchorMs === anchorMs && avwapCache.step === step) return avwapCache;
+    avwapCache = {source:candles, anchorMs, step, ...buildAvwap(candles, anchorMs, step)};
+    return avwapCache;
+  }
+
+  function buildAvwap(candles, anchorMs, step) {
+    let anchor = -1;
+    if (anchorMs != null) {
+      // Only the anchor needs to fall inside the interval. Accumulate all subsequent bars.
+      anchor = candles.findIndex(bar => bar.ts <= anchorMs && anchorMs < Number(bar.ts) + step);
+    } else {
+      const start = Math.max(0, candles.length - 100);
+      for (let i = start; i < candles.length; i++) {
+        const candidateLow = Number(candles[i].low);
+        if (Number.isFinite(candidateLow) && (anchor < 0 || candidateLow < Number(candles[anchor].low))) anchor = i;
+      }
+    }
+    let sumV = 0, sumPV = 0;
+    const result = [];
+    for (let i = anchor; i >= 0 && i < candles.length; i++) {
+      const bar = candles[i], h = Number(bar.high), l = Number(bar.low), c = Number(bar.close);
+      const volume = Number(bar.avwapVolume ?? bar.volume ?? bar.vol);
+      if (![h,l,c,volume].every(Number.isFinite) || volume < 0) continue;
+      if (volume > 0) {
+        sumV += volume;
+        sumPV += (h + l + c) / 3 * volume;
+      }
+      if (sumV > 0) result[i] = {value:sumPV/sumV, close:c};
+    }
+    const status = anchor < 0 ? 'AVWAP 锚点不在已加载的 K 线内' : !sumV ? 'AVWAP 锚点后暂无有效成交量' : '';
+    return {anchor, result, status};
+  }
+
+  function reportAvwapStatus(text) {
+    if (lastAvwapStatus === text) return;
+    lastAvwapStatus = text; avwapOptions.onStatus?.(text);
+  }
+
+  function drawAvwap(data, x, y, plot, start, count) {
+    const color = document.documentElement.dataset.theme === 'light' ? '#6142c3' : '#c1a5ff';
+    const group = node('g', { 'pointer-events':'none' });
+    // Split each crossing where close meets VWAP, combining each color into one SVG path.
+    const fills = ['', ''];
+    let path = '', previous = null, last = null;
+    for (let i = 0; i < count; i++) {
+      const item = data.result[start + i];
+      if (!item) { previous = null; continue; }
+      const px = x(i), py = y(item.value), cy = y(item.close), diff = item.close - item.value;
+      path += (previous ? ' L' : 'M') + px + ',' + py;
+      if (avwapOptions.showFill && previous) {
+        const a = previous;
+        if (a.diff * diff < 0) {
+          const fraction = a.diff / (a.diff - diff);
+          const crossing = (a.x + fraction * (px - a.x)) + ',' + (a.cy + fraction * (cy - a.cy));
+          fills[Number(a.diff < 0)] += `M${a.x},${a.cy} L${crossing} L${a.x},${a.y} Z`;
+          fills[Number(diff < 0)] += `M${crossing} L${px},${cy} L${px},${py} Z`;
+        } else {
+          fills[Number(a.diff + diff < 0)] += `M${a.x},${a.cy} L${px},${cy} L${px},${py} L${a.x},${a.y} Z`;
+        }
+      }
+      previous = {x:px, y:py, cy, diff};
+      last = item;
+    }
+    fills.forEach((d,i) => {
+      if (d) group.appendChild(node('path', {d, fill:i ? colors.down : colors.up, opacity:.18, 'data-avwap-band':''}));
+    });
+    if (last) {
+      group.appendChild(node('path', {d:path, fill:'none', stroke:color, 'stroke-width':2, 'data-avwap-line':''}));
+      const py = y(last.value);
+      if (avwapOptions.showReference) group.appendChild(node('line', {x1:plot.x, y1:py, x2:plot.x+plot.w, y2:py, stroke:color, 'stroke-dasharray':'4 4', opacity:.6, 'data-avwap-reference':''}));
+      const label = [avwapOptions.showName && 'AVWAP', avwapOptions.showValue && formatPrice(last.value)].filter(Boolean).join(' ');
+      if (label) addText(group,plot.x+plot.w-4,plot.y+14,label,'end',{fill:color,'font-size':11,'font-weight':700,stroke:colors.surface,'stroke-width':3,'paint-order':'stroke','data-avwap-label':''});
+    }
+    chart.appendChild(group);
+    if (data.anchor >= start && data.anchor < start + count) {
+      const ax = x(data.anchor - start), ay = y(Number(candles[data.anchor].low));
+      group.appendChild(node('line',{x1:ax, y1:plot.y, x2:ax, y2:plot.y+plot.h, stroke:color, 'stroke-dasharray':'2 4', opacity:.65}));
+      const handle = node('g', {'data-avwap-anchor':candles[data.anchor].ts, 'pointer-events':'all', cursor:'ew-resize'});
+      handle.appendChild(node('circle',{cx:ax,cy:ay,r:5,fill:colors.surface,stroke:color,'stroke-width':2}));
+      const hitLeft = Math.max(plot.x, ax - 15), hitTop = Math.max(plot.y, ay - 15);
+      handle.appendChild(node('rect',{x:hitLeft,y:hitTop,width:Math.min(ax+15,plot.x+plot.w)-hitLeft,
+        height:Math.min(ay+15,plot.y+plot.h)-hitTop,fill:'transparent'}));
+      handle.addEventListener('pointerdown', event => {
+        if (activeLine || pointerGesture || activeAvwapPointerId != null || event.button !== 0) return;
+        event.preventDefault(); event.stopPropagation();
+        crosshairPoint = null;
+        chart.querySelector('[data-crosshair]')?.setAttribute('visibility','hidden');
+        activeAvwapPointerId = event.pointerId;
+        chart.setPointerCapture?.(event.pointerId);
+      });
+      return handle;
+    }
+  }
+
   function render() {
     refreshColors();
     while (chart.firstChild) chart.removeChild(chart.firstChild);
@@ -207,13 +434,8 @@
     const height = Math.max(240, rect.height || 0);
     chart.setAttribute('viewBox', `0 0 ${width} ${height}`);
     chart.setAttribute('preserveAspectRatio', 'none');
-    // Keep the price gutter compact while allowing short, stacked order tags.
-    const left = 12, top = 20, right = Math.min(140, Math.max(90, width * .18)), bottom = 34;
-    const chartArea = { x: left, y: top, w: width - left - right, h: height - top - bottom };
-    const volumeHeight = Math.min(42, Math.max(24, chartArea.h * .16));
-    const plot = { x: chartArea.x, y: chartArea.y, w: chartArea.w, h: chartArea.h - volumeHeight - 5 };
-    const volumePlot = { x: chartArea.x, y: plot.y + plot.h + 5, w: chartArea.w, h: volumeHeight };
     if (!candles.length) {
+      bounds = null; avwapCache = null; reportAvwapStatus('');
       addText(chart, width / 2, height / 2, '等待 K 线行情', 'middle', { 'font-size': 13 });
       return;
     }
@@ -227,23 +449,118 @@
     const displayPrice = value => displayOptions.reverse && reverseAnchor > 0 && Number(value) > 0 ? reverseAnchor * reverseAnchor / Number(value) : Number(value);
     const values = [];
     for (const bar of plottedCandles) values.push(displayPrice(bar.low), displayPrice(bar.high));
+    const avwapData = avwapOptions.enabled ? calculateAvwap() : null;
+    reportAvwapStatus(avwapData?.status || '');
+    if (avwapData) for (let i = viewStart; i < viewStart + visibleCandles.length; i++) {
+      const item = avwapData.result[i];
+      if (item) values.push(displayPrice(item.value), displayPrice(item.close));
+    }
     if (plan) for (const value of [plan.entry, plan.stop, plan.target]) if (Number.isFinite(Number(value))) values.push(displayPrice(value));
     let low = Math.min(...values), high = Math.max(...values);
     if (!(high > low)) { const padding = Math.abs(high || 1) * .01; low -= padding; high += padding; }
     const pad = (high - low) * .07;
     low -= pad; high += pad;
+    const axisLabels = Array.from({length:5}, (_, i) => {
+      const axisPrice = high - (high - low) * i / 4;
+      return formatPrice(displayOptions.reverse && reverseAnchor > 0 ? reverseAnchor * reverseAnchor / axisPrice : axisPrice);
+    });
+    const atLatest = viewStart + visibleCount >= candles.length;
+    const orders = atLatest ? pendingOrders.map(orderTag).filter(Boolean) : [];
+    const showOrderLabels = displayOptions.orderLabels !== false;
+    let contentWidth = Math.max(40, ...axisLabels.map(label => labelWidth(label, 10, 400)));
+    if (plan) for (const value of [plan.entry, plan.stop, plan.target]) {
+      contentWidth = Math.max(contentWidth, labelWidth('E ' + formatPrice(value)));
+    }
+    if (showOrderLabels) for (const tag of orders) {
+      contentWidth = Math.max(contentWidth, labelWidth(tag.first, 9, 800), labelWidth(tag.second), labelWidth(tag.priceText));
+    }
+    for (const position of positionOverlays) {
+      contentWidth = Math.max(contentWidth, labelWidth('持仓空 均价'), labelWidth(formatPrice(position.avgPx)));
+    }
+    const left = 12, top = 20, right = Math.min(90, contentWidth + 15), bottom = 34;
+    const labelX = width - right + 3, tagWidth = right - 7;
+    const chartArea = { x: left, y: top, w: width - left - right, h: height - top - bottom };
+    const volumeHeight = Math.min(42, Math.max(24, chartArea.h * .16));
+    const plot = { x: chartArea.x, y: chartArea.y, w: chartArea.w, h: chartArea.h - volumeHeight - 5 };
+    const volumePlot = { x: chartArea.x, y: plot.y + plot.h + 5, w: chartArea.w, h: volumeHeight };
+    function tagLine(group, baseline, text, attrs = {}) {
+      const maxWidth = tagWidth - 8;
+      const fit = labelWidth(text, 9, attrs['font-weight'] || 700) > maxWidth
+        ? {textLength:maxWidth, lengthAdjust:'spacingAndGlyphs'} : {};
+      addText(group, labelX + 4, baseline, text, 'start', {
+        fill:'#101820', 'font-size':9, 'font-weight':700, ...fit, ...attrs
+      });
+    }
     const y = value => plot.y + (high - displayPrice(value)) / (high - low) * plot.h;
     const x = index => plot.x + (index + .5) / visibleCount * plot.w;
-    bounds = { plot, low, high, y, width, height, reverseAnchor };
+    bounds = { plot, low, high, y, width, height, reverseAnchor, avwap: avwapData };
     bounds.viewStart = viewStart; bounds.visibleCount = visibleCount;
 
-    for (let i = 0; i <= 4; i++) {
-      const axisPrice = high - (high - low) * i / 4;
-      const py = plot.y + i / 4 * plot.h;
-      const price = displayOptions.reverse && reverseAnchor > 0 ? reverseAnchor * reverseAnchor / axisPrice : axisPrice;
-      chart.appendChild(node('line', { x1: plot.x, y1: py, x2: plot.x + plot.w, y2: py, stroke: colors.grid, 'stroke-width': 1 }));
-      addText(chart, width - right + 7, py + 3, formatPrice(price));
+    // Pack adjacent tags in price order, keeping the horizontal lines at their true prices.
+    const tags = [];
+    let available = plot.h + 2;
+    function reserveTag(price, h) {
+      if (available < h + 2 || !Number.isFinite(Number(price))) return null;
+      available -= h + 2;
+      const tag = {cy:y(price), h};
+      tags.push(tag);
+      return tag;
     }
+    const planTags = {};
+    if (plan) for (const key of ['entry', 'stop', 'target']) planTags[key] = reserveTag(plan[key], 20);
+    const positionTags = positionOverlays.map(row => reserveTag(row.avgPx, 30));
+    if (showOrderLabels) for (const item of orders) item.tag = reserveTag(item.price, 42);
+    tags.sort((a,b) => a.cy - b.cy);
+    let edge = plot.y;
+    for (const tag of tags) {
+      tag.cy = Math.max(tag.cy, edge + tag.h / 2);
+      edge = tag.cy + tag.h / 2 + 2;
+    }
+    edge = plot.y + plot.h;
+    for (let i = tags.length - 1; i >= 0; i--) {
+      const tag = tags[i];
+      tag.cy = Math.min(tag.cy, edge - tag.h / 2);
+      edge = tag.cy - tag.h / 2 - 2;
+    }
+    bounds.tags = tags;
+    bounds.tagWidth = tagWidth;
+    function connectTag(group, py, cy, color) {
+      if (Math.abs(cy - py) < 2) return;
+      group.appendChild(node('line', {x1:labelX-6,y1:py,x2:labelX,y2:cy,stroke:color,'pointer-events':'none'}));
+    }
+    for (let i = 0; i <= 4; i++) {
+      const py = plot.y + i / 4 * plot.h;
+      chart.appendChild(node('line', { x1: plot.x, y1: py, x2: plot.x + plot.w, y2: py, stroke: colors.grid, 'stroke-width': 1 }));
+      if (!tags.some(tag => Math.abs(tag.cy - py) < tag.h / 2 + 6)) {
+        addText(chart, labelX + 4, py + 3, axisLabels[i]);
+      }
+    }
+
+    const nearestIndex = timestamp => {
+      if (!candles.length || !Number.isFinite(Number(timestamp))) return -1;
+      let lo=0,hi=candles.length-1;
+      while(lo<hi){const mid=(lo+hi)>>1;if(Number(candles[mid].ts)<Number(timestamp))lo=mid+1;else hi=mid;}
+      return lo;
+    };
+    if (vpOptions.visible) {
+      const start=viewStart,end=Math.min(candles.length-1,viewStart+visibleCount-1);
+      drawVolumeProfile(volumeProfileAt('visible',start,end),plot,y,start,end,'visible');
+    }
+    if (vpOptions.fixed && vpOptions.range) {
+      const first=nearestIndex(vpOptions.range[0]),last=nearestIndex(vpOptions.range[1]);
+      if(first>=0&&last>=0){
+        const leftX=plot.x+(Math.min(first,last)-viewStart)/visibleCount*plot.w;
+        const rightX=plot.x+(Math.max(first,last)+1-viewStart)/visibleCount*plot.w;
+        chart.appendChild(node('rect',{x:Math.max(plot.x,leftX),y:plot.y,width:Math.max(0,Math.min(plot.x+plot.w,rightX)-Math.max(plot.x,leftX)),height:plot.h,fill:'#3b82f6',opacity:.035,'data-vp-range':''}));
+        drawVolumeProfile(volumeProfileAt('fixed',Math.min(first,last),Math.max(first,last)),plot,y,Math.min(first,last),Math.max(first,last),'fixed');
+      }
+    }
+    if(vpSelection){
+      const x1=plot.x+(Math.min(vpSelection.start,vpSelection.current)-viewStart)/visibleCount*plot.w;
+      const x2=plot.x+(Math.max(vpSelection.start,vpSelection.current)+1-viewStart)/visibleCount*plot.w;
+      chart.appendChild(node('rect',{x:Math.max(plot.x,x1),y:plot.y,width:Math.max(0,Math.min(plot.x+plot.w,x2)-Math.max(plot.x,x1)),height:plot.h,fill:'#3b82f6',opacity:.12,stroke:'#60a5fa','stroke-dasharray':'4 3','data-vp-selection':''}));
+    }
+
 
     const xzzbFormula = displayOptions.xzzb ? xzzbValues(allPlottedCandles) : null;
     for (let i = 0; i < visibleCandles.length; i++) {
@@ -301,6 +618,8 @@
     });
     if(displayOptions.ema15ma50){for(const [period,values,color] of [[15,emaValues(15,allPlottedCandles),'#36a7d8'],[50,smaSeries(allPlottedCandles,50),'#d49b35']]){let path='';values.slice(viewStart,viewStart+visibleCandles.length).forEach((value,i)=>{if(value!=null)path+=`${path?' L':'M'}${x(i).toFixed(2)},${y(value).toFixed(2)}`;});if(path)chart.appendChild(node('path',{d:path,fill:'none',stroke:color,'stroke-width':2,'data-extra-ma':period}));}}
 
+    const avwapHandle = avwapData && drawAvwap(avwapData, x, y, plot, viewStart, visibleCandles.length);
+
     if (plan) {
       const specs = [
         ['entry', plan.entry, 'E', '#67b8ef'],
@@ -312,52 +631,26 @@
         const py = y(Number(value));
         const group = node('g', { 'data-line': key, style: 'cursor:ns-resize;touch-action:none' });
         group.appendChild(node('line', { x1: plot.x, y1: py, x2: plot.x + plot.w, y2: py, stroke: color, 'stroke-width': 1.5, 'stroke-dasharray': '5 4' }));
-        group.appendChild(node('rect', { x: width - right + 3, y: py - 10, width: right - 7, height: 20, rx: 5, fill: color }));
-        addText(group, width - right + 7, py + 3, `${label} ${formatPrice(value)}`, 'start', { fill: '#101820', 'font-size': 9, 'font-weight': 700 });
-        group.appendChild(node('rect', { x: plot.x, y: py - 10, width: width - plot.x - 4, height: 20, fill: 'transparent', 'pointer-events': 'all' }));
+        const cy = planTags[key].cy;
+        connectTag(group, py, cy, color);
+        group.appendChild(node('rect', { x: labelX, y: cy - 10, width: tagWidth, height: 20, rx: 5, fill: color }));
+        tagLine(group, cy + 3, `${label} ${formatPrice(value)}`);
+        group.appendChild(node('rect', { x: plot.x, y: py - 10, width: plot.w, height: 20, fill: 'transparent', 'pointer-events': 'all' }));
         chart.appendChild(group);
       }
     }
 
-    // Share right-edge label slots across live orders and positions so nearby
-    // protection and average-price tags stay readable without moving their lines.
-    const overlayLabelSlots = [];
-    const claimOverlayLabelY = baseY => {
-      const offsets = [0, ...Array.from({ length: 16 }, (_, i) => (i + 1) * 42).flatMap(offset => [-offset, offset])];
-      const labelY = offsets.map(offset => baseY + offset).find(candidate =>
-        candidate >= plot.y + 21 && candidate <= plot.y + plot.h - 21 && !overlayLabelSlots.some(slot => Math.abs(slot - candidate) < 42)
-      );
-      if (labelY != null) overlayLabelSlots.push(labelY);
-      return labelY;
-    };
-
     // Live orders belong to the current chart edge. Hide them while the user is
     // inspecting older candles, and never let distant order prices rescale candles.
-    const atLatest = viewStart + visibleCount >= candles.length;
-    if (atLatest && pendingOrders.length) {
-      const orders = pendingOrders.map(order => {
-        const price = Number(order.px);
-        const size = order.sz==null||order.sz==='' ? NaN : Number(order.sz);
-        const filled = Number(order.accFillSz) || 0;
-        const remaining = Number.isFinite(size) ? Math.max(0, size - filled) : null;
-        return { order, price, remaining };
-      }).filter(item => Number.isFinite(item.price) && item.remaining !== 0);
+    if (orders.length) {
       const sorted = orders.map(item => ({ ...item, rawY: y(item.price) })).sort((a, b) => a.rawY - b.rawY);
       for (const item of sorted) {
-        const { order, price, remaining, rawY } = item;
+        const { order, side, first, second, priceText, rawY } = item;
         const clippedY = Math.max(plot.y + 5, Math.min(plot.y + plot.h - 5, rawY));
-        const side = String(order.side || '').toLowerCase();
         const overlayLabel = String(order.overlayLabel || '');
         const color = overlayLabel.startsWith('止损') ? '#e2555d'
           : overlayLabel.startsWith('止盈') ? '#37cf9d'
           : side === 'buy' ? '#36b7a0' : '#e98758';
-        const roundedRemaining = remaining == null ? null : Number(remaining.toPrecision(8));
-        const coinAmount = Number.isFinite(Number(order.coinQty)) ? `${Number(order.coinQty).toPrecision(6)} ${order.coinCcy||'BTC'}` : '';
-        const directionLabel = order.overlayLabel || (side === 'buy' ? '买' : side === 'sell' ? '卖' : '挂单');
-        const orderDescription = coinAmount ? `${directionLabel} ${coinAmount}` : directionLabel;
-        const contractCount = roundedRemaining == null ? '' : `${roundedRemaining}张`;
-        const labelY = claimOverlayLabelY(clippedY);
-        if (labelY == null) continue;
         const editableField = order.isAlgo && order.algoId
           ? (order.overlayField === 'tpTriggerPx' && overlayLabel.startsWith('止盈') ? 'tpTriggerPx'
             : order.overlayField === 'slTriggerPx' && overlayLabel.startsWith('止损') ? 'slTriggerPx' : null)
@@ -380,18 +673,13 @@
             : `${edgeX - 4},${clippedY - 4} ${edgeX + 4},${clippedY - 4} ${edgeX},${clippedY + 3}`;
           group.appendChild(node('polygon', { points, fill: color }));
         }
-        const labelX = width - right + 3;
-        group.appendChild(node('rect', { x: labelX, y: labelY - 21, width: right - 7, height: 42, rx: 4, fill: color }));
-        addText(group, labelX + 4, labelY - 8, orderDescription, 'start', {
-          fill: '#101820', 'font-size': 7.5, 'font-weight': 800
-        });
-        addText(group, labelX + 4, labelY + 4, contractCount, 'start', {
-          fill: '#101820', 'font-size': 7.5, 'font-weight': 700
-        });
-        addText(group, labelX + 4, labelY + 16, formatPrice(price), 'start', {
-          fill: '#101820', 'font-size': 7.5, 'font-weight': 700,
-          ...(editableProtection ? {'data-order-price':''} : {})
-        });
+        if (!item.tag) { chart.appendChild(group); continue; }
+        const labelY = item.tag.cy;
+        connectTag(group, clippedY, labelY, color);
+        group.appendChild(node('rect', { x: labelX, y: labelY - 21, width: tagWidth, height: 42, rx: 4, fill: color }));
+        tagLine(group, labelY - 9, first, {'font-weight':800});
+        tagLine(group, labelY + 3, second);
+        tagLine(group, labelY + 16, priceText, editableProtection ? {'data-order-price':''} : {});
         chart.appendChild(group);
       }
     }
@@ -400,7 +688,7 @@
     // older candles. Unlike live orders, do not hide them when the viewport is
     // panned away from the latest candle.
     if (positionOverlays.length) {
-      for (const position of positionOverlays) {
+      for (const [index, position] of positionOverlays.entries()) {
         const price = Number(position.avgPx), size = Number(position.pos);
         if (!(price > 0) || !Number.isFinite(size) || size === 0) continue;
         const direction = String(position.posSide || '').toLowerCase();
@@ -417,16 +705,19 @@
           const points=direction < 0 ? `${edgeX-4},${clippedY+4} ${edgeX+4},${clippedY+4} ${edgeX},${clippedY-3}` : `${edgeX-4},${clippedY-4} ${edgeX+4},${clippedY-4} ${edgeX},${clippedY+3}`;
           group.appendChild(node('polygon',{points,fill:color}));
         }
-        const labelY = claimOverlayLabelY(clippedY);
-        if (labelY == null) continue;
-        const labelX = width - right + 3;
-        if (Math.abs(labelY - clippedY) >= 9) group.appendChild(node('line', { x1:plot.x+plot.w-1, y1:clippedY, x2:labelX, y2:labelY, stroke:color, 'stroke-width':1, opacity:.8 }));
-        group.appendChild(node('rect', { x:labelX, y:labelY-9, width:right-7, height:18, rx:4, fill:color }));
-        addText(group, labelX+3, labelY+3, `持仓${side} 均价 ${formatPrice(price)}`, 'start', { fill:'#101820', 'font-size':8, 'font-weight':700 });
+        if (!positionTags[index]) { chart.appendChild(group); continue; }
+        const labelY = positionTags[index].cy;
+        connectTag(group, clippedY, labelY, color);
+        group.setAttribute('aria-label', `持仓${side} 均价 ${formatPrice(price)}`);
+        group.appendChild(node('rect', { x:labelX, y:labelY-15, width:tagWidth, height:30, rx:4, fill:color }));
+        tagLine(group, labelY-3, `持仓${side} 均价`);
+        tagLine(group, labelY+10, formatPrice(price));
         chart.appendChild(group);
       }
     }
 
+    // Keep the anchor grabbable when it coincides with a draggable price line.
+    if (avwapHandle) chart.appendChild(avwapHandle);
     const last = visibleCandles[visibleCandles.length - 1];
     const formatAxisTime = ts => { const date = new Date(Number(ts)); if (Number.isNaN(date.getTime())) return ''; const weekday = weekdayFormatter.format(date); return `${date.getFullYear()}-${String(date.getMonth()+1).padStart(2,'0')}-${String(date.getDate()).padStart(2,'0')} ${weekday}`; };
     const startTimeLabel = formatAxisTime(visibleCandles[0].ts);
@@ -438,7 +729,7 @@
     const crosshair = node('g', { 'data-crosshair': '', 'pointer-events': 'none', visibility: 'hidden' });
     crosshair.appendChild(node('line', { 'data-crosshair-v': '', x1: 0, y1: 0, x2: 0, y2: 0, stroke: colors.text, 'stroke-width': 1, 'stroke-dasharray': '3 3', opacity: .85 }));
     crosshair.appendChild(node('line', { 'data-crosshair-h': '', x1: 0, y1: 0, x2: 0, y2: 0, stroke: colors.text, 'stroke-width': 1, 'stroke-dasharray': '3 3', opacity: .85 }));
-    crosshair.appendChild(node('rect', { 'data-crosshair-price-bg': '', x: 0, y: 0, width: right - 5, height: 18, rx: 3, fill: colors.text, opacity: .92 }));
+    crosshair.appendChild(node('rect', { 'data-crosshair-price-bg': '', x: 0, y: 0, width: tagWidth, height: 18, rx: 3, fill: colors.text, opacity: .92 }));
     crosshair.appendChild(node('text', { 'data-crosshair-price': '', x: 0, y: 0, fill: '#101820', 'font-size': 8, 'font-family': 'system-ui, sans-serif' }));
     crosshair.appendChild(node('rect', { 'data-crosshair-time-bg': '', x: 0, y: 0, width: 100, height: 15, rx: 3, fill: '#17212a', opacity: .95 }));
     crosshair.appendChild(node('text', { 'data-crosshair-time': '', x: 0, y: 0, fill: '#eef3f7', 'font-size': 8, 'font-family': 'system-ui, sans-serif', 'text-anchor': 'middle' }));
@@ -447,13 +738,22 @@
     chart.appendChild(crosshair);
     if (crosshairPoint) updateCrosshair();
 
+    function dragScale(event, price) {
+      const rect = chart.getBoundingClientRect();
+      const startY = (event.clientY - rect.top) * bounds.height / Math.max(1, rect.height);
+      const priceY = bounds.y(price);
+      const onTag = (event.clientX - rect.left) * bounds.width / Math.max(1, rect.width) >= labelX;
+      crosshairPoint = null;
+      crosshair.setAttribute('visibility', 'hidden');
+      return { ...bounds, rect, offsetY: onTag && priceY >= plot.y && priceY <= plot.y + plot.h ? priceY - startY : 0 };
+    }
     chart.querySelectorAll('[data-line]').forEach(group => {
       group.addEventListener('pointerdown', event => {
         if (!bounds || pointerGesture || activeLine) return;
         event.stopPropagation();
         activeLine = group.getAttribute('data-line');
         activeLinePointerId = event.pointerId;
-        lineScale = { ...bounds, rect: chart.getBoundingClientRect() };
+        lineScale = dragScale(event, plan[activeLine]);
         chart.setPointerCapture?.(event.pointerId);
         event.preventDefault();
       });
@@ -461,7 +761,9 @@
     chart.querySelectorAll('[data-edit-order]').forEach(group=>group.addEventListener('pointerdown',event=>{
       if(!bounds||pointerGesture||activeLine||typeof orderDragCallback!=='function')return;
       const order=pendingOrders[Number(group.getAttribute('data-edit-order'))];if(!order)return;
-      event.stopPropagation();event.preventDefault();activeLine='order';activeLinePointerId=event.pointerId;activeOrder=order;activeOrderField=group.getAttribute('data-edit-field')||'slTriggerPx';activeOrderValue=null;lineScale={...bounds,rect:chart.getBoundingClientRect()};group.__originalTransform=group.getAttribute('transform')||'';group.setPointerCapture?.(event.pointerId);chart.setPointerCapture?.(event.pointerId);
+      event.stopPropagation();event.preventDefault();activeLine='order';activeLinePointerId=event.pointerId;activeOrder=order;activeOrderField=group.getAttribute('data-edit-field')||'slTriggerPx';activeOrderValue=null;
+      lineScale=dragScale(event, order.px);
+      group.__originalTransform=group.getAttribute('transform')||'';group.setPointerCapture?.(event.pointerId);chart.setPointerCapture?.(event.pointerId);
     }));
     emitViewport();
   }
@@ -481,8 +783,26 @@
   function xzzbValues(rows){const lows=[],highs=[],a1=[],b1=[];for(let i=0;i<rows.length;i++){let lo=Infinity,hi=-Infinity;for(let j=Math.max(0,i-29);j<=i;j++){lo=Math.min(lo,Number(rows[j].low));hi=Math.max(hi,Number(rows[j].high));}lows.push(lo);highs.push(hi);const span=hi-lo,c=Number(rows[i].close);a1.push(span>0?(c-lo)/span*10000:0);b1.push(span>0?(hi-c)/span*10000:0);}const ema=(values,p)=>{let v=null;return values.map(n=>(v=v==null?n:v+(n-v)*2/(p+1)));};const a=ema(a1,2),b=ema(b1,250),e50=emaSeries(rows,50);return {colors:rows.map((r,i)=>a[i]>=b[i]&&Number(r.close)>=e50[i])};}
   function structureSignals(rows){const signals=[];let swingH=null,swingL=null,state=0;for(let i=4;i<rows.length;i++){const pi=i-2,w=rows.slice(i-4,i+1),ph=Number(rows[pi].high),pl=Number(rows[pi].low);if(w.filter(r=>Number(r.high)===ph).length===1&&w.every(r=>ph>=Number(r.high)))swingH=ph;if(w.filter(r=>Number(r.low)===pl).length===1&&w.every(r=>pl<=Number(r.low)))swingL=pl;const c=Number(rows[i].close),up=swingH!=null&&c>swingH,down=swingL!=null&&c<swingL;if(up!==down&&((up?1:-1)!==state)){state=up?1:-1;signals.push({index:i,price:up?Number(rows[i].low):Number(rows[i].high),up});}}return signals;}
 
+  function avwapBarAt(event) {
+    if (!bounds) return null;
+    const rect = chart.getBoundingClientRect(), plot = bounds.plot;
+    const px = (event.clientX - rect.left) * bounds.width / Math.max(1, rect.width);
+    const py = (event.clientY - rect.top) * bounds.height / Math.max(1, rect.height);
+    if (px < plot.x || px >= plot.x + plot.w || py < plot.y || py > plot.y + plot.h) return null;
+    return candles[bounds.viewStart + Math.floor((px - plot.x) / plot.w * bounds.visibleCount)];
+  }
+
   chart.addEventListener('pointerdown', event => {
-    if (activeLine || !bounds || event.button !== 0) return;
+    if (activeAvwapPointerId != null) { event.stopImmediatePropagation(); return; }
+    if (!avwapOptions.enabled || !avwapOptions.selecting || activeLine || pointerGesture || event.button !== 0) return;
+    const bar = avwapBarAt(event);
+    if (!bar) return;
+    event.preventDefault(); event.stopImmediatePropagation();
+    avwapOptions.onAnchor?.(Number(bar.ts));
+  }, true);
+
+  chart.addEventListener('pointerdown', event => {
+    if (activeLine || activeAvwapPointerId != null || !bounds || event.button !== 0) return;
     if (!pointerGesture) {
       pointerGesture = { id: event.pointerId, x: event.clientX, start: viewStart, scale: { plot: bounds.plot, visibleCount } };
     }
@@ -514,6 +834,12 @@
   });
   const endPointer = event => {
     touchPoints.delete(event.pointerId);
+    if (activeAvwapPointerId === event.pointerId) {
+      const selected = dragAnchorMs;
+      activeAvwapPointerId = null; dragAnchorMs = null;
+      if (event.type === 'pointerup' && selected != null) avwapOptions.onAnchor?.(selected);
+      queueRender();
+    }
     if (pointerGesture?.id === event.pointerId || (touchPoints.size < 2 && pointerGesture?.pinchDist)) pointerGesture = null;
     if (activeLinePointerId === event.pointerId) {
       if(event.type==='pointerup'&&activeOrder&&Number.isFinite(activeOrderValue))orderDragCallback?.(activeOrder,activeOrderValue,activeOrderField);
@@ -534,9 +860,14 @@
   }, { passive: false });
 
   chart.addEventListener('pointermove', event => {
+    if (activeAvwapPointerId === event.pointerId) {
+      const bar = avwapBarAt(event);
+      if (bar && dragAnchorMs !== bar.ts) { dragAnchorMs = bar.ts; queueRender(); }
+      return;
+    }
     if (!activeLine || activeLinePointerId !== event.pointerId || !lineScale) return;
     const ratio = (event.clientY - lineScale.rect.top) / Math.max(1, lineScale.rect.height);
-    const localY = ratio * lineScale.height;
+    const localY = ratio * lineScale.height + lineScale.offsetY;
     const displayValue = lineScale.high - (localY - lineScale.plot.y) / lineScale.plot.h * (lineScale.high - lineScale.low);
     const value = displayOptions.reverse && lineScale.reverseAnchor > 0 ? lineScale.reverseAnchor * lineScale.reverseAnchor / displayValue : displayValue;
     if (!Number.isFinite(value)) return;
@@ -544,8 +875,7 @@
     const snapped = step > 0 ? Math.round(value / step) * step : value;
     if(activeOrder){
       activeOrderValue=snapped;
-      const origY=lineScale.plot.y+(lineScale.high-activeOrder.px)/(lineScale.high-lineScale.low)*lineScale.plot.h;
-      const nextY=lineScale.plot.y+(lineScale.high-snapped)/(lineScale.high-lineScale.low)*lineScale.plot.h;
+      const origY=lineScale.y(activeOrder.px), nextY=lineScale.y(snapped);
       const group=chart.querySelector('[data-edit-order="'+pendingOrders.indexOf(activeOrder)+'"]');
       if(group){group.setAttribute('transform',(group.__originalTransform||'')+' translate(0 '+(nextY-origY)+')');const label=group.querySelector('[data-order-price]');if(label)label.textContent=formatPrice(snapped);}
       return;
@@ -554,7 +884,7 @@
   });
 
   chart.addEventListener('pointermove', event => {
-    if (activeLine) return;
+    if (activeLine || activeAvwapPointerId != null || avwapOptions.selecting) return;
     const localX=event.clientX-chart.getBoundingClientRect().left;
     if(!bounds||localX<bounds.plot.x||localX>bounds.plot.x+bounds.plot.w){
       crosshairPoint=null;
@@ -577,10 +907,41 @@
   window.addEventListener('qqokx-theme-change', queueRender);
 
   window.RRChart = {
+    setAvwap(options) {
+      if (!options.enabled || avwapOptions.symbol !== options.symbol || avwapOptions.stepMs !== options.stepMs) {
+        if (activeAvwapPointerId != null) {
+          activeAvwapPointerId = null;
+          if (pendingCandles) { applyCandles(pendingCandles); pendingCandles = null; }
+        }
+        dragAnchorMs = null; avwapCache = null;
+      }
+      if (options.selecting && !avwapOptions.selecting) {
+        chart.scrollIntoView({block:'nearest'});
+        crosshairPoint = null;
+      }
+      avwapOptions = options;
+      queueRender();
+    },
     setDisplayOptions(options) { displayOptions = { ...displayOptions, ...(options || {}) }; queueRender(); },
+    setVolumeProfileOptions(options = {}) {
+      const nextKey=String(options.rangeKey||'');
+      if(nextKey!==vpOptions.rangeKey){
+        vpOptions.rangeKey=nextKey;vpSelection=null;vpOptions.selecting=false;vpCache.clear();
+        try{const stored=nextKey?JSON.parse(localStorage.getItem(`rrVpRange:${nextKey}`)||'null'):null;vpOptions.range=Array.isArray(stored)&&stored.length===2?stored.map(Number):null;}catch(_){vpOptions.range=null;}
+      }
+      vpOptions.visible=Boolean(options.visible);vpOptions.fixed=Boolean(options.fixed);
+      if(Object.prototype.hasOwnProperty.call(options,'selecting'))vpOptions.selecting=Boolean(options.selecting)&&vpOptions.fixed;
+      vpOptions.onRange=typeof options.onRange==='function'?options.onRange:null;
+      if(!vpOptions.fixed){vpOptions.selecting=false;vpSelection=null;}
+      queueRender();
+    },
+    getVolumeProfileRange() { return vpOptions.range; },
+    clearVolumeProfileRange() { persistVpRange(null); },
+    startVolumeProfileSelection() { if(!vpOptions.fixed)return false;vpOptions.selecting=true;vpSelection=null;crosshairPoint=null;queueRender();return true; },
+    cancelVolumeProfileSelection() { vpOptions.selecting=false;vpSelection=null;queueRender(); },
     draw(nextCandles, nextPlan, nextEmaPeriods, nextTick, onDrag, onViewportChange, orderRows, nextEmaSlots, nextPositions, nextCursorInstrument, onOrderDrag) {
       const next = Array.isArray(nextCandles) ? nextCandles : [];
-      if (pointerGesture && candles.length && candles !== next) pendingCandles = next;
+      if ((pointerGesture || activeAvwapPointerId != null) && candles.length && candles !== next) pendingCandles = next;
       else applyCandles(next);
       plan = nextPlan && typeof nextPlan === 'object' ? nextPlan : null;
       pendingOrders = Array.isArray(orderRows) ? orderRows.filter(order =>
@@ -601,6 +962,7 @@
   };
 
   function applyCandles(next) {
+    if (candles !== next) vpCache.clear();
     if (!candles.length) viewStart = Math.max(0, next.length - visibleCount);
     else if (candles !== next) {
       const latestStart = Math.max(0, candles.length - visibleCount);

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import os
 import sys
 
 from okx_quant.app_paths import configure_data_root, data_root
@@ -60,6 +61,18 @@ def main() -> None:
     )
     parser.add_argument("--data-dir", help="Path to the shared QQOKX data directory")
     args = parser.parse_args()
+    from okx_quant.app_meta import APP_DISTRIBUTION
+
+    if sys.platform == "win32" and APP_DISTRIBUTION == "server":
+        from pathlib import Path
+
+        from okx_quant.server_console import RUNTIME_LOG_ENV, launch_server_runtime, prepare_runtime_console
+
+        runtime_log = os.environ.pop(RUNTIME_LOG_ENV, None)
+        if runtime_log is None:
+            raise SystemExit(launch_server_runtime(Path(__file__).resolve(), sys.argv[1:]))
+        prepare_runtime_console(Path(runtime_log))
+
     if args.data_dir:
         configure_data_root(args.data_dir)
     else:

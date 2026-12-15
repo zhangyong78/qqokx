@@ -160,10 +160,12 @@
           high < Math.max(open, close) || low > Math.min(open, close)) continue;
       if (Number.isFinite(before) && ts >= before) continue;
       const baseVolume = Number(row[6]);
-      const contractVolume = Number(row[5]);
+      const contractVolume = row[5] === undefined || row[5] === null ||
+        (typeof row[5] === 'string' && row[5].trim() === '') ? NaN : Number(row[5]);
       unique.set(ts, {
         ts, open, high, low, close,
         volume: Number.isFinite(baseVolume) && baseVolume > 0 ? baseVolume : Number.isFinite(contractVolume) && contractVolume > 0 ? contractVolume : 0,
+        avwapVolume: Number.isFinite(contractVolume) && contractVolume >= 0 ? contractVolume : NaN,
         closed: row[8] === '1'
       });
     }
@@ -176,10 +178,13 @@
   }
 
   function normalizeMarkCandles(rows, volumeRows, beforeTs, includeForming = false) {
-    const marks = normalizeCandles(rows.map(row => [row[0], row[1], row[2], row[3], row[4], '0', '0', '0', row[5]]), beforeTs, includeForming);
+    const marks = normalizeCandles(rows.map(row => [row[0], row[1], row[2], row[3], row[4], null, '0', '0', row[5]]), beforeTs, includeForming);
     if (!volumeRows) return marks;
-    const volumes = new Map(normalizeCandles(volumeRows, beforeTs, includeForming).map(row => [row.ts, row.volume]));
-    return marks.map(row => ({ ...row, volume: volumes.get(row.ts) || 0 }));
+    const volumes = new Map(normalizeCandles(volumeRows, beforeTs, includeForming).map(row => [row.ts, row]));
+    return marks.map(row => {
+      const volume = volumes.get(row.ts);
+      return volume ? { ...row, volume: volume.volume, avwapVolume: volume.avwapVolume } : row;
+    });
   }
 
   async function olderCandles(instId, tf, beforeTs, signal, instType) {

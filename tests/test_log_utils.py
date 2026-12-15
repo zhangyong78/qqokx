@@ -6,6 +6,7 @@ from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
+from okx_quant import log_utils
 from okx_quant.log_utils import (
     append_line_desk_log_line,
     append_log_line,
@@ -66,6 +67,41 @@ class LogUtilsTest(unittest.TestCase):
             self.assertTrue(path.exists())
             self.assertTrue(line.startswith("[04-09 10:35:12] "))
             self.assertEqual(path.read_text(encoding="utf-8").splitlines(), [line])
+
+    def test_daily_log_write_denied_falls_back_and_later_retries_primary(self) -> None:
+        now = datetime(2026, 12, 14, 5, 0)
+        original_append = log_utils._append_line_to_file
+        with tempfile.TemporaryDirectory() as temp_dir:
+            primary = daily_log_file_path(for_time=now, base_dir=temp_dir)
+
+            def deny_primary(path: Path, line: str) -> None:
+                if path == primary:
+                    raise PermissionError(13, "sharing conflict", str(path))
+                original_append(path, line)
+
+            with (
+                patch.object(log_utils, "_append_line_to_file", side_effect=deny_primary),
+                patch.object(log_utils, "_next_daily_log_warning_at", 0),
+                patch("sys.stderr") as stderr,
+            ):
+                first = append_log_line("当前无开空信号", now=now, base_dir=temp_dir)
+                second = append_log_line("邮件发送任务已提交", now=now, base_dir=temp_dir)
+                self.assertEqual(sum("总日志写入失败" in c.args[0] for c in stderr.write.call_args_list), 1)
+            fallback, = primary.parent.glob("2026-12-14.fallback-*.log")
+            self.assertEqual(fallback.read_text(encoding="utf-8").splitlines(), [first, second])
+            resumed = append_log_line("正常写入恢复", now=now, base_dir=temp_dir)
+            self.assertEqual(primary.read_text(encoding="utf-8").splitlines(), [resumed])
+
+    def test_daily_log_and_fallback_failure_still_returns_formatted_message(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as temp_dir,
+            patch.object(log_utils, "_append_line_to_file", side_effect=PermissionError),
+            patch.object(log_utils, "_next_daily_log_warning_at", 0),
+            patch("sys.stderr") as stderr,
+        ):
+            stderr.write.side_effect = OSError("console unavailable")
+            line = append_log_line("结算日志", timestamp="12-14 05:00:00", base_dir=temp_dir)
+        self.assertEqual(line, "[12-14 05:00:00] 结算日志")
 
     def test_line_desk_daily_log_path(self) -> None:
         target = datetime(2026, 5, 3, 21, 0, 0)
