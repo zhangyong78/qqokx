@@ -4130,6 +4130,13 @@ class OkxRestClient:
             raise OkxApiError(str(exc)) from None
         except error.HTTPError as exc:
             body_text = exc.read().decode("utf-8", errors="replace")
+            if exc.code == 403 and ("_cf_chl" in body_text or "challenges.cloudflare.com" in body_text):
+                ray = exc.headers.get("CF-Ray", "") if exc.headers else ""
+                detail = f" | CF-Ray={ray}" if ray else ""
+                raise OkxApiError(
+                    f"HTTP 403: Cloudflare 拒绝请求或要求验证{detail}。请检查服务器网络及 OKX API 访问状态。",
+                    status=exc.code,
+                ) from exc
             raise OkxApiError(f"HTTP {exc.code}: {body_text}", status=exc.code) from exc
         except error.URLError as exc:
             raise OkxApiError(f"网络错误：{exc.reason}") from exc

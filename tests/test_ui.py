@@ -4023,6 +4023,22 @@ class StrategyDuplicateLaunchGuardTest(TestCase):
 
 
 class StrategyTradeTrackingTest(TestCase):
+    def test_recovery_retry_skips_paused_and_running_sessions(self) -> None:
+        def session(status, running=False, reason=""):
+            return SimpleNamespace(status=status, engine=SimpleNamespace(is_running=running),
+                                   ended_reason=reason, stop_cleanup_in_progress=False, market_condition_paused=False)
+
+        dispatch = MagicMock()
+        app = SimpleNamespace(
+            _recoverable_strategy_sessions=dict.fromkeys(["failed", "paused", "running"]),
+            sessions={"failed": session("待恢复"), "paused": session("已暂停", reason="用户暂停"),
+                      "running": session("待恢复", True)},
+            _dispatch_auto_restore_probe=dispatch,
+        )
+        QuantApp._retry_pending_strategy_recovery(app)
+        QuantApp._retry_pending_strategy_recovery(app)
+        dispatch.assert_called_once_with("failed")
+
     def _make_session(self) -> SimpleNamespace:
         return SimpleNamespace(
             session_id="S01",

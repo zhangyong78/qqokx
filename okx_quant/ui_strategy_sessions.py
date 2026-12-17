@@ -10408,6 +10408,30 @@ class UiStrategySessionsMixin:
         for session_id in session_ids:
             self._dispatch_auto_restore_probe(session_id)
 
+    def _retry_pending_strategy_recovery(self) -> None:
+        """Retry failed recovery without restarting intentionally paused sessions."""
+        now = time.monotonic()
+        if now < getattr(self, "_next_recovery_retry_at", 0.0):
+            return
+        self._next_recovery_retry_at = now + 60.0
+        if getattr(self, "_auto_restore_batch_pending", None):
+            return
+        pending = {
+            sid for sid in self._recoverable_strategy_sessions
+            if (session := self.sessions.get(sid)) is not None
+            and session.status == "待恢复"
+            and not session.engine.is_running
+            and not session.stop_cleanup_in_progress
+            and not session.market_condition_paused
+            and "用户暂停" not in str(session.ended_reason or "")
+        }
+        if pending:
+            self._auto_restore_batch_session_ids = list(pending)
+            self._auto_restore_batch_pending = set(pending)
+            self._auto_restore_probe_cache = {}
+            for sid in pending:
+                self._dispatch_auto_restore_probe(sid)
+
     def _run_auto_restore_batch_sync(self, session_ids: list[str]) -> None:
         for session_id in session_ids:
             self._recover_session(session_id, auto=True)

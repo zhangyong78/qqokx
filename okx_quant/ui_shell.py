@@ -15903,6 +15903,7 @@ def _pnl_tag(value: Decimal | None) -> str:
 
 def _refresh_status_with_recovery_support(self: QuantApp) -> None:
     record_server_resources(self)
+    self._retry_pending_strategy_recovery()
     now = time.monotonic()
     refresh_display = APP_DISTRIBUTION != "server" or (
         now >= getattr(self, "_server_display_refresh_at", 0.0) and not refresh_queries_paused(self)
