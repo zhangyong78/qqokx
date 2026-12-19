@@ -1,7 +1,7 @@
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from PySide6.QtCharts import QChart, QDateTimeAxis, QLineSeries, QValueAxis
+from PySide6.QtCharts import QChart, QDateTimeAxis, QLineSeries, QLogValueAxis, QValueAxis
 from PySide6.QtCore import QDateTime, QEvent, QPointF, Qt
 from PySide6.QtGui import QPainter
 
@@ -82,6 +82,34 @@ class LinkedCrosshairTest(QtWidgetTestCase):
                 y = target._external_hover_y(plot)
                 self.assertAlmostEqual(target._value_for_y(y, plot), 80000)
                 self.assertNotAlmostEqual(y, target._y_for_value(83000, plot))
+
+    def test_log_scale_matches_native_price_mapping_and_links_real_prices(self):
+        source = self.views[0]
+        chart = source.chart()
+        chart.removeAxis(source._axis_y)
+        log_axis = QLogValueAxis()
+        log_axis.setBase(2.0)
+        log_axis.setRange(20000, 160000)
+        chart.addAxis(log_axis, Qt.AlignmentFlag.AlignRight)
+        series = chart.series()[0]
+        series.attachAxis(log_axis)
+        source._axis_y = log_axis
+
+        for reverse in (False, True):
+            log_axis.setReverse(reverse)
+            self._app.processEvents()
+            plot = chart.plotArea()
+            prices = (40000.0, 80000.0, 160000.0)
+            positions = [source._y_for_value(price, plot) for price in prices]
+            self.assertAlmostEqual(positions[1] - positions[0], positions[2] - positions[1])
+            for price, y in zip(prices, positions):
+                self.assertAlmostEqual(source._value_for_y(y, plot), price)
+                point = QPointF(source._display_times_ms[4], price)
+                self.assertAlmostEqual(chart.mapToPosition(point, series).y(), y)
+
+            self.move_cursor(source, 80000.0)
+            for target in self.views[1:]:
+                self.assertAlmostEqual(target._external_hover_price, 80000.0)
 
     def test_same_candle_vertical_moves_update_price_and_reverse_direction_works(self):
         timestamp = self.move_cursor(self.views[0], 80000)

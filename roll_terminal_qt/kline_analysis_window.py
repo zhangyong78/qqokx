@@ -22,7 +22,7 @@ from uuid import uuid4
 from PySide6.QtCore import QDateTime, QMargins, QObject, QPointF, QRect, QRectF, QSettings, QTimer, Qt, QThread, Signal, Slot
 from PySide6.QtGui import QAction, QColor, QGuiApplication, QPainter, QPainterPath, QPen, QPolygonF
 try:
-    from PySide6.QtCharts import QCandlestickSeries, QCandlestickSet, QChart, QChartView, QDateTimeAxis, QLineSeries, QValueAxis
+    from PySide6.QtCharts import QCandlestickSeries, QCandlestickSet, QChart, QChartView, QDateTimeAxis, QLineSeries, QLogValueAxis, QValueAxis
 except Exception:  # pragma: no cover - fallback for environments without QtCharts
     QCandlestickSeries = None  # type: ignore[assignment]
     QCandlestickSet = None  # type: ignore[assignment]
@@ -30,6 +30,7 @@ except Exception:  # pragma: no cover - fallback for environments without QtChar
     QChartView = None  # type: ignore[assignment]
     QDateTimeAxis = None  # type: ignore[assignment]
     QLineSeries = None  # type: ignore[assignment]
+    QLogValueAxis = None  # type: ignore[assignment]
     QValueAxis = None  # type: ignore[assignment]
 try:
     from PySide6.QtWebEngineWidgets import QWebEngineView
@@ -1068,6 +1069,26 @@ def _build_volume_profile(
         "val": rows[first_va]["low"],
         "max_row_volume": max(totals),
     }
+
+
+def _set_log_axis_range(axis, minimum: float, maximum: float) -> None:
+    # Qt places major ticks at powers of the base. Adapt it to the visible span.
+    base = max(1.000001, math.exp((math.log(maximum) - math.log(minimum)) / 7.0))
+    if base > axis.base():
+        axis.setBase(base)
+        axis.setRange(minimum, maximum)
+    else:
+        axis.setRange(minimum, maximum)
+        axis.setBase(base)
+
+
+def _padded_log_range(minimum: float, maximum: float, top: float, bottom: float) -> tuple[float, float]:
+    span = maximum - minimum
+    if span <= 0:
+        return minimum / 1.01, maximum * 1.01
+    log_span = math.log(maximum) - math.log(minimum)
+    return (minimum * math.exp(-log_span * bottom / span),
+            maximum * math.exp(log_span * top / span))
 
 
 def _axis_y_label_format(min_price: float, max_price: float) -> str:
@@ -4292,7 +4313,7 @@ if QChartView is not None:
             self.setFrameShape(QFrame.Shape.NoFrame)
             self._draw_mode_enabled = False
             self._axis_x: QDateTimeAxis | None = None
-            self._axis_y: QValueAxis | None = None
+            self._axis_y: QValueAxis | QLogValueAxis | None = None
             self._candles: list[dict[str, Any]] = []
             self._overlay_values: list[list[float]] = []
             self._trend_indicators: list[dict[str, Any]] = []
@@ -4637,7 +4658,7 @@ if QChartView is not None:
             self,
             *,
             axis_x: QDateTimeAxis,
-            axis_y: QValueAxis,
+            axis_y: QValueAxis | QLogValueAxis,
             candles: list[dict[str, Any]],
             overlay_values: list[list[float]],
             display_times_ms: list[int],
@@ -4770,7 +4791,12 @@ if QChartView is not None:
                     if prices and self._axis_y is not None:
                         current_low, current_high = float(self._axis_y.min()), float(self._axis_y.max())
                         padding = max((max(prices) - min(prices)) * 0.08, 0.01)
-                        self._axis_y.setRange(min(current_low, min(prices) - padding), max(current_high, max(prices) + padding))
+                        lower, upper = min(current_low, min(prices) - padding), max(current_high, max(prices) + padding)
+                        if QLogValueAxis is not None and isinstance(self._axis_y, QLogValueAxis):
+                            _set_log_axis_range(self._axis_y, max(lower, min(current_low, min(prices)) * 0.5)
+                                                if min(prices) > 0 else current_low, upper)
+                        else:
+                            self._axis_y.setRange(lower, upper)
             elif self._axis_x is not None and self._display_times_ms:
                 self._full_x_max = float(self._display_times_ms[-1]) + _native_right_padding_ms(
                     self._display_step_ms, padding_bars=self._active_right_padding_bars(),
@@ -6000,7 +6026,14 @@ if QChartView is not None:
             min_price = min(lows) if lows else self._full_y_min
             max_price = max(highs) if highs else self._full_y_max
             top_padding, bottom_padding = _compute_axis_y_padding(min_price, max_price, show_atr=self._show_atr)
-            axis_y.setRange(min_price - bottom_padding, max_price + top_padding)
+            lower, upper = min_price - bottom_padding, max_price + top_padding
+            if QLogValueAxis is not None and isinstance(axis_y, QLogValueAxis):
+                # Padding can cross zero on very wide ranges.
+                if math.isfinite(min_price) and math.isfinite(max_price) and 0 < min_price <= max_price:
+                    lower, upper = _padded_log_range(min_price, max_price, top_padding, bottom_padding)
+                    _set_log_axis_range(axis_y, lower, upper)
+            else:
+                axis_y.setRange(lower, upper)
 
         def _visible_index_range(self) -> tuple[int, int]:
             if not self._candles:
@@ -7461,8 +7494,13 @@ if QChartView is not None:
                 return float(plot_area.center().y())
             min_y = float(self._axis_y.min())
             max_y = float(self._axis_y.max())
-            span = max(max_y - min_y, 1e-9)
-            ratio = ((value - min_y) if self._axis_y.isReverse() else (max_y - value)) / span
+            if QLogValueAxis is not None and isinstance(self._axis_y, QLogValueAxis) and min_y > 0 and max_y > min_y:
+                ratio = math.log(max(value, min_y) / min_y) / math.log(max_y / min_y)
+                if not self._axis_y.isReverse():
+                    ratio = 1.0 - ratio
+            else:
+                span = max(max_y - min_y, 1e-9)
+                ratio = ((value - min_y) if self._axis_y.isReverse() else (max_y - value)) / span
             return float(plot_area.top()) + (_clamp(ratio, 0.0, 1.0) * float(plot_area.height()))
 
         def _value_for_y(self, y: float, plot_area: QRectF) -> float:
@@ -7471,6 +7509,9 @@ if QChartView is not None:
             min_y = float(self._axis_y.min())
             max_y = float(self._axis_y.max())
             ratio = _clamp((y - float(plot_area.top())) / max(float(plot_area.height()), 1.0), 0.0, 1.0)
+            if QLogValueAxis is not None and isinstance(self._axis_y, QLogValueAxis) and min_y > 0 and max_y > min_y:
+                fraction = ratio if self._axis_y.isReverse() else 1.0 - ratio
+                return min_y * math.exp(fraction * math.log(max_y / min_y))
             return (min_y + ratio * (max_y - min_y)) if self._axis_y.isReverse() else (max_y - (ratio * (max_y - min_y)))
 
         def _pan_by_pixels(self, delta_px: float, plot_width: float) -> None:
@@ -8854,6 +8895,7 @@ class KlineAnalysisWindow(QMainWindow):
             target: {
                 "average": False,
                 "reverse": False,
+                "log_scale": False,
                 "ema15": True,
                 "sma50": True,
                 "ema21_55": False,
@@ -9023,6 +9065,8 @@ class KlineAnalysisWindow(QMainWindow):
         self._pending_reload_retry_timer.setSingleShot(True)
         self._pending_reload_retry_timer.timeout.connect(self._schedule_pending_reload_if_ready)
         self._clamping_window_to_screen = False
+        if not self._preview_mode:
+            self._load_default_view()
         _debug_log("[kline] __init__ ready")
 
     def showEvent(self, event) -> None:  # noqa: ANN001
@@ -9737,6 +9781,45 @@ class KlineAnalysisWindow(QMainWindow):
         self._persist_view_presets()
         self._load_view_presets(selected_index=len(self._view_presets) - 1)
 
+    def _save_default_view(self) -> None:
+        settings = QSettings("qqokx", "roll-terminal-qt")
+        view = self._capture_view_preset()
+        view["orderflow"] = {
+            key: bool(settings.value(key, fallback, type=bool))
+            for key, fallback in self._default_orderflow_keys()
+        }
+        settings.setValue("kline/default_view_v1", json.dumps(view, ensure_ascii=False))
+        settings.sync()
+        self._status.setText("默认看盘配置已保存" if settings.status() == QSettings.Status.NoError else "默认看盘配置保存失败")
+
+    def _load_default_view(self) -> None:
+        raw = QSettings("qqokx", "roll-terminal-qt").value("kline/default_view_v1", "")
+        if not raw:
+            return
+        try:
+            view = json.loads(str(raw))
+            if self._valid_view_preset({"name": "默认", "view": view}):
+                settings = QSettings("qqokx", "roll-terminal-qt")
+                saved = view.get("orderflow", {})
+                if isinstance(saved, dict):
+                    for key, _ in self._default_orderflow_keys():
+                        if key in saved and type(saved[key]) is bool:
+                            settings.setValue(key, saved[key])
+                    self._sync_orderflow_controls()
+                    self._sync_orderflow_display()
+                self._apply_view_preset(view)
+        except (ValueError, TypeError, KeyError) as exc:
+            self._status.setText(f"默认看盘配置读取失败：{exc}")
+
+    @staticmethod
+    def _default_orderflow_keys() -> list[tuple[str, bool]]:
+        return [(f"kline/avwap/{target}/enabled", False) for target in
+                ("primary", "secondary", "tertiary", "quaternary")] + [
+            ("kline/cvd_enabled", False), ("kline/avwap/show_name", True),
+            ("kline/avwap/show_value", True), ("kline/avwap/show_reference", True),
+            ("kline/avwap/show_fill", True),
+        ]
+
     def _show_view_preset_menu(self, point) -> None:
         bar = self._view_preset_bar
         index = bar.tabAt(point) if bar is not None else -1
@@ -9765,6 +9848,9 @@ class KlineAnalysisWindow(QMainWindow):
         if index < 0 or index >= len(self._view_presets):
             return
         view = self._view_presets[index].get("view", {})
+        self._apply_view_preset(view)
+
+    def _apply_view_preset(self, view: dict[str, Any]) -> None:
         old_symbols = [self._symbol_combo.currentText(), self._secondary_symbol_combo.currentText(),
                        self._selected_tertiary_symbol(), self._selected_quaternary_symbol()]
         widgets = [self._symbol_combo, self._secondary_symbol_combo, self._tertiary_symbol_combo, self._quaternary_symbol_combo,
@@ -9811,6 +9897,7 @@ class KlineAnalysisWindow(QMainWindow):
                 saved = {}
             options["average"] = bool(saved.get("average", legacy_options.get("average", False) or (target == "primary" and legacy_options.get("primary_average_secondary_normal", False))))
             options["reverse"] = bool(saved.get("reverse", legacy_options.get("reverse", False)))
+            options["log_scale"] = bool(saved.get("log_scale", False))
             for key, fallback in (("ema15", True), ("sma50", True), ("ema21_55", False), ("ema114", False), ("ema233", False), ("ema_custom_master", True)):
                 options[key] = bool(saved.get(key, legacy_options.get(key, fallback)))
             options["bare_k"] = bool(saved.get("bare_k", legacy_options.get("bare_k", False)))
@@ -9887,6 +9974,8 @@ class KlineAnalysisWindow(QMainWindow):
         self._view_preset_bar.customContextMenuRequested.connect(self._show_view_preset_menu)
         save_preset_btn = QPushButton("保存当前")
         save_preset_btn.clicked.connect(self._save_view_preset_as)
+        default_view_btn = QPushButton("设为默认")
+        default_view_btn.clicked.connect(self._save_default_view)
         self._load_view_presets()
 
         top_row = QHBoxLayout()
@@ -9982,6 +10071,7 @@ class KlineAnalysisWindow(QMainWindow):
         top_row.addWidget(self._view_preset_label, 0)
         top_row.addWidget(self._view_preset_bar, 1)
         top_row.addWidget(save_preset_btn, 0)
+        top_row.addWidget(default_view_btn, 0)
         self._refresh_primary_header_button_sizes()
 
         self._toggle_left_panel_btn = QPushButton("显示左栏")
@@ -10390,6 +10480,10 @@ class KlineAnalysisWindow(QMainWindow):
         self._reverse_kline_check = QCheckBox("K线反转")
         self._reverse_kline_check.setToolTip("开启后上下翻转K线显示，Y轴和最高/最低标记仍使用交易所真实价格；波动率副图不参与反转。")
         self._reverse_kline_check.toggled.connect(self._on_reverse_kline_toggled)
+        self._log_scale_check = QCheckBox("对数轴")
+        self._log_scale_check.setEnabled(self._use_native_chart)
+        self._log_scale_check.setToolTip("按价格比例显示；价格非正时使用线性轴。" if self._use_native_chart else "对数轴需要 Qt 原生图表。")
+        self._log_scale_check.toggled.connect(lambda enabled: self._set_chart_display_option("log_scale", enabled))
 
         self._trading_day_separators_check = QCheckBox("交易日分隔")
         self._trading_day_separators_check.setChecked(True)
@@ -10428,6 +10522,7 @@ class KlineAnalysisWindow(QMainWindow):
         for display_widget in (
             self._secondary_average_kline_check,
             self._reverse_kline_check,
+            self._log_scale_check,
             self._trading_day_separators_check,
             self._account_price_lines_check,
         ):
@@ -12819,6 +12914,7 @@ class KlineAnalysisWindow(QMainWindow):
         for widget, key in (
             (self._secondary_average_kline_check, "average"),
             (self._reverse_kline_check, "reverse"),
+            (self._log_scale_check, "log_scale"),
             (self._ema9, "ema15"),
             (self._ema21, "sma50"),
             (self._ema21_55_check, "ema21_55"),
@@ -12968,7 +13064,10 @@ class KlineAnalysisWindow(QMainWindow):
         targets = self._chart_display_options if linked else (self._active_chart_target,)
         for target in targets:
             self._chart_display_options[target][key] = bool(enabled)
-        self._load_data()
+        if key == "log_scale":
+            self._sync_chart_options()
+        else:
+            self._load_data()
 
     def _sync_primary_average_secondary_normal_control_state(self) -> None:
         available = self._primary_average_secondary_normal_available()
@@ -15795,6 +15894,16 @@ class KlineAnalysisWindow(QMainWindow):
         if not display_payload.candles:
             return
         candle_values = display_payload.candles[-1]
+        log_axis_active = QLogValueAxis is not None and any(
+            isinstance(axis, QLogValueAxis) for axis in self._native_chart.axes(Qt.Orientation.Vertical)
+        )
+        if log_axis_active and any(
+            not math.isfinite(float(candle_values[key])) or float(candle_values[key]) <= 0
+            for key in ("open", "high", "low", "close")
+        ):
+            # Rebuild the pane so an active logarithmic axis can fall back to linear.
+            self._render_loaded_payload(payload)
+            return
         display_times = _build_display_times_ms(display_payload.candles, self._period_combo.currentText().strip())
         if not display_times:
             return
@@ -15843,6 +15952,8 @@ class KlineAnalysisWindow(QMainWindow):
             if not isinstance(point, dict):
                 continue
             value = float(point.get("value") or 0.0)
+            if log_axis_active and (not math.isfinite(value) or value <= 0):
+                continue
             if series.count() == len(display_payload.candles):
                 series.replace(series.count() - 1, QPointF(timestamp, value))
             elif series.count() + 1 == len(display_payload.candles):
@@ -17282,12 +17393,21 @@ class KlineAnalysisWindow(QMainWindow):
         axis_x.setTickCount(min(8, max(3, len(candles) // 180 + 3)))
         axis_x.setGridLineVisible(False)
 
-        axis_y = QValueAxis()
-        axis_y.setReverse(self._reverse_kline_enabled_for_chart(is_secondary=is_secondary, target=display_target))
         top_padding, bottom_padding = _compute_axis_y_padding(min_price, max_price, show_atr=show_atr)
-        axis_y.setRange(min_price - bottom_padding, max_price + top_padding)
+        axis_min, axis_max = min_price - bottom_padding, max_price + top_padding
+        use_log = bool(pane_options.get("log_scale") and QLogValueAxis is not None
+                       and math.isfinite(min_price) and math.isfinite(max_price)
+                       and 0 < min_price <= max_price)
+        if use_log:
+            axis_min, axis_max = _padded_log_range(min_price, max_price, top_padding, bottom_padding)
+        axis_y = QLogValueAxis() if use_log else QValueAxis()
+        axis_y.setReverse(self._reverse_kline_enabled_for_chart(is_secondary=is_secondary, target=display_target))
+        if use_log:
+            _set_log_axis_range(axis_y, axis_min, axis_max)
+        else:
+            axis_y.setRange(axis_min, axis_max)
+            axis_y.setTickCount(8)
         axis_y.setLabelFormat(_axis_y_label_format(min_price, max_price))
-        axis_y.setTickCount(8)
         for axis in (axis_x, axis_y):
             axis.setLabelsColor(QColor(theme["text"]))
             axis.setGridLineColor(QColor(theme["grid"]))
