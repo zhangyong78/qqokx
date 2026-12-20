@@ -9,6 +9,7 @@ from okx_quant.strategy_catalog import (
     STRATEGY_EMA55_SLOPE_SHORT_ID,
     STRATEGY_TRIPLE_EMA_LONG_ID,
     STRATEGY_TRIPLE_EMA_SHORT_ID,
+    STRATEGY_XZZB_WEEKLY_B_ID,
 )
 
 
@@ -588,6 +589,30 @@ def get_strategy_symbol_parameter_defaults(
     scope: PageScope,
 ) -> dict[str, object]:
     normalized_symbol = str(symbol or "").strip().upper()
+    if strategy_id == STRATEGY_XZZB_WEEKLY_B_ID:
+        from okx_quant.strategies.xzzb_weekly import PRESETS
+        preset = PRESETS.get(normalized_symbol.split("-")[0])
+        if preset is None:
+            return {}
+        bar, period = preset
+        return {"bar": bar, "atr_period": period, "risk_amount": "100", "signal_mode": "both"}
+    if strategy_id == "sar_ef":
+        from okx_quant.strategies.sar_ef import PRESETS
+
+        base = normalized_symbol.split("-")[0]
+        preset = PRESETS.get(base)
+        if preset is None or normalized_symbol not in {base, f"{base}-USDT-SWAP"}:
+            return {}
+        defaults: dict[str, object] = {
+            "bar": preset.bar,
+            "sar_version": preset.version,
+            "atr_period": preset.period,
+            "risk_amount": str(preset.risk),
+            "signal_mode": "both",
+        }
+        if preset.higher:
+            defaults["mtf_filter_bar"] = preset.higher
+        return defaults
     if strategy_id == STRATEGY_DYNAMIC_LONG_ID:
         defaults = _DYNAMIC_LONG_4COIN_DEFAULTS.get(normalized_symbol)
     elif strategy_id == STRATEGY_BTC_EMA55_SLOPE_SHORT_ID:

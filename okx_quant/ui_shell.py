@@ -243,6 +243,7 @@ from okx_quant.strategy_catalog import (
     STRATEGY_DEFINITIONS,
     STRATEGY_DYNAMIC_ID,
     STRATEGY_EMA55_SLOPE_SHORT_ID,
+    STRATEGY_XZZB_WEEKLY_B_ID,
     StrategyDefinition,
     get_strategy_definition,
     is_ema55_slope_short_strategy,
@@ -564,7 +565,7 @@ UiStrategySessionsMixin = _bind_mixin_to_shell_globals(UiStrategySessionsMixin)
 
 
 BAR_OPTIONS = ["1m", "3m", "5m", "15m", "1H", "4H"]
-DEFAULT_LAUNCH_SYMBOLS = ("BTC-USDT-SWAP", "ETH-USDT-SWAP", "SOL-USDT-SWAP", "BNB-USDT-SWAP", "DOGE-USDT-SWAP")
+DEFAULT_LAUNCH_SYMBOLS = ("BTC-USDT-SWAP", "ETH-USDT-SWAP", "SOL-USDT-SWAP", "BNB-USDT-SWAP", "DOGE-USDT-SWAP", "XAU-USDT-SWAP", "SOXL-USDT-SWAP", "NVDA-USDT-SWAP")
 PREFERRED_STARTUP_CREDENTIAL_PROFILE_NAME = "159"
 STRATEGY_TEMPLATE_SCHEMA_VERSION = 1
 POSITIONS_ZOOM_DEFAULT_VISIBLE_COLUMNS = {
@@ -1560,6 +1561,7 @@ def _deserialize_strategy_config_snapshot(payload: object) -> StrategyConfig | N
     return StrategyConfig(
         inst_id=inst_id,
         bar=bar,
+        sar_version=_coerce_snapshot_text(payload.get("sar_version"), "E"),
         ema_type=_coerce_snapshot_text(payload.get("ema_type"), "ema"),
         ema_period=_coerce_snapshot_int(payload.get("ema_period"), 21, minimum=1),
         atr_period=_coerce_snapshot_int(payload.get("atr_period"), 10, minimum=1),
@@ -2157,6 +2159,7 @@ def _strategy_template_bundle_from_payload(
     )
     package_name = str(
         payload.get("package_name")
+        or payload.get("bundle_name")
         or payload.get("name")
         or default_package_name
         or "策略组合包"
@@ -3717,6 +3720,7 @@ class QuantApp(UiPositionsMixin, UiProtectionMixin, UiBacktestEntryMixin, UiStra
         self.trade_symbol = StringVar(value=self._default_launch_symbol)
         self.local_tp_sl_symbol = StringVar(value="")
         self.bar = StringVar(value="15m")
+        self.sar_version = StringVar(value="E")
         self.ema_type = StringVar(value="EMA")
         self.ema_period = StringVar(value="21")
         self.trend_ema_type = StringVar(value="EMA")
@@ -4196,6 +4200,7 @@ class QuantApp(UiPositionsMixin, UiProtectionMixin, UiBacktestEntryMixin, UiStra
 
     def _strategy_parameter_bindings(self) -> dict[str, object]:
         return {
+            "sar_version": getattr(self, "sar_version", None),
             "bar": self.bar,
             "signal_mode": self.signal_mode_label,
             "ema_type": self.ema_type,
@@ -5170,6 +5175,13 @@ class QuantApp(UiPositionsMixin, UiProtectionMixin, UiBacktestEntryMixin, UiStra
         self._atr_label.grid(row=row, column=2, sticky="w", pady=_lp)
         self._atr_entry = ttk.Entry(launch_form, textvariable=self.atr_period)
         self._atr_entry.grid(row=row, column=3, sticky="ew", pady=_lp)
+        self._sar_version_label = ttk.Label(launch_form, text="SAR 版本")
+        self._sar_version_label.grid(row=100, column=0, sticky="w")
+        self._sar_version_combo = ttk.Combobox(launch_form, textvariable=self.sar_version,
+                                             values=("E", "F"), state="readonly")
+        self._sar_version_combo.grid(row=100, column=1, sticky="ew")
+        self._sar_version_label.grid_remove()
+        self._sar_version_combo.grid_remove()
 
         row += 1
         self._entry_reference_ema_label = ttk.Label(launch_form, text="参考线周期")
@@ -10277,6 +10289,7 @@ class QuantApp(UiPositionsMixin, UiProtectionMixin, UiBacktestEntryMixin, UiStra
             if TAKE_PROFIT_MODE_OPTIONS.get(self.take_profit_mode_label.get(), "dynamic") == "dynamic" and not dynamic_protection_rules:
                 raise ValueError("动态止盈至少需要一条动态保护规则")
             config = StrategyConfig(
+                sar_version=self.sar_version.get() if definition.strategy_id == "sar_ef" else "E",
                 inst_id=signal_symbol or trade_symbol,
                 bar=self.bar.get().strip(),
                 ema_type=self.ema_type.get().strip().lower(),

@@ -55,6 +55,7 @@ class UiBacktestEntryMixin:
                 backtest_profile_name="",
                 backtest_profile_summary="",
                 atr_period=self.atr_period.get(),
+                sar_version=self.sar_version.get(),
                 stop_atr=self.stop_atr.get(),
                 take_atr=self.take_atr.get(),
                 risk_amount="100",

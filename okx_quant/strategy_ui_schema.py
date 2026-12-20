@@ -3,9 +3,11 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 
 from okx_quant.strategy_catalog import (
+    STRATEGY_SAR_EF_ID,
     STRATEGY_ADAPTIVE_EMA_RAIL_LONG_ID,
     STRATEGY_BTC_DAILY_4H_LONG_SHORT_ID,
     STRATEGY_XZZB_BTC_4H_BACKTEST_ID,
+    STRATEGY_XZZB_WEEKLY_B_ID,
     STRATEGY_BTC_EMA15_MA50_PULLBACK_LONG_ID,
     STRATEGY_BTC_EMA15_MA50_PULLBACK_SHORT_ID,
     STRATEGY_BTC_EMA55_SLOPE_SHORT_ID,
@@ -62,6 +64,29 @@ _SCOPE_OBSERVER: PageScope = "observer"
 
 
 STRATEGY_UI_SCHEMAS: dict[str, StrategyUiSchema] = {
+    STRATEGY_SAR_EF_ID: StrategyUiSchema(
+        strategy_id=STRATEGY_SAR_EF_ID,
+        parameter_defaults={
+            _SCOPE_LAUNCHER: {
+                "bar": "4H",
+                "sar_version": "E",
+                "atr_period": 20,
+                "signal_mode": "both",
+            },
+            _SCOPE_BACKTEST: {
+                "bar": "4H",
+                "sar_version": "E",
+                "atr_period": 20,
+                "signal_mode": "both",
+            },
+        },
+        extra_defaults={
+            _SCOPE_LAUNCHER: {"risk_amount": "100"},
+            _SCOPE_BACKTEST: {"risk_amount": "100", "sizing_mode": "fixed_risk"},
+        },
+        force_follow_signal=True,
+        force_local_trade=True,
+    ),
     STRATEGY_TRIPLE_EMA_ID: StrategyUiSchema(
         strategy_id=STRATEGY_TRIPLE_EMA_ID,
         parameter_defaults={
@@ -908,6 +933,14 @@ STRATEGY_UI_SCHEMAS[STRATEGY_XZZB_BTC_4H_BACKTEST_ID] = replace(
     _TRIPLE_EMA_BASE_SCHEMA, strategy_id=STRATEGY_XZZB_BTC_4H_BACKTEST_ID,
     parameter_defaults=_xzzb_parameter_defaults, extra_defaults=_xzzb_extra_defaults,
     supports_dynamic_take_profit=True,
+)
+STRATEGY_UI_SCHEMAS[STRATEGY_XZZB_WEEKLY_B_ID] = replace(
+    _TRIPLE_EMA_BASE_SCHEMA, strategy_id=STRATEGY_XZZB_WEEKLY_B_ID,
+    parameter_defaults={scope: {**values, "signal_mode": "both", "bar": "1D", "atr_period": 10}
+                        for scope, values in _TRIPLE_EMA_BASE_SCHEMA.parameter_defaults.items()},
+    extra_defaults={scope: {**values, "risk_amount": "100", "sizing_mode": "fixed_risk"}
+                    for scope, values in _TRIPLE_EMA_BASE_SCHEMA.extra_defaults.items()},
+    force_follow_signal=True, force_local_trade=True, supports_dynamic_take_profit=False,
 )
 for _strategy_id in (STRATEGY_TRIPLE_EMA_LONG_ID, STRATEGY_TRIPLE_EMA_SHORT_ID):
     STRATEGY_UI_SCHEMAS[_strategy_id] = replace(

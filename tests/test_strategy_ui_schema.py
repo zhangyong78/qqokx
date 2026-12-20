@@ -1,6 +1,7 @@
 from unittest import TestCase
 
 from okx_quant.strategy_catalog import (
+    STRATEGY_SAR_EF_ID,
     STRATEGY_BTC_DAILY_4H_LONG_SHORT_ID,
     STRATEGY_BTC_EMA15_MA50_PULLBACK_LONG_ID,
     STRATEGY_BTC_EMA15_MA50_PULLBACK_SHORT_ID,
@@ -23,6 +24,18 @@ from okx_quant.strategy_ui_schema import (
 
 
 class StrategyUiSchemaTest(TestCase):
+    def test_sar_ef_has_safe_two_way_defaults_in_launcher_and_backtest(self) -> None:
+        for scope in ("launcher", "backtest"):
+            with self.subTest(scope=scope):
+                self.assertEqual(strategy_parameter_default_for_scope(STRATEGY_SAR_EF_ID, "bar", scope), "4H")
+                self.assertEqual(strategy_parameter_default_for_scope(STRATEGY_SAR_EF_ID, "sar_version", scope), "E")
+                self.assertEqual(strategy_parameter_default_for_scope(STRATEGY_SAR_EF_ID, "atr_period", scope), 20)
+                self.assertEqual(strategy_parameter_default_for_scope(STRATEGY_SAR_EF_ID, "signal_mode", scope), "both")
+        self.assertEqual(strategy_ui_extra_defaults(STRATEGY_SAR_EF_ID, "launcher")["risk_amount"], "100")
+        self.assertEqual(strategy_ui_extra_defaults(STRATEGY_SAR_EF_ID, "backtest")["risk_amount"], "100")
+        self.assertTrue(strategy_forces_follow_signal(STRATEGY_SAR_EF_ID))
+        self.assertTrue(strategy_forces_local_trade(STRATEGY_SAR_EF_ID))
+
     def test_ema5_8_schema_keeps_legacy_launcher_defaults(self) -> None:
         self.assertEqual(
             strategy_parameter_default_for_scope(

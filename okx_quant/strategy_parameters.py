@@ -4,9 +4,11 @@ from dataclasses import dataclass, field, replace
 from typing import Literal
 
 from okx_quant.strategy_catalog import (
+    STRATEGY_SAR_EF_ID,
     STRATEGY_ADAPTIVE_EMA_RAIL_LONG_ID,
     STRATEGY_BTC_DAILY_4H_LONG_SHORT_ID,
     STRATEGY_XZZB_BTC_4H_BACKTEST_ID,
+    STRATEGY_XZZB_WEEKLY_B_ID,
     STRATEGY_BTC_EMA15_MA50_PULLBACK_LONG_ID,
     STRATEGY_BTC_EMA15_MA50_PULLBACK_SHORT_ID,
     STRATEGY_BTC_EMA55_SLOPE_SHORT_ID,
@@ -60,6 +62,7 @@ class StrategyParameterProfile:
 
 
 PARAMETERS: dict[str, ParameterDefinition] = {
+    "sar_version": ParameterDefinition(key="sar_version", default="E"),
     "bar": ParameterDefinition(key="bar", default="1H"),
     "signal_mode": ParameterDefinition(key="signal_mode", default="both"),
     "ema_type": ParameterDefinition(key="ema_type", default="ema"),
@@ -132,6 +135,11 @@ PARAMETERS: dict[str, ParameterDefinition] = {
 
 
 STRATEGY_PARAMETER_PROFILES: dict[str, StrategyParameterProfile] = {
+    STRATEGY_SAR_EF_ID: StrategyParameterProfile(
+        strategy_id=STRATEGY_SAR_EF_ID,
+        parameter_keys=("bar", "signal_mode", "sar_version", "atr_period", "risk_amount"),
+        fixed_values={"signal_mode": "both"},
+    ),
     STRATEGY_TRIPLE_EMA_ID: StrategyParameterProfile(
         strategy_id=STRATEGY_TRIPLE_EMA_ID,
         parameter_keys=(
@@ -667,6 +675,10 @@ STRATEGY_PARAMETER_PROFILES: dict[str, StrategyParameterProfile] = {
 }
 
 _TRIPLE_EMA_BASE_PROFILE = STRATEGY_PARAMETER_PROFILES[STRATEGY_TRIPLE_EMA_ID]
+STRATEGY_PARAMETER_PROFILES[STRATEGY_XZZB_WEEKLY_B_ID] = replace(
+    _TRIPLE_EMA_BASE_PROFILE, strategy_id=STRATEGY_XZZB_WEEKLY_B_ID,
+    fixed_values={"signal_mode": "both"},
+)
 STRATEGY_PARAMETER_PROFILES[STRATEGY_XZZB_BTC_4H_BACKTEST_ID] = replace(
     _TRIPLE_EMA_BASE_PROFILE,
     strategy_id=STRATEGY_XZZB_BTC_4H_BACKTEST_ID,

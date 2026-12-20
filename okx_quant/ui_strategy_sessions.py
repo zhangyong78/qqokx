@@ -16,6 +16,7 @@ from okx_quant.strategy_runtime_registry import (
     strategy_preferred_direction,
 )
 from okx_quant.strategy_catalog import (
+    STRATEGY_XZZB_WEEKLY_B_ID,
     STRATEGY_DEFINITIONS,
     StrategyDefinition,
     get_strategy_definition,
@@ -1213,6 +1214,9 @@ class UiStrategySessionsMixin:
         self.entry_reference_ema_type.set(str(record.config.resolved_entry_reference_ema_type()).upper())
         self.entry_reference_ema_period.set(str(record.config.entry_reference_ema_period))
         self.atr_period.set(str(record.config.atr_period))
+        sar_version = getattr(self, "sar_version", None)
+        if sar_version is not None:
+            sar_version.set(str(record.config.sar_version))
         self.stop_atr.set(_format_entry_decimal(record.config.atr_stop_multiplier))
         self.take_atr.set(_format_entry_decimal(record.config.atr_take_multiplier))
         self.risk_amount.set(self._format_optional_positive_entry_decimal(record.config.risk_amount))
@@ -5711,6 +5715,17 @@ class UiStrategySessionsMixin:
     def _apply_selected_strategy_definition(self) -> None:
         definition = self._selected_strategy_definition()
         strategy_id = definition.strategy_id
+        bar_combo = getattr(self, "_bar_combo", None)
+        if bar_combo is not None:
+            if strategy_id == STRATEGY_XZZB_WEEKLY_B_ID:
+                bar_combo.configure(values=(*BAR_OPTIONS, "1D"))
+            else:
+                bar_combo.configure(values=BAR_OPTIONS)
+        for widget in (self._sar_version_label, self._sar_version_combo):
+            if strategy_id == "sar_ef":
+                widget.grid()
+            else:
+                widget.grid_remove()
         has_saved_draft = strategy_id in self._strategy_parameter_scope_drafts()
         previous_strategy_id = self._last_strategy_parameter_strategy_id
         if previous_strategy_id and previous_strategy_id != strategy_id:
@@ -6592,6 +6607,7 @@ class UiStrategySessionsMixin:
             reentry_confirmation_min_sequence=reentry_confirmation_min_sequence,
             reentry_confirmation_ma_type=reentry_confirmation_ma_type,
             reentry_confirmation_ma_period=reentry_confirmation_ma_period,
+            sar_version=self.sar_version.get() if strategy_id == "sar_ef" else "E",
             atr_period=self._parse_positive_int(self.atr_period.get(), "ATR 周期"),
             atr_stop_multiplier=(
                 self._parse_nonnegative_decimal(self.stop_atr.get(), "初始止损 ATR 倍数")
@@ -9917,6 +9933,8 @@ class UiStrategySessionsMixin:
 
     @staticmethod
     def _strategy_session_supports_position_recovery(config: StrategyConfig) -> bool:
+        if str(getattr(config, "strategy_id", "") or "").strip() == STRATEGY_XZZB_WEEKLY_B_ID:
+            return False
         return (
             str(getattr(config, "run_mode", "") or "").strip().lower() == "trade"
             and str(getattr(config, "tp_sl_mode", "") or "").strip().lower() in {"exchange", "local_trade"}
@@ -10474,6 +10492,15 @@ class UiStrategySessionsMixin:
         trade_inst_id = (session.config.trade_inst_id or session.config.inst_id or session.symbol).strip().upper()
         if not trade_inst_id:
             return {"ready": False, "reason": "缺少交易标的"}
+        if str(session.config.strategy_id or "").strip() == STRATEGY_XZZB_WEEKLY_B_ID:
+            return {
+                "ready": True,
+                "credentials": credentials,
+                "trade_inst_id": trade_inst_id,
+                "inst_type": "SWAP",
+                "xzzb_durable_recovery": True,
+                "supports_position_recovery": False,
+            }
         try:
             inst_type = infer_inst_type(trade_inst_id)
             positions = self._load_recoverable_live_positions(credentials, session.config, inst_type=inst_type)
@@ -10855,6 +10882,60 @@ class UiStrategySessionsMixin:
             return False
         return True
 
+    def _restart_xzzb_durable_strategy(self, session: StrategySession, credentials: Credentials) -> bool:
+        """Resume XZZB through its own persisted order and position reconciliation."""
+        if session.engine.is_running:
+            return True
+
+        def _mark_recovery_back_to_running() -> None:
+            session.status = "运行中"
+            session.runtime_status = "等待信号"
+            session.pause_after_cleanup = False
+            session.market_condition_paused = False
+            session.stopped_at = None
+            session.ended_reason = ""
+            self._remove_recoverable_strategy_session(session.session_id)
+            self._upsert_session_row(session)
+            self._sync_strategy_history_from_session(session)
+            self._log_session_message(session, "XZZB B 专属恢复已启动，持仓与挂单由策略持久状态核验。")
+
+        def _run_xzzb_recovery() -> None:
+            entered_runner = False
+            try:
+                session.engine._logger("XZZB B 恢复：跳过通用仓位接管，交由策略持久状态核验。")
+                self.root.after(0, _mark_recovery_back_to_running)
+                entered_runner = True
+                session.engine._run(credentials, session.config)
+            except Exception as exc:
+                session.engine._notify_error(session.config, str(exc))
+                session.engine._logger(f"策略停止，原因：{exc}")
+            finally:
+                if not entered_runner or session.engine._stop_event.is_set():
+                    session.engine._stop_event.set()
+
+        session.status = "恢复中"
+        session.runtime_status = "恢复中"
+        session.stopped_at = None
+        session.ended_reason = "恢复中"
+        self._upsert_recoverable_strategy_session(session)
+        self._upsert_session_row(session)
+        self._sync_strategy_history_from_session(session)
+        try:
+            session.engine.start_custom(
+                _run_xzzb_recovery,
+                thread_name=f"okx-{STRATEGY_XZZB_WEEKLY_B_ID}-recover",
+            )
+        except Exception as exc:
+            session.status = "待恢复"
+            session.runtime_status = "待恢复"
+            session.stopped_at = datetime.now()
+            session.ended_reason = "恢复启动失败"
+            self._upsert_session_row(session)
+            self._sync_strategy_history_from_session(session)
+            self._enqueue_log(f"{session.log_prefix} XZZB B 恢复启动失败：{exc}")
+            return False
+        return True
+
     def recover_selected_session(self) -> None:
         session = self._selected_session()
         if session is None:
@@ -10906,6 +10987,8 @@ class UiStrategySessionsMixin:
             if not auto:
                 self._enqueue_log(f"{session.log_prefix} 缺少交易标的，无法恢复接管。")
             return False
+        if str(session.config.strategy_id or "").strip() == STRATEGY_XZZB_WEEKLY_B_ID:
+            return self._restart_xzzb_durable_strategy(session, credentials)
         inst_type = (
             auto_restore_probe.get("inst_type")
             if auto_restore_probe is not None and auto_restore_probe.get("inst_type") is not None

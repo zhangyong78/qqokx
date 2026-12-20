@@ -1,6 +1,8 @@
 from unittest import TestCase
 
 from okx_quant.strategy_catalog import (
+    STRATEGY_XZZB_WEEKLY_B_ID,
+    STRATEGY_SAR_EF_ID,
     STRATEGY_BTC_EMA55_SLOPE_SHORT_ID,
     STRATEGY_BODY_RETEST_SHORT_ID,
     STRATEGY_DYNAMIC_LONG_ID,
@@ -11,6 +13,50 @@ from okx_quant.strategy_symbol_defaults import get_strategy_symbol_parameter_def
 
 
 class StrategySymbolDefaultsTest(TestCase):
+    def test_xzzb_weekly_b_presets_apply_in_launcher_and_backtest(self) -> None:
+        expected = {
+            "BTC": ("1D", 10), "ETH": ("1D", 10), "SOL": ("1D", 10),
+            "DOGE": ("4H", 14), "BNB": ("1D", 10), "XAU": ("4H", 20),
+            "NVDA": ("1D", 14),
+        }
+        for symbol, (bar, period) in expected.items():
+            for scope in ("launcher", "backtest"):
+                with self.subTest(symbol=symbol, scope=scope):
+                    defaults = get_strategy_symbol_parameter_defaults(
+                        STRATEGY_XZZB_WEEKLY_B_ID, f"{symbol}-USDT-SWAP", scope,
+                    )
+                    self.assertEqual(defaults["bar"], bar)
+                    self.assertEqual(defaults["atr_period"], period)
+                    self.assertEqual(defaults["risk_amount"], "100")
+                    self.assertEqual(defaults["signal_mode"], "both")
+
+    def test_sar_ef_defaults_are_applied_for_each_preset_symbol(self) -> None:
+        expected = {
+            "XAU": ("4H", "E", 10),
+            "SOXL": ("1H", "E", 20),
+            "NVDA": ("1H", "F", 20),
+            "BTC": ("4H", "E", 20),
+            "ETH": ("1H", "E", 20),
+            "SOL": ("4H", "F", 10),
+            "DOGE": ("4H", "F", 20),
+            "BNB": ("1H", "F", 20),
+        }
+        for symbol, (bar, version, period) in expected.items():
+            for scope in ("launcher", "backtest"):
+                with self.subTest(symbol=symbol, scope=scope):
+                    defaults = get_strategy_symbol_parameter_defaults(
+                        STRATEGY_SAR_EF_ID,
+                        f"{symbol}-USDT-SWAP",
+                        scope,
+                    )
+                    self.assertEqual(defaults["bar"], bar)
+                    self.assertEqual(defaults["sar_version"], version)
+                    self.assertEqual(defaults["atr_period"], period)
+                    self.assertEqual(defaults["risk_amount"], "100")
+                    self.assertEqual(defaults["signal_mode"], "both")
+                    if version == "F":
+                        self.assertEqual(defaults["mtf_filter_bar"], {"1H": "4H", "4H": "1D"}[bar])
+
     def test_dynamic_long_backtest_defaults_still_follow_btc_profile(self) -> None:
         defaults = get_strategy_symbol_parameter_defaults(
             STRATEGY_DYNAMIC_LONG_ID,

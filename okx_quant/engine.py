@@ -3475,6 +3475,286 @@ class StrategyEngine:
             f"{STRATEGY_BTC_DAILY_4H_LONG_SHORT_ID} 当前仅开放研究/回测，不支持本地交易模式。"
         )
 
+    def _sar_ef_snapshot(self, config):
+        from okx_quant.strategies.sar_ef import Plan, decisions
+        plan = Plan(config.inst_id, config.bar, config.sar_version, config.atr_period,
+                    config.risk_amount or Decimal("100"))
+        rows = self._get_candles_with_retry(config.inst_id, config.bar, limit=300)
+        higher = (self._get_candles_with_retry(config.inst_id, plan.higher, limit=300)
+                  if plan.higher else [])
+        events = [(rows[i].ts, side, qty) for i, side, qty in decisions(plan, rows, higher)]
+        return rows, events
+
+    def _run_sar_ef_signal_only(self, config, instrument):
+        last = None
+        while not self._stop_event.is_set():
+            rows, events = self._sar_ef_snapshot(config)
+            if events and events[-1][0] != last:
+                ts, side, qty = events[-1]
+                last = ts
+                if qty:
+                    candle = next(c for c in rows if c.ts == ts)
+                    self._notify_signal(config, signal="long" if side > 0 else "short",
+                        trigger_symbol=instrument.inst_id, entry_reference=candle.close,
+                        tick_size=instrument.tick_size, reason="SAR 收盘翻转")
+            self._stop_event.wait(config.poll_seconds)
+
+    def _run_sar_ef_local_strategy(self, credentials, config, signal_instrument, trade_instrument):
+        from okx_quant.sar_live_state import exclusive_session, state_path
+        with exclusive_session(state_path(credentials, config)):
+            self._run_sar_ef_locked_strategy(credentials, config, signal_instrument, trade_instrument)
+
+    def _run_sar_ef_locked_strategy(self, credentials, config, signal_instrument, trade_instrument):
+        from okx_quant.sar_live_state import state_path, read_state, write_state
+        from okx_quant.candle_continuity import bar_step_ms
+        if resolve_trade_inst_id(config) != config.inst_id:
+            raise RuntimeError("SAR 策略要求信号与下单标的一致")
+        if (trade_instrument.inst_type != "SWAP" or not trade_instrument.inst_id.endswith("-USDT-SWAP")
+            or trade_instrument.settle_ccy != "USDT"):
+            raise RuntimeError("SAR E/F 实盘仅支持 OKX USDT 线性永续")
+        if trade_instrument.tick_size <= 0 or trade_instrument.lot_size <= 0 or trade_instrument.min_size <= 0:
+            raise RuntimeError("SAR 合约精度或最小下单量无效")
+        if not config.risk_amount or config.risk_amount <= 0:
+            raise ValueError("SAR 策略需要固定风险金")
+        get_account_config = getattr(self._client, "_get_account_config_cached", None)
+        if not callable(get_account_config):
+            raise RuntimeError("SAR 实盘无法验证 OKX 实际持仓模式，拒绝启动")
+        try:
+            account_config = get_account_config(credentials, config)
+        except Exception as exc:
+            raise RuntimeError("SAR 实盘读取 OKX 实际持仓模式失败，拒绝启动") from exc
+        account_mode = str(getattr(account_config, "position_mode", "") or "").strip().lower()
+        expected_account_mode = "long_short_mode" if config.position_mode == "long_short" else "net_mode"
+        if account_mode != expected_account_mode:
+            raise RuntimeError(
+                "SAR 实盘持仓模式与 OKX 账户不一致或无法验证，拒绝启动 "
+                f"（策略={config.position_mode}，账户={account_mode or '未知'}）"
+            )
+        path = state_path(credentials, config)
+        state = read_state(path)
+        signature = [config.bar, config.sar_version, config.atr_period, str(config.risk_amount),
+                     config.trade_mode, config.position_mode]
+        if state and state.get("signature") != signature:
+            raise RuntimeError("SAR 参数与持仓记录不一致，请核对原策略")
+        state.setdefault("signature", signature)
+        def save():
+            write_state(path, state)
+
+        def reconcile():
+            pending = state.get("pending")
+            if not pending:
+                return
+            order = self._client.get_order(credentials, config, inst_id=trade_instrument.inst_id,
+                                           cl_ord_id=pending["id"])
+            if order.state not in ("filled", "canceled", "mmp_canceled"):
+                raise RuntimeError("SAR 订单尚未终结，请等待并核对订单")
+            size = order.filled_size or Decimal(0)
+            if pending["role"] == "entry":
+                if size > 0:
+                    if not order.avg_price:
+                        raise RuntimeError("SAR 成交价格缺失")
+                    fill_ts = order.raw.get("fillTime") or order.raw.get("uTime")
+                    if not fill_ts:
+                        raise RuntimeError("SAR 缺少成交时间")
+                    state["position"] = dict(id=order.ord_id, cid=pending["id"], size=str(size),
+                        price=str(order.avg_price), side=pending["side"], ts=int(fill_ts),
+                        pos_side=pending["pos_side"],
+                        pos_id=str(order.raw.get("posId") or ""))
+                state["last"] = pending["signal"]
+            else:
+                owned = state.get("position")
+                if not owned:
+                    raise RuntimeError("SAR 缺少原持仓记录")
+                remaining = Decimal(owned["size"]) - size
+                if remaining < 0:
+                    raise RuntimeError("SAR 平仓成交数量异常")
+                if remaining:
+                    owned["size"] = str(remaining)
+                    state["exit_required"] = pending["signal"]
+                else:
+                    state.pop("position")
+                    state.pop("exit_required", None)
+                    state["last"] = pending["signal"]
+            state.pop("pending")
+            save()
+
+        def owned_position():
+            owned = state.get("position")
+            positions = self._get_positions_with_retry(credentials, config, inst_type=trade_instrument.inst_type)
+            matching = [p for p in positions if p.inst_id == trade_instrument.inst_id and p.position != 0]
+            if not owned:
+                if matching:
+                    raise RuntimeError("SAR 发现未归属本策略的仓位")
+                return None
+            if len(matching) != 1:
+                raise RuntimeError("SAR 实际持仓与记录不一致")
+            actual = matching[0]
+            side = owned["side"]
+            active_pos_id = str(actual.raw.get("posId") or "")
+            expected_pos_id = str(owned.get("pos_id") or "")
+            if expected_pos_id and active_pos_id and expected_pos_id != active_pos_id:
+                raise RuntimeError("SAR 当前持仓 posId 与已记录成交不一致")
+            active_ctime = str(actual.raw.get("cTime") or "")
+            expected_ctime = str(owned.get("position_ctime") or "")
+            if expected_ctime and active_ctime and expected_ctime != active_ctime:
+                raise RuntimeError("SAR 当前持仓 cTime 与已记录持仓不一致")
+            if not expected_pos_id and not expected_ctime and active_ctime:
+                try:
+                    if abs(int(active_ctime) - int(owned["ts"])) > 120_000:
+                        raise RuntimeError("SAR 持仓创建时间与策略成交时间不符，疑似人工换仓")
+                except (TypeError, ValueError):
+                    raise RuntimeError("SAR 持仓创建时间无效，无法确认持仓归属")
+                owned["position_ctime"] = active_ctime
+                if active_pos_id:
+                    owned["pos_id"] = active_pos_id
+                save()
+            if (abs(actual.position) != Decimal(owned["size"])
+                or actual.avg_price != Decimal(owned["price"])
+                or (actual.pos_side in ("long", "short") and actual.pos_side !=
+                    ("long" if side == "buy" else "short"))
+                or (actual.pos_side == "net" and (actual.position > 0) != (side == "buy"))
+                or actual.mgn_mode != config.trade_mode):
+                raise RuntimeError("SAR 持仓数量、价格、方向或保证金模式发生变化")
+            return FilledPosition(owned["id"], owned["cid"], trade_instrument.inst_id,
+                side, "sell" if side == "buy" else "buy", owned["pos_side"],
+                Decimal(owned["size"]), Decimal(owned["price"]), owned["ts"])
+
+        def ensure_no_pending_orders():
+            orders = self._client.get_pending_orders(credentials, environment=config.environment,
+                inst_types=(trade_instrument.inst_type,), inst_id=trade_instrument.inst_id,
+                include_algo=True)
+            if orders:
+                raise RuntimeError("SAR 发现该标的未完成委托，请核对后继续")
+
+        def close_owned_position(position, signal_ts):
+            ensure_no_pending_orders()
+            cid = self._next_client_order_id(role="exit")
+            state["pending"] = dict(id=cid, role="exit", signal=signal_ts)
+            save()
+            self._place_entry_order(credentials, config, trade_instrument, position.close_side,
+                position.size, position.pos_side, cl_ord_id=cid, label="平仓报单")
+            reconcile()
+            return owned_position()
+
+        reconcile()
+        position = owned_position()
+        ensure_no_pending_orders()
+        self._log_strategy_start(config, signal_instrument, trade_instrument)
+        last = state.get("last")
+        while not self._stop_event.is_set():
+            if state.get("exit_required"):
+                position = owned_position()
+                if position is None:
+                    state.pop("exit_required", None)
+                    save()
+                else:
+                    position = close_owned_position(position, state["exit_required"])
+                    if position:
+                        self._logger("SAR 平仓部分成交，已确认剩余仓位；将在下一轮继续只减仓平仓")
+                        self._stop_event.wait(config.poll_seconds)
+                        continue
+            from okx_quant.strategies.sar_ef import Plan, decisions, validate
+            plan = Plan(config.inst_id, config.bar, config.sar_version, config.atr_period, config.risk_amount)
+            series = state.setdefault("candles", {})
+            data = {}
+            for bar in filter(None, (config.bar, plan.higher)):
+                stored = series.get(bar, [])
+                merged = {int(r[0]): Candle(int(r[0]), *map(Decimal, r[1:6]), bool(r[6])) for r in stored}
+                try:
+                    page = self._get_candles_with_retry(config.inst_id, bar, limit=300)
+                    if merged:
+                        anchor = max(merged)
+                        while page and min(c.ts for c in page) > anchor:
+                            oldest = min(c.ts for c in page)
+                            page = self._client.get_candles_history_before(config.inst_id, bar, oldest, limit=100)
+                            if not page or min(c.ts for c in page) >= oldest:
+                                raise RuntimeError("SAR 历史分页失败，暂停交易")
+                            merged.update((c.ts, c) for c in page if c.confirmed)
+                        page = self._get_candles_with_retry(config.inst_id, bar, limit=300)
+                    merged.update((c.ts, c) for c in page if c.confirmed)
+                    rows = sorted(merged.values(), key=lambda c: c.ts)
+                    validate(rows, bar)
+                except Exception as exc:
+                    if bar != plan.higher:
+                        raise
+                    # 主周期仍可管理翻转退出；缺失或损坏的高周期只会禁用新开仓。
+                    rows = sorted(merged.values(), key=lambda c: c.ts)
+                    try:
+                        validate(rows, bar)
+                    except ValueError:
+                        rows = []
+                    self._logger(f"SAR 高周期过滤行情暂不可用，保留主周期退出监控并暂停新开仓：{exc}")
+                data[bar] = rows
+                series[bar] = [[c.ts, str(c.open), str(c.high), str(c.low), str(c.close),
+                                str(c.volume), c.confirmed] for c in rows]
+            rows = data[config.bar]
+            events = [(rows[i].ts, side, qty) for i, side, qty in decisions(
+                plan, rows, data.get(plan.higher, []), allow_stale_higher=True)]
+            save()
+            confirmed = [c for c in rows if c.confirmed]
+            if last is not None and not any(c.ts == last for c in confirmed):
+                raise RuntimeError("SAR 监控中断超过行情窗口，请核对持仓后恢复")
+            if last is None:
+                last = confirmed[-2].ts
+            for ts, side, qty in events:
+                if ts <= last:
+                    continue
+                if position:
+                    position = owned_position()
+                    position = close_owned_position(position, ts)
+                    if position:
+                        self._logger("SAR 平仓部分成交，已保存剩余仓位；将在下一轮继续只减仓平仓")
+                        qty = Decimal(0)
+                # 漏过的历史信号只用于退出，禁止追开旧信号。
+                if qty and ts == confirmed[-1].ts:
+                    signal_close_ms = ts + bar_step_ms(config.bar)
+                    now_ms = int(time.time() * 1000)
+                    freshness_ms = max(15_000, min(60_000, int(config.poll_seconds * 2_000)))
+                    # 仅在刚进入下一根 K 线时执行翻转开仓，恢复后不追赶旧信号。
+                    if now_ms < signal_close_ms or now_ms - signal_close_ms > freshness_ms:
+                        self._logger("SAR 最新翻转信号已错过下一根开盘窗口，跳过开仓")
+                        qty = Decimal(0)
+                if qty and ts == confirmed[-1].ts:
+                    index = next(i for i, c in enumerate(rows) if c.ts == ts)
+                    from okx_quant.indicators import true_ranges
+                    ranges = true_ranges(confirmed)
+                    volatility = ranges[0]
+                    for tr in ranges[:index+1]:
+                        volatility = (volatility * (config.atr_period-1) + tr) / config.atr_period
+                    signal = "long" if side > 0 else "short"
+                    trade_side = resolve_entry_side(signal, config.entry_side_mode)
+                    pos_side = resolve_open_pos_side(config, trade_side)
+                    price = self._estimate_trade_entry_price_with_retry(trade_instrument, trade_side)
+                    raw = config.risk_amount / (volatility * _instrument_price_delta_multiplier(trade_instrument))
+                    size = snap_to_increment(raw, trade_instrument.lot_size, "down")
+                    if size < trade_instrument.min_size:
+                        self._logger("SAR 数量低于最小下单量，跳过开仓")
+                    else:
+                        owned_position()
+                        ensure_no_pending_orders()
+                        cid = self._next_client_order_id(role="entry")
+                        state["pending"] = dict(id=cid, role="entry", side=trade_side, pos_side=pos_side,
+                                                signal=ts, ts=ts + bar_step_ms(config.bar))
+                        save()
+                        self._place_entry_order(credentials, config, trade_instrument, trade_side, size, pos_side,
+                                                cl_ord_id=cid)
+                        reconcile()
+                        position = owned_position()
+                last = ts
+                state["last"] = ts
+                save()
+            last = confirmed[-1].ts
+            state["last"] = last
+            save()
+            self._stop_event.wait(config.poll_seconds)
+
+    def _run_xzzb_weekly_local_strategy(
+        self, credentials: Credentials, config: StrategyConfig,
+        signal_instrument: Instrument, trade_instrument: Instrument,
+    ) -> None:
+        from okx_quant.xzzb_weekly_execution import run
+        run(self, credentials, config, signal_instrument, trade_instrument)
+
     def _run_triple_ema_signal_only(
         self,
         config: StrategyConfig,

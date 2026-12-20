@@ -20,8 +20,10 @@ STRATEGY_BTC_EMA15_MA50_PULLBACK_LONG_ID = "btc_ema15_ma50_pullback_long"
 STRATEGY_BTC_EMA15_MA50_PULLBACK_SHORT_ID = "btc_ema15_ma50_pullback_short"
 STRATEGY_BTC_DAILY_4H_LONG_SHORT_ID = "btc_daily_4h_long_short"
 STRATEGY_XZZB_BTC_4H_BACKTEST_ID = "xzzb_btc_4h_backtest"
+STRATEGY_XZZB_WEEKLY_B_ID = "xzzb_weekly_b"
 # 旧的双向三均线 ID 仅用于兼容已有配置；新配置使用下面两个独立方向策略。
 STRATEGY_TRIPLE_EMA_ID = "triple_ema_trend"
+STRATEGY_SAR_EF_ID = "sar_ef"
 STRATEGY_TRIPLE_EMA_LONG_ID = "triple_ema_trend_long"
 STRATEGY_TRIPLE_EMA_SHORT_ID = "triple_ema_trend_short"
 
@@ -122,6 +124,27 @@ class StrategyDefinition:
 
 
 ALL_STRATEGY_DEFINITIONS: tuple[StrategyDefinition, ...] = (
+    StrategyDefinition(
+        strategy_id=STRATEGY_XZZB_WEEKLY_B_ID,
+        name="XZZB B 周线过滤",
+        summary="周线与交易周期 XZZB 同向持仓，失配平仓。",
+        rule_description="已收盘周线与交易周期颜色一致时持仓，失配平仓，双反转先平后开。无独立止盈止损。",
+        parameter_hint="参考风险金除以上一根已确认 ATR 定基础币数量，风险金不限制实际亏损。",
+        default_signal_label="双向", allowed_signal_labels=("双向",),
+        supports_trade=True, supports_signal_only=False, supports_backtest=True,
+    ),
+    StrategyDefinition(
+        strategy_id=STRATEGY_SAR_EF_ID,
+        name="SAR 趋势反手 E/F",
+        summary="SAR 翻转退出，EMA50 或大周期 SAR 过滤开仓。",
+        rule_description="已收盘 SAR 翻转时退出，过滤通过后下一根开盘反手。ATR 用于参考定仓。",
+        parameter_hint="E 使用 EMA50，F 使用高周期 SAR。ATR 支持 10、15、20。",
+        default_signal_label="双向",
+        allowed_signal_labels=("双向",),
+        supports_trade=True,
+        supports_backtest=True,
+        supports_signal_only=True,
+    ),
     StrategyDefinition(
         strategy_id=STRATEGY_TRIPLE_EMA_ID,
         name="三均线趋势多空",

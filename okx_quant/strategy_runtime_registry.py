@@ -7,6 +7,7 @@ from okx_quant.strategy_catalog import (
     STRATEGY_ADAPTIVE_EMA_RAIL_LONG_ID,
     STRATEGY_BTC_DAILY_4H_LONG_SHORT_ID,
     STRATEGY_XZZB_BTC_4H_BACKTEST_ID,
+    STRATEGY_XZZB_WEEKLY_B_ID,
     STRATEGY_BTC_EMA15_MA50_PULLBACK_LONG_ID,
     STRATEGY_BTC_EMA15_MA50_PULLBACK_SHORT_ID,
     STRATEGY_BTC_EMA55_SLOPE_SHORT_ID,
@@ -37,7 +38,9 @@ StrategyRuntimeFamily = Literal[
     "ema15_ma50_pullback_dual",
     "ema5_ema8",
     "triple_ema",
+    "sar_ef",
     "xzzb_flip",
+    "xzzb_weekly",
 ]
 
 
@@ -143,9 +146,20 @@ _XZZB_BACKTEST_PROFILE = StrategyRuntimeProfile(
     signal_only_handler="",
     local_trade_handler="",
 )
+_XZZB_WEEKLY_PROFILE = StrategyRuntimeProfile(
+    family="xzzb_weekly", signal_only_handler="", local_trade_handler="_run_xzzb_weekly_local_strategy",
+)
 
 
 def get_strategy_runtime_profile(strategy_id: str) -> StrategyRuntimeProfile:
+    if strategy_id == STRATEGY_XZZB_WEEKLY_B_ID:
+        return _XZZB_WEEKLY_PROFILE
+    if strategy_id == "sar_ef":
+        return StrategyRuntimeProfile(
+            family="sar_ef",
+            signal_only_handler="_run_sar_ef_signal_only",
+            local_trade_handler="_run_sar_ef_local_strategy",
+        )
     if is_dynamic_mtf_strategy_id(strategy_id):
         return _DYNAMIC_MTF_PROFILE
     if is_dynamic_strategy_id(strategy_id):

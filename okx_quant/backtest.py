@@ -33,6 +33,7 @@ from okx_quant.timeframe import closed_candle_available_timestamps
 from okx_quant.strategies.ema_cross_ema_stop import EmaCrossEmaStopStrategy
 from okx_quant.strategies.ema_dynamic import EmaDynamicOrderStrategy
 from okx_quant.strategies.ema_dynamic_multi_timeframe import filter_bias_allows_signal
+from okx_quant.strategies import sar_ef
 from okx_quant.strategies.body_retest_short import (
     BODY_RETEST_ATR_PERCENTILE_LOOKBACK,
     body_retest_short_bias_allows_short,
@@ -70,6 +71,7 @@ from okx_quant.strategy_ui_schema import build_strategy_widget_visibility
 from okx_quant.strategy_catalog import (
     STRATEGY_BTC_DAILY_4H_LONG_SHORT_ID,
     STRATEGY_XZZB_BTC_4H_BACKTEST_ID,
+    STRATEGY_XZZB_WEEKLY_B_ID,
     STRATEGY_BTC_EMA15_MA50_PULLBACK_LONG_ID,
     STRATEGY_BTC_EMA15_MA50_PULLBACK_SHORT_ID,
     STRATEGY_BTC_EMA55_SLOPE_SHORT_ID,
@@ -632,7 +634,12 @@ def run_backtest(
     )
     instrument = _load_backtest_instrument(client, config.inst_id, candles_loaded=bool(candles), local_only=local_only)
     mtf_filter_candles: list[Candle] | None = None
-    if _backtest_uses_mtf_filter(config.strategy_id):
+    if config.strategy_id == STRATEGY_XZZB_WEEKLY_B_ID:
+        mtf_filter_candles = _load_backtest_candles(
+            client, config.inst_id, "1W", 0 if candle_limit == 0 else max(800, candle_limit),
+            start_ts=start_ts, end_ts=end_ts, preload_count=300, local_only=local_only,
+        )
+    elif _backtest_uses_mtf_filter(config.strategy_id) or (config.strategy_id == "sar_ef" and config.sar_version == "F"):
         filter_inst_id = config.resolved_mtf_filter_inst_id()
         filter_bar = config.resolved_mtf_filter_bar()
         filter_preload = _required_mtf_filter_preload_candles(config)
@@ -696,6 +703,8 @@ def run_backtest(
         cross_higher_tf_bias=cross_higher_tf_bias,
         mtf_filter_candles=mtf_filter_candles,
         direction_filter_bias=direction_filter_bias,
+        start_ts=start_ts,
+        end_ts=end_ts,
     )
 
 
@@ -1234,7 +1243,12 @@ def run_backtest_batch(
         local_only=local_only,
     )
     mtf_filter_candles: list[Candle] | None = None
-    if _backtest_uses_mtf_filter(sample_config.strategy_id):
+    if sample_config.strategy_id == STRATEGY_XZZB_WEEKLY_B_ID:
+        mtf_filter_candles = _load_backtest_candles(
+            client, sample_config.inst_id, "1W", 0 if candle_limit == 0 else max(800, candle_limit),
+            start_ts=start_ts, end_ts=end_ts, preload_count=300, local_only=local_only,
+        )
+    elif _backtest_uses_mtf_filter(sample_config.strategy_id) or (sample_config.strategy_id == "sar_ef" and sample_config.sar_version == "F"):
         filter_limit = min(MAX_BACKTEST_CANDLES, max(800, candle_limit if candle_limit > 0 else len(candles)))
         mtf_filter_candles = _load_backtest_candles(
             client,
@@ -1298,6 +1312,8 @@ def run_backtest_batch(
                 taker_fee_rate=taker_fee_rate,
                 mtf_filter_candles=mtf_filter_candles,
                 direction_filter_bias=direction_filter_bias,
+                start_ts=start_ts,
+                end_ts=end_ts,
             )
         except BacktestInvalidConfigError:
             continue
@@ -1316,6 +1332,8 @@ def _run_backtest_with_loaded_data(
     cross_higher_tf_bias: list[str] | None = None,
     mtf_filter_candles: list[Candle] | None = None,
     direction_filter_bias: list[str] | None = None,
+    start_ts: int | None = None,
+    end_ts: int | None = None,
 ) -> BacktestResult:
     terminal_open_position: BacktestOpenPosition | None = None
     adaptive_rail_stats: AdaptiveRailBacktestStats | None = None
@@ -1324,7 +1342,18 @@ def _run_backtest_with_loaded_data(
     max_manual_positions = 0
     max_total_occupied_slots = 0
     family = _backtest_strategy_family(config.strategy_id)
-    if _backtest_uses_mtf_filter(config.strategy_id):
+    if family == "xzzb_weekly":
+        if mtf_filter_candles is None:
+            raise RuntimeError("XZZB B 缺少已确认周线")
+        trades, terminal_open_position = _run_xzzb_weekly_backtest(
+            candles, mtf_filter_candles, instrument, config, taker_fee_rate=taker_fee_rate,
+            start_ts=start_ts, end_ts=end_ts,
+        )
+    elif config.strategy_id == "sar_ef":
+        trades, terminal_open_position = _run_sar_ef_backtest(
+            candles, instrument, config, mtf_filter_candles or [], maker_fee_rate, taker_fee_rate
+        )
+    elif _backtest_uses_mtf_filter(config.strategy_id):
         if mtf_filter_candles is None:
             raise RuntimeError("多周期动态策略缺少高周期 K 线数据")
         mtf_filter_bias = _build_mtf_filter_bias(
@@ -1579,7 +1608,7 @@ def _run_backtest_with_loaded_data(
         hold_close_exit_bars=int(config.hold_close_exit_bars),
         max_entries_per_trend=int(config.max_entries_per_trend),
         sizing_mode=config.backtest_sizing_mode,
-        compounding=config.backtest_compounding,
+        compounding=(config.backtest_compounding and family != "xzzb_weekly"),
         backtest_profile_id=config.backtest_profile_id,
         backtest_profile_name=config.backtest_profile_name,
         backtest_profile_summary=config.backtest_profile_summary,
@@ -1785,6 +1814,7 @@ def format_backtest_report(result: BacktestResult) -> str:
     )
     if result.open_position is not None:
         open_position = result.open_position
+        xzzb_sizing_only = result.strategy_id == STRATEGY_XZZB_WEEKLY_B_ID
         lines.extend(
             [
                 "期末未平仓：",
@@ -1793,10 +1823,10 @@ def format_backtest_report(result: BacktestResult) -> str:
                 f"当前时间：{_format_backtest_timestamp(open_position.current_ts)}",
                 f"开仓价格：{format_decimal_fixed(open_position.entry_price, 4)}",
                 f"当前价格：{format_decimal_fixed(open_position.current_price, 4)}",
-                f"初始止损：{format_decimal_fixed(open_position.initial_stop_loss, 4)}",
-                f"当前止损：{format_decimal_fixed(open_position.stop_loss, 4)}",
-                f"初始止盈：{format_decimal_fixed(open_position.initial_take_profit, 4)}",
-                f"当前止盈：{format_decimal_fixed(open_position.take_profit, 4)}",
+                "初始止损：未设置（ATR仅用于定仓）" if xzzb_sizing_only else f"初始止损：{format_decimal_fixed(open_position.initial_stop_loss, 4)}",
+                "当前止损：未设置" if xzzb_sizing_only else f"当前止损：{format_decimal_fixed(open_position.stop_loss, 4)}",
+                "初始止盈：未启用" if xzzb_sizing_only else f"初始止盈：{format_decimal_fixed(open_position.initial_take_profit, 4)}",
+                "当前止盈：未启用" if xzzb_sizing_only else f"当前止盈：{format_decimal_fixed(open_position.take_profit, 4)}",
                 f"开仓数量：{format_decimal_fixed(open_position.size, 4)}",
                 f"浮动盈亏：{format_decimal_fixed(open_position.pnl, 4)}",
                 f"R倍数：{format_decimal_fixed(open_position.r_multiple, 4)}",
@@ -2072,6 +2102,8 @@ def _reentry_confirmation_blocks_entry(
 
 
 def _required_mtf_filter_preload_candles(config: StrategyConfig) -> int:
+    if config.strategy_id == "sar_ef":
+        return 55
     return max(
         int(config.mtf_filter_fast_ema_period),
         int(config.mtf_filter_slow_ema_period),
@@ -2081,7 +2113,9 @@ def _required_mtf_filter_preload_candles(config: StrategyConfig) -> int:
 
 def _required_backtest_preload_candles(config: StrategyConfig) -> int:
     family = _backtest_strategy_family(config.strategy_id)
-    if family == "xzzb_flip":
+    if family == "xzzb_weekly":
+        minimum = max(50, 30, int(config.atr_period)) + 1
+    elif family == "xzzb_flip":
         minimum = max(250, config.atr_period) + 1
     elif strategy_is_cross_family(config.strategy_id):
         minimum = max(
@@ -3259,6 +3293,55 @@ def _triple_ema_gap_stop_trade(
     )
 
 
+def _run_sar_ef_backtest(
+    candles: list[Candle], instrument: Instrument, config: StrategyConfig, higher: list[Candle],
+    maker_fee_rate: Decimal, taker_fee_rate: Decimal,
+) -> tuple[list[BacktestTrade], BacktestOpenPosition | None]:
+    plan = sar_ef.Plan(config.inst_id, config.bar, config.sar_version, config.atr_period,
+                       config.risk_amount or Decimal("100"))
+    events = list(sar_ef.decisions(plan, candles, higher))
+    from okx_quant.indicators import true_ranges
+    ranges = []
+    value = None
+    for tr in true_ranges(candles):
+        value = tr if value is None else (value * (config.atr_period - 1) + tr) / config.atr_period
+        ranges.append(value)
+    trades: list[BacktestTrade] = []
+    position = None
+    for index, side, quantity in events:
+        if index + 1 >= len(candles):
+            break
+        candle = candles[index + 1]
+        if position is not None:
+            price = _apply_slippage_price(candle.open, signal=position.signal,
+                tick_size=instrument.tick_size, slippage_rate=config.resolved_backtest_exit_slippage_rate(),
+                is_entry=False)
+            trades.append(_build_closed_trade(position, candle, index + 1,
+                exit_price_raw=candle.open, exit_price=price, exit_reason="sar_flip",
+                exit_fee_rate=taker_fee_rate, exit_fee_type="taker"))
+            position = None
+        if not quantity or ranges[index] is None:
+            continue
+        signal = "long" if side > 0 else "short"
+        stop = candle.open - side * ranges[index]
+        try:
+            size = determine_order_size(instrument=instrument, config=config,
+                entry_price=candle.open, stop_loss=stop, risk_price_compatible=True)
+        except RuntimeError:
+            continue
+        multiplier = _backtest_price_delta_multiplier(instrument)
+        position = _create_open_position(instrument=instrument, signal=signal,
+            entry_index=index + 1, entry_ts=candle.ts, entry_price_raw=candle.open,
+            stop_loss=stop, take_profit=candle.open, atr_value=ranges[index], size=size,
+            entry_fee_rate=taker_fee_rate, exit_fee_rate=taker_fee_rate, entry_fee_type="taker",
+            entry_slippage_rate=config.resolved_backtest_entry_slippage_rate(),
+            exit_slippage_rate=config.resolved_backtest_exit_slippage_rate(),
+            funding_rate=config.backtest_funding_rate, entry_sequence=len(trades) + 1,
+            take_profit_enabled=False, dynamic_take_profit_enabled=False,
+            metadata={"price_delta_multiplier": str(multiplier), "size_unit": "contracts" if multiplier != 1 else "units"})
+    return trades, _build_terminal_open_position(position, candles)
+
+
 def _run_triple_ema_backtest(
     candles: list[Candle],
     instrument: Instrument,
@@ -4322,6 +4405,89 @@ def _build_adaptive_rail_backtest_stats(
     )
 
 
+def _run_xzzb_weekly_backtest(
+    candles: list[Candle], weekly: list[Candle], instrument: Instrument, config: StrategyConfig,
+    *, taker_fee_rate: Decimal, start_ts: int | None = None, end_ts: int | None = None,
+) -> tuple[list[BacktestTrade], BacktestOpenPosition | None]:
+    from okx_quant.candle_continuity import bar_step_ms
+    from okx_quant.strategies.xzzb_weekly import aligned_targets, confirmed, WEEK
+
+    if config.bar not in ("4H", "1D") or config.atr_period not in (10, 14, 20):
+        raise ValueError("XZZB B 仅支持 4H/1D 与 ATR10/14/20")
+    if not config.risk_amount or config.risk_amount <= 0:
+        raise ValueError("XZZB B 参考风险金必须大于零")
+    if not candles:
+        raise ValueError("缺少交易周期 K 线")
+    base_ccy = config.inst_id.split("-")[0].upper()
+    if (
+        instrument.inst_type != "SWAP"
+        or instrument.inst_id.upper() != f"{base_ccy}-USDT-SWAP"
+        or (instrument.settle_ccy or "").upper() != "USDT"
+        or (instrument.ct_val_ccy or "").upper() != base_ccy
+        or instrument.ct_val is None
+        or instrument.ct_val <= 0
+    ):
+        raise ValueError("XZZB B 回测仅支持面值可核验的 USDT 本位永续合约")
+    end = candles[-1].ts + bar_step_ms(config.bar)
+    if end_ts is not None:
+        end = min(end, end_ts + bar_step_ms(config.bar))
+    rows = confirmed(candles, bar_step_ms(config.bar), end)
+    weeks = confirmed(weekly, WEEK, end)
+    targets = aligned_targets(weeks, rows, config.bar)
+    volatility = atr(rows, config.atr_period)
+    trades = []
+    position = None
+    sequence = 0
+    first_trade_ts = start_ts
+    if first_trade_ts is None:
+        first_trade_index = max(config.atr_period, 1)
+    else:
+        first_trade_index = next((i for i, row in enumerate(rows) if row.ts >= first_trade_ts), len(rows))
+        first_trade_index = max(first_trade_index, config.atr_period)
+    multiplier = _backtest_price_delta_multiplier(instrument)
+    lot_size = instrument.lot_size if instrument.lot_size > 0 else Decimal("1")
+    for i in range(first_trade_index, len(rows)):
+        target = targets[i - 1]
+        if target is None:
+            continue
+        side = "long" if target == 1 else "short" if target == -1 else None
+        candle = rows[i]
+        if position is not None and position.signal != side:
+            trades.append(_btc_ema15_ma50_close_at_open(
+                position, candle, i, exit_reason="xzzb_weekly_alignment_exit", exit_fee_rate=taker_fee_rate,
+                exit_fee_type="taker",
+            ))
+            position = None
+        if side is None or position is not None:
+            continue
+        distance = volatility[i - 1]
+        if distance is None or distance <= 0:
+            continue
+        # ATR is a sizing reference only. The synthetic distance is never tested as a stop.
+        size = snap_to_increment(config.risk_amount / (distance * multiplier), lot_size, "down")
+        if size < instrument.min_size:
+            raise ValueError("XZZB B 风险金/ATR 计算数量低于合约最小下单量")
+        entry = candle.open
+        synthetic_stop = entry - distance if side == "long" else entry + distance
+        sequence += 1
+        position = _create_open_position(
+            instrument=instrument, signal=side, entry_index=i, entry_ts=candle.ts,
+            entry_price_raw=entry, stop_loss=synthetic_stop, take_profit=entry, atr_value=distance, size=size,
+            entry_fee_rate=taker_fee_rate, exit_fee_rate=taker_fee_rate, entry_fee_type="taker",
+            entry_slippage_rate=config.resolved_backtest_entry_slippage_rate(),
+            exit_slippage_rate=config.resolved_backtest_exit_slippage_rate(),
+            funding_rate=config.backtest_funding_rate, entry_sequence=sequence,
+            take_profit_enabled=False, dynamic_take_profit_enabled=False,
+            metadata={
+                "xzzb_weekly_b": True,
+                "atr_is_sizing_only": True,
+                "price_delta_multiplier": str(multiplier),
+                "size_unit": "contracts" if instrument.inst_type in {"SWAP", "FUTURES"} else "units",
+            },
+        )
+    return trades, _build_terminal_open_position(position, rows)
+
+
 def _run_xzzb_flip_backtest(
     candles: list[Candle], instrument: Instrument, config: StrategyConfig, *,
     maker_fee_rate: Decimal = Decimal("0"), taker_fee_rate: Decimal = Decimal("0"),
@@ -4665,13 +4831,14 @@ def _build_terminal_open_position(
         return None
     last_candle = candles[-1]
     current_price = last_candle.close
+    size_multiplier = _position_size_multiplier(open_position)
     if open_position.signal == "long":
-        gross_pnl = (current_price - open_position.entry_price) * open_position.size
+        gross_pnl = (current_price - open_position.entry_price) * open_position.size * size_multiplier
     else:
-        gross_pnl = (open_position.entry_price - current_price) * open_position.size
-    entry_fee = abs(open_position.entry_price * open_position.size) * open_position.entry_fee_rate
+        gross_pnl = (open_position.entry_price - current_price) * open_position.size * size_multiplier
+    entry_fee = abs(open_position.entry_price * open_position.size * size_multiplier) * open_position.entry_fee_rate
     funding_periods = Decimal(str(max(last_candle.ts - open_position.entry_ts, 0))) / Decimal("28800000")
-    funding_cost = abs(open_position.entry_price * open_position.size) * open_position.funding_rate * funding_periods
+    funding_cost = abs(open_position.entry_price * open_position.size * size_multiplier) * open_position.funding_rate * funding_periods
     pnl = gross_pnl - entry_fee - funding_cost
     risk_value = _position_initial_risk_value(open_position)
     r_multiple = Decimal("0") if risk_value == 0 else pnl / risk_value
@@ -5636,7 +5803,23 @@ def _position_entry_path_price(position: _OpenPosition) -> Decimal:
 
 def _position_initial_risk_value(position: _OpenPosition) -> Decimal:
     strategy_entry_price = _position_strategy_entry_price(position)
-    return abs(strategy_entry_price - position.initial_stop_loss) * position.size
+    return abs(strategy_entry_price - position.initial_stop_loss) * position.size * _position_size_multiplier(position)
+
+
+def _position_size_multiplier(position: _OpenPosition) -> Decimal:
+    try:
+        multiplier = Decimal(str((position.metadata or {}).get("price_delta_multiplier", "1")))
+    except Exception:
+        return Decimal("1")
+    return multiplier if multiplier.is_finite() and multiplier > 0 else Decimal("1")
+
+
+def _backtest_price_delta_multiplier(instrument: Instrument) -> Decimal:
+    if instrument.inst_type not in {"SWAP", "FUTURES"} or (instrument.settle_ccy or "").upper() not in {"USDT", "USDC"}:
+        return Decimal("1")
+    if instrument.ct_val is None or instrument.ct_val <= 0:
+        return Decimal("1")
+    return instrument.ct_val * (instrument.ct_mult if instrument.ct_mult is not None and instrument.ct_mult > 0 else Decimal("1"))
 
 
 def _dynamic_trigger_price(position: _OpenPosition, trigger_r: int) -> Decimal:
@@ -5808,19 +5991,20 @@ def _build_closed_trade(
     exit_fee_type: str = "none",
 ) -> BacktestTrade:
     metadata = dict(position.metadata or {})
+    size_multiplier = _position_size_multiplier(position)
     if position.signal == "long":
-        gross_pnl = (exit_price - position.entry_price) * position.size
+        gross_pnl = (exit_price - position.entry_price) * position.size * size_multiplier
     else:
-        gross_pnl = (position.entry_price - exit_price) * position.size
-    entry_fee = abs(position.entry_price * position.size) * position.entry_fee_rate
-    exit_fee = abs(exit_price * position.size) * exit_fee_rate
+        gross_pnl = (position.entry_price - exit_price) * position.size * size_multiplier
+    entry_fee = abs(position.entry_price * position.size * size_multiplier) * position.entry_fee_rate
+    exit_fee = abs(exit_price * position.size * size_multiplier) * exit_fee_rate
     total_fee = entry_fee + exit_fee
     funding_periods = Decimal(str(max(candle.ts - position.entry_ts, 0))) / Decimal("28800000")
-    funding_cost = abs(position.entry_price * position.size) * position.funding_rate * funding_periods
+    funding_cost = abs(position.entry_price * position.size * size_multiplier) * position.funding_rate * funding_periods
     pnl = gross_pnl - total_fee - funding_cost
     risk_value = _position_initial_risk_value(position)
     r_multiple = Decimal("0") if risk_value == 0 else pnl / risk_value
-    slippage_cost = position.entry_slippage_cost + (abs(exit_price - exit_price_raw) * abs(position.size))
+    slippage_cost = position.entry_slippage_cost * size_multiplier + (abs(exit_price - exit_price_raw) * abs(position.size) * size_multiplier)
     return BacktestTrade(
         signal=position.signal,
         entry_index=position.entry_index,

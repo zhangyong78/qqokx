@@ -76,6 +76,7 @@ from okx_quant.strategy_catalog import (
     STRATEGY_BODY_RETEST_SHORT_ID,
     STRATEGY_DYNAMIC_ID,
     STRATEGY_EMA55_SLOPE_SHORT_ID,
+    STRATEGY_XZZB_WEEKLY_B_ID,
     StrategyDefinition,
     get_strategy_definition,
     is_triple_ema_strategy,
@@ -153,6 +154,9 @@ BACKTEST_SYMBOL_OPTIONS = (
     "SOL-USDT-SWAP",
     "BNB-USDT-SWAP",
     "DOGE-USDT-SWAP",
+    "XAU-USDT-SWAP",
+    "SOXL-USDT-SWAP",
+    "NVDA-USDT-SWAP",
 )
 BACKTEST_HISTORY_SYNC_BARS = ("5m", "15m", "30m", "1H", "4H", "1D")
 DEFAULT_HISTORY_SYNC_BAR_FLAGS = {
@@ -313,6 +317,7 @@ class BacktestLaunchState:
     backtest_profile_name: str = ""
     backtest_profile_summary: str = ""
     dynamic_protection_rules_json: str = ""
+    sar_version: str = "E"
 
 
 @dataclass
@@ -977,6 +982,13 @@ def _build_backtest_param_summary(
     reference_label = config.entry_reference_line_label()
     profile = get_strategy_runtime_profile(config.strategy_id)
 
+    if config.strategy_id == STRATEGY_XZZB_WEEKLY_B_ID:
+        return (
+            f"XZZB B 周线过滤 / EMA50及30根高低窗口 / ATR{config.atr_period}仅用于定仓 / "
+            f"风险金{format_decimal(config.risk_amount or Decimal('0'))}U固定不复利 / "
+            "无独立止损或止盈 / 周线与交易周期失去同向时平仓"
+        )
+
     if is_triple_ema_strategy(config.strategy_id):
         stop_text = (
             "慢线EMA止损"
@@ -1112,6 +1124,7 @@ def _format_trade_exit_reason(exit_reason: str) -> str:
 
 def _build_trade_tree_rows(result: BacktestResult) -> list[tuple[str, tuple[str | int, ...]]]:
     rows: list[tuple[str, tuple[str | int, ...]]] = []
+    stop_label = "未设置" if result.strategy_id == STRATEGY_XZZB_WEEKLY_B_ID else None
     for index, trade in enumerate(result.trades, start=1):
         rows.append(
             (
@@ -1121,7 +1134,7 @@ def _build_trade_tree_rows(result: BacktestResult) -> list[tuple[str, tuple[str 
                     "做多" if trade.signal == "long" else "做空",
                     _format_chart_timestamp(trade.entry_ts),
                     format_decimal_fixed(trade.entry_price, 4),
-                    format_decimal_fixed(trade.stop_loss, 4),
+                    stop_label or format_decimal_fixed(trade.stop_loss, 4),
                     format_decimal_fixed(trade.atr_value, 4),
                     format_decimal_fixed(trade.size, 4),
                     _format_chart_timestamp(trade.exit_ts),
@@ -1143,7 +1156,7 @@ def _build_trade_tree_rows(result: BacktestResult) -> list[tuple[str, tuple[str 
                     "做多" if open_position.signal in ("buy", "long") else "做空",
                     _format_chart_timestamp(open_position.entry_ts),
                     format_decimal_fixed(open_position.entry_price, 4),
-                    format_decimal_fixed(open_position.stop_loss, 4),
+                    stop_label or format_decimal_fixed(open_position.stop_loss, 4),
                     "-",
                     format_decimal_fixed(open_position.size, 4),
                     _format_chart_timestamp(open_position.current_ts),
@@ -1356,10 +1369,12 @@ def _build_open_position_summary(result: BacktestResult) -> str:
     if open_position is None:
         return ""
     direction_text = "做多" if open_position.signal in ("buy", "long") else "做空"
+    protection_text = "无（ATR仅用于定仓）" if result.strategy_id == STRATEGY_XZZB_WEEKLY_B_ID else "见止损/止盈价"
     return (
         "期末未平仓："
         f"{direction_text} | 开仓={_format_chart_timestamp(open_position.entry_ts)} | "
         f"当前={format_decimal_fixed(open_position.current_price, 4)} | "
+        f"保护={protection_text} | "
         f"浮盈亏={format_decimal_fixed(open_position.pnl, 4)} | "
         f"R={format_decimal_fixed(open_position.r_multiple, 4)}"
     )
@@ -1525,6 +1540,7 @@ def _serialize_strategy_config(config: StrategyConfig) -> dict[str, object]:
         "environment": config.environment,
         "tp_sl_trigger_type": config.tp_sl_trigger_type,
         "strategy_id": config.strategy_id,
+        "sar_version": config.sar_version,
         "poll_seconds": config.poll_seconds,
         "risk_amount": None if config.risk_amount is None else str(config.risk_amount),
         "trade_inst_id": config.trade_inst_id,
@@ -1645,6 +1661,7 @@ def _deserialize_strategy_config(payload: dict[str, object]) -> StrategyConfig:
         rail_candidate_periods = (21, 34, 55, 89)
 
     return StrategyConfig(
+        sar_version=str(payload.get("sar_version", "E")),
         inst_id=str(payload.get("inst_id", "")),
         bar=str(payload.get("bar", "15m")),
         ema_type=str(payload.get("ema_type", "ema")),
@@ -2049,6 +2066,7 @@ class BacktestWindow:
         self._strategy_name_to_id = {item.name: item.strategy_id for item in BACKTEST_STRATEGY_DEFINITIONS}
 
         self.strategy_name = StringVar(value=initial_state.strategy_name)
+        self.sar_version = StringVar(value=initial_state.sar_version)
         self.symbol = StringVar(value=initial_state.symbol)
         self.bar_label = StringVar(value=_normalize_backtest_bar_label(initial_state.bar))
         self.ema_type = StringVar(value=(initial_state.ema_type or "EMA").upper())
@@ -2506,6 +2524,7 @@ class BacktestWindow:
 
     def _strategy_parameter_bindings(self) -> dict[str, object]:
         return {
+            "sar_version": self.sar_version,
             "bar": self.bar_label,
             "signal_mode": self.signal_mode_label,
             "ema_type": self.ema_type,
@@ -3046,6 +3065,13 @@ class BacktestWindow:
         self.atr_period_caption.grid(row=row, column=2, sticky="w", pady=(8, 0))
         self.atr_period_entry = ttk.Entry(signal_section, textvariable=self.atr_period)
         self.atr_period_entry.grid(row=row, column=3, sticky="ew", pady=(8, 0))
+        self.sar_version_caption = ttk.Label(signal_section, text="SAR 版本")
+        self.sar_version_caption.grid(row=100, column=0, sticky="w")
+        self.sar_version_combo = ttk.Combobox(signal_section, textvariable=self.sar_version,
+                                             values=("E", "F"), state="readonly", width=8)
+        self.sar_version_combo.grid(row=100, column=1, sticky="ew")
+        self.sar_version_caption.grid_remove()
+        self.sar_version_combo.grid_remove()
 
         row += 1
         self.stop_atr_caption = ttk.Label(signal_section, text="止损 ATR 倍数")
@@ -3579,9 +3605,8 @@ class BacktestWindow:
         ttk.Entry(funds_box, textvariable=self.funding_rate_percent).grid(
             row=row, column=1, sticky="ew", padx=(0, 8), pady=(8, 0)
         )
-        ttk.Checkbutton(funds_box, text="启用复利", variable=self.compounding_enabled).grid(
-            row=row, column=2, columnspan=2, sticky="w", pady=(8, 0)
-        )
+        self.compounding_check = ttk.Checkbutton(funds_box, text="启用复利", variable=self.compounding_enabled)
+        self.compounding_check.grid(row=row, column=2, columnspan=2, sticky="w", pady=(8, 0))
 
         row = 0
         ttk.Label(sample_box, text="开始时间").grid(row=row, column=0, sticky="w")
@@ -4693,6 +4718,10 @@ class BacktestWindow:
 
     def _populate_trade_tree_with_result(self, result: BacktestResult) -> None:
         self.trade_tree.delete(*self.trade_tree.get_children())
+        self.trade_tree.heading(
+            "stop",
+            text="止损/保护价" if result.strategy_id != STRATEGY_XZZB_WEEKLY_B_ID else "保护价（无止损）",
+        )
         for item_id, values in _build_trade_tree_rows(result):
             self.trade_tree.insert("", END, iid=item_id, values=values)
 
@@ -5511,6 +5540,7 @@ class BacktestWindow:
         exit_slippage_rate = self._parse_nonnegative_decimal(self.exit_slippage_percent.get(), "平仓滑点") / Decimal("100")
         return StrategyConfig(
             inst_id=self.symbol.get().strip().upper(),
+            sar_version=self.sar_version.get() if strategy_id == "sar_ef" else "E",
             bar=str(self._resolve_strategy_parameter_value(strategy_id, "bar", _backtest_bar_value_from_label(self.bar_label.get()))),
             ema_type=ema_type,
             ema_period=int(
@@ -5630,6 +5660,16 @@ class BacktestWindow:
     def _apply_selected_strategy_definition(self) -> None:
         definition = self._selected_strategy_definition()
         strategy_id = definition.strategy_id
+        if strategy_id == STRATEGY_XZZB_WEEKLY_B_ID:
+            self.compounding_enabled.set(False)
+            self.compounding_check.configure(state="disabled")
+        else:
+            self.compounding_check.configure(state="normal")
+        for widget in (self.sar_version_caption, self.sar_version_combo):
+            if strategy_id == "sar_ef":
+                widget.grid()
+            else:
+                widget.grid_remove()
         if strategy_id in {STRATEGY_BTC_DAILY_4H_LONG_SHORT_ID, STRATEGY_XZZB_BTC_4H_BACKTEST_ID}:
             if self.symbol.get().strip().upper() != "BTC-USDT-SWAP":
                 self.symbol.set("BTC-USDT-SWAP")
@@ -6358,6 +6398,7 @@ class BacktestWindow:
         self.daily_filter_ma_type.set(str(config.daily_filter_ma_type or "ema").upper())
         self.daily_filter_period.set(str(config.daily_filter_period))
         self.atr_period.set(str(config.atr_period))
+        self.sar_version.set(str(config.sar_version))
         self.stop_atr.set(format_decimal(config.atr_stop_multiplier))
         self.take_atr.set(format_decimal(config.atr_take_multiplier))
         self.risk_amount.set("" if config.risk_amount is None else format_decimal(config.risk_amount))
@@ -7714,14 +7755,9 @@ class BacktestWindow:
         plotted_prices.extend(float(value) for value in visible_reference_ema if value is not None)
         plotted_prices.extend(float(value) for value in visible_big_ema if value is not None)
         for trade in visible_trades:
-            plotted_prices.extend(
-                [
-                    float(trade.entry_price),
-                    float(trade.exit_price),
-                    float(trade.stop_loss),
-                    float(trade.take_profit),
-                ]
-            )
+            plotted_prices.extend([float(trade.entry_price), float(trade.exit_price)])
+            if result.strategy_id != STRATEGY_XZZB_WEEKLY_B_ID:
+                plotted_prices.extend([float(trade.stop_loss), float(trade.take_profit)])
         for manual_position in visible_manual_positions:
             plotted_prices.extend(
                 [
@@ -7950,8 +7986,6 @@ class BacktestWindow:
             exit_x = x_for(trade.exit_index)
             entry_y = y_for(trade.entry_price)
             exit_y = y_for(trade.exit_price)
-            stop_y = y_for(trade.stop_loss)
-            take_y = y_for(trade.take_profit)
             trade_color = "#0969da" if trade.signal == "long" else "#8250df"
             exit_color = "#1a7f37" if not is_stop_exit_reason(trade.exit_reason) else "#d1242f"
 
@@ -7961,8 +7995,11 @@ class BacktestWindow:
                     canvas.create_oval(entry_x - 3, entry_y - 3, entry_x + 3, entry_y + 3, fill=trade_color, outline="")
                     canvas.create_oval(exit_x - 4, exit_y - 4, exit_x + 4, exit_y + 4, fill=exit_color, outline="")
                 continue
-            canvas.create_line(entry_x, stop_y, exit_x, stop_y, fill="#d1242f", dash=(4, 2))
-            canvas.create_line(entry_x, take_y, exit_x, take_y, fill="#1a7f37", dash=(4, 2))
+            if result.strategy_id != STRATEGY_XZZB_WEEKLY_B_ID:
+                stop_y = y_for(trade.stop_loss)
+                take_y = y_for(trade.take_profit)
+                canvas.create_line(entry_x, stop_y, exit_x, stop_y, fill="#d1242f", dash=(4, 2))
+                canvas.create_line(entry_x, take_y, exit_x, take_y, fill="#1a7f37", dash=(4, 2))
             canvas.create_oval(entry_x - 4, entry_y - 4, entry_x + 4, entry_y + 4, fill=trade_color, outline="")
             canvas.create_oval(exit_x - 5, exit_y - 5, exit_x + 5, exit_y + 5, fill=exit_color, outline="")
             exit_label = _format_backtest_trade_exit_label(trade)
@@ -8416,7 +8453,13 @@ class BacktestWindow:
             f"{identity_text} | 策略：{strategy_name} | 交易对：{config.inst_id} | "
             f"K线：{_normalize_backtest_bar_label(config.bar)} | 方向：{signal_label}"
         )
-        if is_triple_ema_strategy(config.strategy_id):
+        if config.strategy_id == STRATEGY_XZZB_WEEKLY_B_ID:
+            metrics_parts = [
+                f"XZZB B 周线过滤 / EMA50 / ATR{result.atr_period}仅用于定仓",
+                "无独立止损和止盈；周期失去同向后平仓",
+                "信号收盘确认，下一根开盘成交",
+            ]
+        elif is_triple_ema_strategy(config.strategy_id):
             stop_text = (
                 "慢线 EMA"
                 if config.atr_stop_multiplier <= 0

@@ -31,6 +31,7 @@ from okx_quant.backtest import (
     _backtest_trade_start_index,
     _format_backtest_timestamp,
     _run_dynamic_backtest,
+    _run_sar_ef_backtest,
     _should_require_bearish_reentry_after_dynamic_exit,
     _try_close_position,
     _try_close_position_same_candle_after_fill,
@@ -241,6 +242,39 @@ class ReentryConfirmationBacktestTest(TestCase):
 
 
 class BacktestTest(TestCase):
+    def test_sar_backtest_contract_multiplier_sizes_and_accounts_for_pnl(self) -> None:
+        candles = [
+            Candle(index * 3600000, Decimal("100"), Decimal("101"), Decimal("99"), Decimal("100"), Decimal("1"), True)
+            for index in range(53)
+        ]
+        candles[51] = Candle(51 * 3600000, Decimal("100"), Decimal("101"), Decimal("99"), Decimal("100"), Decimal("1"), True)
+        candles[52] = Candle(52 * 3600000, Decimal("110"), Decimal("111"), Decimal("109"), Decimal("110"), Decimal("1"), True)
+        instrument = Instrument(
+            inst_id="BTC-USDT-SWAP", inst_type="SWAP", tick_size=Decimal("0.1"),
+            lot_size=Decimal("1"), min_size=Decimal("1"), state="live",
+            settle_ccy="USDT", ct_val=Decimal("0.01"), ct_mult=Decimal("1"),
+        )
+        config = StrategyConfig(
+            inst_id=instrument.inst_id, bar="1H", ema_period=20, atr_period=10,
+            atr_stop_multiplier=Decimal("1"), atr_take_multiplier=Decimal("1"),
+            order_size=Decimal("0"), trade_mode="cross", signal_mode="both",
+            position_mode="net", environment="paper", tp_sl_trigger_type="last",
+            strategy_id="sar_ef", risk_amount=Decimal("100"),
+        )
+        with (
+            patch("okx_quant.backtest.sar_ef.decisions", return_value=[(50, 1, Decimal("10")), (51, -1, Decimal("0"))]),
+            patch("okx_quant.indicators.true_ranges", return_value=[Decimal("10")] * len(candles)),
+        ):
+            trades, _ = _run_sar_ef_backtest(candles, instrument, config, [], Decimal("0"), Decimal("0.00036"))
+        self.assertEqual(len(trades), 1)
+        trade = trades[0]
+        self.assertEqual(trade.size, Decimal("1000"))
+        self.assertEqual(trade.risk_value, Decimal("100.00"))
+        self.assertEqual(trade.gross_pnl, Decimal("100.00"))
+        self.assertEqual(trade.total_fee, Decimal("0.756000"))
+        self.assertEqual(trade.pnl, Decimal("99.244000"))
+        self.assertEqual(trade.exit_reason, "sar_flip")
+
     def test_backtest_default_fee_percents(self) -> None:
         self.assertEqual(DEFAULT_MAKER_FEE_PERCENT, "0.015")
         self.assertEqual(DEFAULT_TAKER_FEE_PERCENT, "0.036")

@@ -479,6 +479,7 @@ class StrategyConfig:
     rail_fast_min_spread_trend_atr: Decimal = Decimal("1.5")
     rail_fast_max_recent_range_atr: Decimal = Decimal("3.0")
     rail_fast_recent_range_bars: int = 8
+    sar_version: str = "E"
 
     def resolved_entry_reference_ema_period(self) -> int:
         if self.entry_reference_ema_period > 0:
@@ -506,6 +507,11 @@ class StrategyConfig:
         return (self.mtf_filter_inst_id or self.inst_id).strip()
 
     def resolved_mtf_filter_bar(self) -> str:
+        if self.strategy_id == "sar_ef" and self.sar_version == "F":
+            from okx_quant.strategies.sar_ef import HIGHER
+            if self.bar not in HIGHER:
+                raise ValueError("SAR F 仅支持 1H 和 4H")
+            return HIGHER[self.bar]
         return (self.mtf_filter_bar or self.bar).strip()
 
     def resolved_daily_filter_inst_id(self) -> str:
