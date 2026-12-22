@@ -159,7 +159,7 @@
         "SAR E/F",
         "best-parameter"
       ],
-      "notes": "SAR 翻转平仓；EMA50 或高周期 SAR 过滤新开仓。ATR 仅用于参考定仓，参考风险金 100U；导入后默认使用模拟环境。",
+      "notes": "SAR 翻转退出；开仓时按成交价和ATR固定3倍ATR止损；止损后只有新的反向SAR信号才重新开仓。EMA50或高周期SAR过滤新开仓。ATR按原规则用于参考定仓，参考风险金100U；导入后默认使用模拟环境。",
       "created_at": "2026-12-20T07:24:41Z",
       "source_report": "reports/sar_reversal_research/ef_2026.csv; reports/sar_reversal_research/tradfi_ef.csv"
     },
@@ -317,7 +317,7 @@
         "SAR E/F",
         "best-parameter"
       ],
-      "notes": "SAR 翻转平仓；EMA50 或高周期 SAR 过滤新开仓。ATR 仅用于参考定仓，参考风险金 100U；导入后默认使用模拟环境。",
+      "notes": "SAR 翻转退出；开仓时按成交价和ATR固定3倍ATR止损；止损后只有新的反向SAR信号才重新开仓。EMA50或高周期SAR过滤新开仓。ATR按原规则用于参考定仓，参考风险金100U；导入后默认使用模拟环境。",
       "created_at": "2026-12-20T07:24:41Z",
       "source_report": "reports/sar_reversal_research/ef_2026.csv; reports/sar_reversal_research/tradfi_ef.csv"
     },
@@ -475,7 +475,7 @@
         "SAR E/F",
         "best-parameter"
       ],
-      "notes": "SAR 翻转平仓；EMA50 或高周期 SAR 过滤新开仓。ATR 仅用于参考定仓，参考风险金 100U；导入后默认使用模拟环境。",
+      "notes": "SAR 翻转退出；开仓时按成交价和ATR固定3倍ATR止损；止损后只有新的反向SAR信号才重新开仓。EMA50或高周期SAR过滤新开仓。ATR按原规则用于参考定仓，参考风险金100U；导入后默认使用模拟环境。",
       "created_at": "2026-12-20T07:24:41Z",
       "source_report": "reports/sar_reversal_research/ef_2026.csv; reports/sar_reversal_research/tradfi_ef.csv"
     },
@@ -633,7 +633,7 @@
         "SAR E/F",
         "best-parameter"
       ],
-      "notes": "SAR 翻转平仓；EMA50 或高周期 SAR 过滤新开仓。ATR 仅用于参考定仓，参考风险金 100U；导入后默认使用模拟环境。",
+      "notes": "SAR 翻转退出；开仓时按成交价和ATR固定3倍ATR止损；止损后只有新的反向SAR信号才重新开仓。EMA50或高周期SAR过滤新开仓。ATR按原规则用于参考定仓，参考风险金100U；导入后默认使用模拟环境。",
       "created_at": "2026-12-20T07:24:41Z",
       "source_report": "reports/sar_reversal_research/ef_2026.csv; reports/sar_reversal_research/tradfi_ef.csv"
     },
@@ -791,7 +791,7 @@
         "SAR E/F",
         "best-parameter"
       ],
-      "notes": "SAR 翻转平仓；EMA50 或高周期 SAR 过滤新开仓。ATR 仅用于参考定仓，参考风险金 100U；导入后默认使用模拟环境。",
+      "notes": "SAR 翻转退出；开仓时按成交价和ATR固定3倍ATR止损；止损后只有新的反向SAR信号才重新开仓。EMA50或高周期SAR过滤新开仓。ATR按原规则用于参考定仓，参考风险金100U；导入后默认使用模拟环境。",
       "created_at": "2026-12-20T07:24:41Z",
       "source_report": "reports/sar_reversal_research/ef_2026.csv; reports/sar_reversal_research/tradfi_ef.csv"
     },
@@ -949,7 +949,7 @@
         "SAR E/F",
         "best-parameter"
       ],
-      "notes": "SAR 翻转平仓；EMA50 或高周期 SAR 过滤新开仓。ATR 仅用于参考定仓，参考风险金 100U；导入后默认使用模拟环境。",
+      "notes": "SAR 翻转退出；开仓时按成交价和ATR固定3倍ATR止损；止损后只有新的反向SAR信号才重新开仓。EMA50或高周期SAR过滤新开仓。ATR按原规则用于参考定仓，参考风险金100U；导入后默认使用模拟环境。",
       "created_at": "2026-12-20T07:24:41Z",
       "source_report": "reports/sar_reversal_research/ef_2026.csv; reports/sar_reversal_research/tradfi_ef.csv"
     },
@@ -1107,7 +1107,7 @@
         "SAR E/F",
         "best-parameter"
       ],
-      "notes": "SAR 翻转平仓；EMA50 或高周期 SAR 过滤新开仓。ATR 仅用于参考定仓，参考风险金 100U；导入后默认使用模拟环境。",
+      "notes": "SAR 翻转退出；开仓时按成交价和ATR固定3倍ATR止损；止损后只有新的反向SAR信号才重新开仓。EMA50或高周期SAR过滤新开仓。ATR按原规则用于参考定仓，参考风险金100U；导入后默认使用模拟环境。",
       "created_at": "2026-12-20T07:24:41Z",
       "source_report": "reports/sar_reversal_research/ef_2026.csv; reports/sar_reversal_research/tradfi_ef.csv"
     },
@@ -1265,7 +1265,7 @@
         "SAR E/F",
         "best-parameter"
       ],
-      "notes": "SAR 翻转平仓；EMA50 或高周期 SAR 过滤新开仓。ATR 仅用于参考定仓，参考风险金 100U；导入后默认使用模拟环境。",
+      "notes": "SAR 翻转退出；开仓时按成交价和ATR固定3倍ATR止损；止损后只有新的反向SAR信号才重新开仓。EMA50或高周期SAR过滤新开仓。ATR按原规则用于参考定仓，参考风险金100U；导入后默认使用模拟环境。",
       "created_at": "2026-12-20T07:24:41Z",
       "source_report": "reports/sar_reversal_research/ef_2026.csv; reports/sar_reversal_research/tradfi_ef.csv"
     }

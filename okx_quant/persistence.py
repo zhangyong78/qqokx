@@ -1347,6 +1347,7 @@ def load_notification_snapshot(path: Path | None = None) -> dict[str, object]:
             "smtp_password": "",
             "sender_email": "",
             "recipient_emails": "",
+            "sender_label": "",
             "api_sender_email_overrides": {},
             "use_ssl": True,
             "notify_trade_fills": True,
@@ -1376,6 +1377,7 @@ def load_notification_snapshot(path: Path | None = None) -> dict[str, object]:
         "smtp_password": str(payload.get("smtp_password", "")),
         "sender_email": str(payload.get("sender_email", "")),
         "recipient_emails": str(payload.get("recipient_emails", "")),
+        "sender_label": str(payload.get("sender_label", "")),
         "api_sender_email_overrides": {
             str(key).strip(): str(value).strip()
             for key, value in raw_overrides.items()
@@ -1406,6 +1408,7 @@ def save_notification_snapshot(
     smtp_password: str,
     sender_email: str,
     recipient_emails: str,
+    sender_label: str = "",
     api_sender_email_overrides: dict[str, str] | None = None,
     use_ssl: bool,
     notify_trade_fills: bool,
@@ -1430,6 +1433,7 @@ def save_notification_snapshot(
         "smtp_password": smtp_password.strip(),
         "sender_email": sender_email.strip(),
         "recipient_emails": recipient_emails.strip(),
+        "sender_label": sender_label.strip(),
         "api_sender_email_overrides": {
             str(key).strip(): str(value).strip()
             for key, value in (api_sender_email_overrides or {}).items()

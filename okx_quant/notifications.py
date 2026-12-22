@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import smtplib
 import threading
+from html import escape
 from decimal import Decimal, InvalidOperation
 from email.message import EmailMessage
 from typing import Callable, Literal
@@ -12,6 +13,14 @@ from okx_quant.models import EmailNotificationConfig, StrategyConfig
 
 Logger = Callable[[str], None]
 DeliveryPolicy = Callable[[Literal["signal", "trade_fill", "error"]], bool]
+
+_email_client_name = "客户端来源未识别"
+
+
+def set_email_client_name(name: str) -> None:
+    """Identify the application surface in this process before sending mail."""
+    global _email_client_name
+    _email_client_name = str(name or "").strip() or "客户端来源未识别"
 
 
 class EmailNotifier:
@@ -458,6 +467,13 @@ class EmailNotifier:
         message["From"] = sender
         message["To"] = ", ".join(recipients)
         message["Subject"] = subject
+        sender_label = str(config.sender_label or "").strip()
+        edition_label = _email_client_name
+        source_label = f"{edition_label} / {sender_label}" if sender_label else edition_label
+        footer = f"此邮件由【{source_label}】发送"
+        body = f"{body.rstrip()}\n\n{footer}"
+        if html_body and html_body.strip():
+            html_body = f"{html_body.rstrip()}<p>{escape(footer)}</p>"
         message.set_content(body)
         if html_body and html_body.strip():
             message.add_alternative(html_body, subtype="html")

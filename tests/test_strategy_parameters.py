@@ -19,6 +19,7 @@ from okx_quant.strategy_catalog import (
 )
 from okx_quant.strategy_parameters import (
     iter_strategy_parameter_keys,
+    normalize_signal_mode_value,
     strategy_fixed_value,
     strategy_is_parameter_editable,
     strategy_uses_parameter,
@@ -26,6 +27,12 @@ from okx_quant.strategy_parameters import (
 
 
 class StrategyParametersTest(TestCase):
+    def test_signal_mode_normalizer_accepts_ui_labels_and_stored_values(self) -> None:
+        self.assertEqual(normalize_signal_mode_value("双向"), "both")
+        self.assertEqual(normalize_signal_mode_value("both"), "both")
+        self.assertEqual(normalize_signal_mode_value("long_only"), "long_only")
+        self.assertEqual(normalize_signal_mode_value("invalid", "short_only"), "short_only")
+
     def test_breakout_long_and_breakdown_short_share_same_parameter_keys(self) -> None:
         keys_long = set(iter_strategy_parameter_keys(STRATEGY_EMA_BREAKOUT_LONG_ID))
         keys_short = set(iter_strategy_parameter_keys(STRATEGY_EMA_BREAKDOWN_SHORT_ID))

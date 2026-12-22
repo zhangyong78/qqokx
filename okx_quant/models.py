@@ -694,6 +694,7 @@ class EmailNotificationConfig:
     smtp_password: str = ""
     sender_email: str = ""
     recipient_emails: tuple[str, ...] = ()
+    sender_label: str = ""
     use_ssl: bool = True
     notify_trade_fills: bool = True
     notify_signals: bool = True

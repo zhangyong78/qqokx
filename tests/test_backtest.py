@@ -256,7 +256,7 @@ class BacktestTest(TestCase):
         )
         config = StrategyConfig(
             inst_id=instrument.inst_id, bar="1H", ema_period=20, atr_period=10,
-            atr_stop_multiplier=Decimal("1"), atr_take_multiplier=Decimal("1"),
+            atr_stop_multiplier=Decimal("0"), atr_take_multiplier=Decimal("0"),
             order_size=Decimal("0"), trade_mode="cross", signal_mode="both",
             position_mode="net", environment="paper", tp_sl_trigger_type="last",
             strategy_id="sar_ef", risk_amount=Decimal("100"),
@@ -269,7 +269,7 @@ class BacktestTest(TestCase):
         self.assertEqual(len(trades), 1)
         trade = trades[0]
         self.assertEqual(trade.size, Decimal("1000"))
-        self.assertEqual(trade.risk_value, Decimal("100.00"))
+        self.assertEqual(trade.risk_value, Decimal("300.00"))
         self.assertEqual(trade.gross_pnl, Decimal("100.00"))
         self.assertEqual(trade.total_fee, Decimal("0.756000"))
         self.assertEqual(trade.pnl, Decimal("99.244000"))
@@ -2829,6 +2829,39 @@ class BacktestTest(TestCase):
         self.assertEqual(result[0].ts, 1)
         self.assertEqual(result[-1].ts, 10000)
         self.assertEqual(requested_limits, [10000, 10001])
+
+    def test_load_backtest_candles_local_only_stops_when_cache_is_short_and_tail_unconfirmed(self) -> None:
+        candles = [
+            Candle(
+                index,
+                Decimal("100"),
+                Decimal("101"),
+                Decimal("99"),
+                Decimal("100"),
+                Decimal("1"),
+                index != 2580,
+            )
+            for index in range(1, 2581)
+        ]
+        requested_limits: list[int | None] = []
+
+        def _fake_load_candle_cache(inst_id: str, bar: str, *, limit: int | None = None):  # noqa: ANN202
+            requested_limits.append(limit)
+            return list(candles) if limit is None else candles[-limit:]
+
+        with patch("okx_quant.backtest.load_candle_cache", side_effect=_fake_load_candle_cache):
+            result = _load_backtest_candles(
+                DummyBacktestClient(candles, self._build_instrument()),
+                "BTC-USDT-SWAP",
+                "1D",
+                10000,
+                local_only=True,
+            )
+
+        self.assertEqual(len(result), 2579)
+        self.assertEqual(result[0].ts, 1)
+        self.assertEqual(result[-1].ts, 2579)
+        self.assertEqual(requested_limits, [10000])
 
     def test_load_backtest_candles_zero_limit_returns_full_history(self) -> None:
         candles = [

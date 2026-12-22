@@ -11,11 +11,14 @@ from okx_quant.persistence import (
     load_notification_snapshot, save_credentials_profiles_snapshot,
     save_notification_snapshot, settings_file_path, verify_profile_switch_password,
 )
+from okx_quant.models import EmailNotificationConfig
+from okx_quant.notifications import EmailNotifier
 from okx_quant.network_proxy import (
     PROXY_MODE_OPTIONS, PROXY_RESTART_NOTE, load_network_proxy_settings,
     save_network_proxy_settings, validate_network_proxy_settings,
 )
 from okx_quant import market_relay
+from okx_quant.trade_notifications import merged_recipients
 from roll_terminal_qt.profile_access import ensure_profile_unlocked
 
 
@@ -185,6 +188,7 @@ class AccountSettingsDialog(QDialog):
             ("smtp_host", "SMTP 主机"), ("smtp_port", "SMTP 端口"),
             ("smtp_username", "SMTP 用户名"), ("smtp_password", "SMTP 密码"),
             ("sender_email", "发件邮箱"), ("recipient_emails", "收件邮箱"),
+            ("sender_label", "邮件来源标识"),
         ):
             field = QLineEdit(mail)
             if key == "smtp_password":
@@ -193,6 +197,8 @@ class AccountSettingsDialog(QDialog):
             mail_form.addRow(label, field)
         self.recipient_override = QLineEdit(mail)
         mail_form.addRow("当前 API 专属收件邮箱", self.recipient_override)
+        self.mail_fields["sender_label"].setPlaceholderText("例如：Redmi / Mac / 112")
+        mail_form.addRow(QLabel("邮件尾注自动区分客户端名称，并附加实例标识。"))
         self.ssl = QCheckBox("使用 SSL", mail)
         self.fills = QCheckBox("成交邮件", mail)
         self.signals = QCheckBox("信号邮件", mail)
@@ -206,12 +212,49 @@ class AccountSettingsDialog(QDialog):
         layout.addStretch()
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Close, self)
+        test_button = buttons.addButton("发送测试邮件", QDialogButtonBox.ButtonRole.ActionRole)
+        test_button.clicked.connect(self._send_test_email)
         buttons.button(QDialogButtonBox.StandardButton.Save).setText("保存")
         buttons.button(QDialogButtonBox.StandardButton.Close).setText("关闭")
         buttons.accepted.connect(self._save)
         buttons.rejected.connect(self.reject)
         root.addWidget(buttons)
         self._load(profile_name)
+
+    def _send_test_email(self) -> None:
+        try:
+            port = int(self.mail_fields["smtp_port"].text().strip())
+            recipients = merged_recipients(
+                self.mail_fields["recipient_emails"].text(), self.recipient_override.text()
+            )
+            config = EmailNotificationConfig(
+                enabled=self.mail_enabled.isChecked(),
+                smtp_host=self.mail_fields["smtp_host"].text().strip(),
+                smtp_port=port,
+                smtp_username=self.mail_fields["smtp_username"].text().strip(),
+                smtp_password=self.mail_fields["smtp_password"].text(),
+                sender_email=self.mail_fields["sender_email"].text().strip(),
+                recipient_emails=tuple(recipients),
+                sender_label=self.mail_fields["sender_label"].text().strip(),
+                use_ssl=self.ssl.isChecked(),
+            )
+            if not config.enabled:
+                QMessageBox.information(self, "测试邮件", "请先勾选“启用邮件通知”。")
+                return
+            if not 1 <= port <= 65535:
+                raise ValueError("SMTP 端口无效")
+            notifier = EmailNotifier(config)
+            sent = notifier.send_message_sync(
+                "[QQOKX] 测试邮件",
+                "这是一封 QQOKX 测试邮件，用于核对邮件发送设置和客户端来源标识。",
+                recipients=tuple(recipients),
+            )
+            if sent:
+                QMessageBox.information(self, "测试邮件", "测试邮件已发送，请检查收件箱。")
+            else:
+                QMessageBox.warning(self, "测试邮件失败", "邮件未发送。请检查 SMTP、发件邮箱和收件邮箱设置。")
+        except Exception as exc:
+            QMessageBox.warning(self, "测试邮件失败", str(exc))
 
     def _load(self, requested: str) -> None:
         snapshot = load_credentials_profiles_snapshot()

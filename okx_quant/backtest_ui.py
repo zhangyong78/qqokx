@@ -92,6 +92,7 @@ from okx_quant.strategy_runtime_registry import (
 from okx_quant.strategy_symbol_defaults import get_strategy_symbol_parameter_defaults
 from okx_quant.strategy_parameters import (
     iter_strategy_parameter_keys,
+    normalize_signal_mode_value,
     strategy_fixed_value,
     strategy_is_parameter_editable,
     strategy_uses_parameter,
@@ -984,9 +985,9 @@ def _build_backtest_param_summary(
 
     if config.strategy_id == STRATEGY_XZZB_WEEKLY_B_ID:
         return (
-            f"XZZB B 周线过滤 / EMA50及30根高低窗口 / ATR{config.atr_period}仅用于定仓 / "
+            f"XZZB B 周线过滤 / EMA50及30根高低窗口 / ATR{config.atr_period}定仓并设置3倍ATR止损 / "
             f"风险金{format_decimal(config.risk_amount or Decimal('0'))}U固定不复利 / "
-            "无独立止损或止盈 / 周线与交易周期失去同向时平仓"
+            "固定开仓价3倍ATR止损、无止盈 / 周线与交易周期失去同向时平仓"
         )
 
     if is_triple_ema_strategy(config.strategy_id):
@@ -1369,7 +1370,10 @@ def _build_open_position_summary(result: BacktestResult) -> str:
     if open_position is None:
         return ""
     direction_text = "做多" if open_position.signal in ("buy", "long") else "做空"
-    protection_text = "无（ATR仅用于定仓）" if result.strategy_id == STRATEGY_XZZB_WEEKLY_B_ID else "见止损/止盈价"
+    protection_text = (
+        f"ATR{result.atr_period}×3止损={format_decimal_fixed(open_position.stop_loss, 4)}"
+        if result.strategy_id == STRATEGY_XZZB_WEEKLY_B_ID else "见止损/止盈价"
+    )
     return (
         "期末未平仓："
         f"{direction_text} | 开仓={_format_chart_timestamp(open_position.entry_ts)} | "
@@ -4720,7 +4724,7 @@ class BacktestWindow:
         self.trade_tree.delete(*self.trade_tree.get_children())
         self.trade_tree.heading(
             "stop",
-            text="止损/保护价" if result.strategy_id != STRATEGY_XZZB_WEEKLY_B_ID else "保护价（无止损）",
+            text="止损/保护价",
         )
         for item_id, values in _build_trade_tree_rows(result):
             self.trade_tree.insert("", END, iid=item_id, values=values)
@@ -5222,7 +5226,11 @@ class BacktestWindow:
         fixed_order_size = strategy_ui_fixed_extra_value(strategy_id, "order_size", "backtest")
         if fixed_order_size is not None:
             order_size = Decimal(str(fixed_order_size))
-        signal_mode = SIGNAL_LABEL_TO_VALUE[self.signal_mode_label.get()]
+        fixed_signal_mode = strategy_fixed_value(strategy_id, "signal_mode")
+        signal_mode = normalize_signal_mode_value(
+            fixed_signal_mode if fixed_signal_mode is not None else self.signal_mode_label.get(),
+            definition.default_signal_mode,
+        )
         if dynamic_strategy:
             signal_mode = resolve_dynamic_signal_mode(definition.strategy_id, signal_mode)
         take_profit_mode = "fixed"
@@ -5577,13 +5585,21 @@ class BacktestWindow:
             reentry_confirmation_ma_period=reentry_confirmation_ma_period,
             atr_period=self._parse_positive_int(self.atr_period.get(), "ATR 周期"),
             atr_stop_multiplier=(
+                Decimal("0")
+                if strategy_id == STRATEGY_XZZB_WEEKLY_B_ID
+                else
                 self._parse_nonnegative_decimal(self.stop_atr.get(), "初始止损 ATR 倍数")
-                if is_triple_ema_strategy(strategy_id)
+                if is_triple_ema_strategy(strategy_id) or strategy_id == "sar_ef"
                 else self._parse_positive_decimal(self.stop_atr.get(), "止损 ATR 倍数")
             ),
             atr_take_multiplier=(
+                Decimal("0")
+                if strategy_id == STRATEGY_XZZB_WEEKLY_B_ID
+                else
                 Decimal("1")
                 if is_triple_ema_strategy(strategy_id)
+                else self._parse_nonnegative_decimal(self.take_atr.get(), "止盈 ATR 倍数")
+                if strategy_id == "sar_ef"
                 else self._parse_positive_decimal(self.take_atr.get(), "止盈 ATR 倍数")
             ),
             order_size=order_size,
@@ -7987,20 +8003,54 @@ class BacktestWindow:
             entry_y = y_for(trade.entry_price)
             exit_y = y_for(trade.exit_price)
             trade_color = "#0969da" if trade.signal == "long" else "#8250df"
-            exit_color = "#1a7f37" if not is_stop_exit_reason(trade.exit_reason) else "#d1242f"
+            exit_color = (
+                "#1a7f37" if trade.pnl > 0
+                else "#d1242f" if trade.pnl < 0
+                else "#57606a"
+            )
 
             canvas.create_line(entry_x, entry_y, exit_x, exit_y, fill=trade_color, width=2)
+            entry_direction = 1 if trade.signal == "long" else -1
+            arrow_start_y = entry_y + 12 if entry_direction > 0 else entry_y - 12
+            arrow_end_y = entry_y - 8 if entry_direction > 0 else entry_y + 8
+            canvas.create_line(
+                entry_x,
+                arrow_start_y,
+                entry_x,
+                arrow_end_y,
+                fill=trade_color,
+                width=2,
+                arrow="last",
+                arrowshape=(8, 10, 4),
+            )
+            if not dense_fast_mode:
+                entry_label_y = entry_y - 13 if entry_direction > 0 else entry_y + 13
+                canvas.create_text(
+                    entry_x + 7,
+                    entry_label_y,
+                    text="开多" if entry_direction > 0 else "开空",
+                    anchor="sw" if entry_direction > 0 else "nw",
+                    fill=trade_color,
+                    font=("Microsoft YaHei UI", 9, "bold"),
+                )
             if fast_mode:
                 if not dense_fast_mode:
-                    canvas.create_oval(entry_x - 3, entry_y - 3, entry_x + 3, entry_y + 3, fill=trade_color, outline="")
                     canvas.create_oval(exit_x - 4, exit_y - 4, exit_x + 4, exit_y + 4, fill=exit_color, outline="")
+                    exit_label = _format_backtest_trade_exit_label(trade)
+                    canvas.create_text(
+                        exit_x + 6,
+                        exit_y,
+                        text=exit_label,
+                        anchor="w",
+                        fill=exit_color,
+                        font=("Microsoft YaHei UI", 8, "bold"),
+                    )
                 continue
             if result.strategy_id != STRATEGY_XZZB_WEEKLY_B_ID:
                 stop_y = y_for(trade.stop_loss)
                 take_y = y_for(trade.take_profit)
                 canvas.create_line(entry_x, stop_y, exit_x, stop_y, fill="#d1242f", dash=(4, 2))
                 canvas.create_line(entry_x, take_y, exit_x, take_y, fill="#1a7f37", dash=(4, 2))
-            canvas.create_oval(entry_x - 4, entry_y - 4, entry_x + 4, entry_y + 4, fill=trade_color, outline="")
             canvas.create_oval(exit_x - 5, exit_y - 5, exit_x + 5, exit_y + 5, fill=exit_color, outline="")
             exit_label = _format_backtest_trade_exit_label(trade)
             label_anchor = "e" if exit_x > width - right - 52 else "w"
@@ -8455,8 +8505,8 @@ class BacktestWindow:
         )
         if config.strategy_id == STRATEGY_XZZB_WEEKLY_B_ID:
             metrics_parts = [
-                f"XZZB B 周线过滤 / EMA50 / ATR{result.atr_period}仅用于定仓",
-                "无独立止损和止盈；周期失去同向后平仓",
+                f"XZZB B 周线过滤 / EMA50 / ATR{result.atr_period}定仓与3倍ATR止损",
+                "无独立止盈；周期失去同向后平仓",
                 "信号收盘确认，下一根开盘成交",
             ]
         elif is_triple_ema_strategy(config.strategy_id):
@@ -8784,13 +8834,19 @@ def _format_backtest_stop_r_label(r_multiple: Decimal) -> str:
 
 
 def _format_backtest_trade_exit_label(trade: BacktestTrade) -> str:
-    if trade.exit_reason == "take_profit":
-        return "止盈"
-    if trade.exit_reason == "break_even_stop":
-        return "BE"
-    if is_stop_exit_reason(trade.exit_reason):
-        return _format_backtest_stop_r_label(trade.r_multiple)
-    return "止损"
+    if trade.pnl > 0:
+        label = "止盈"
+    elif trade.pnl == 0:
+        label = "保本"
+    elif trade.exit_reason == "break_even_stop":
+        label = "BE"
+    elif is_stop_exit_reason(trade.exit_reason):
+        label = "止损"
+    else:
+        label = "平仓"
+    pnl_sign = "+" if trade.pnl > 0 else ("−" if trade.pnl < 0 else "")
+    pnl_text = format_decimal_fixed(abs(trade.pnl), 2)
+    return f"{label} {pnl_sign}{pnl_text}U"
 
 
 def _backtest_candle_color(open_price: Decimal, close_price: Decimal) -> str:

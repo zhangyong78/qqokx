@@ -16,6 +16,10 @@ def build_alerts(
     for campaign in campaigns:
         if campaign.campaign_id in state.muted_campaign_ids:
             continue
+        # A zero countdown in the product HTML can be an uninitialised or
+        # expired client-side timer. Its actual state cannot be inferred.
+        if campaign.countdown_seconds is not None and campaign.countdown_seconds <= 0:
+            continue
         first_seen = _get_or_set_first_seen(state, campaign, now)
         expected_start_at = _update_expected_start_time(state, campaign, now)
         expected_end_at = _expected_end_time(campaign, now)
@@ -80,7 +84,7 @@ def _match_reasons(
             remaining_hours = (campaign.countdown_seconds + 3599) // 3600
             if 1 <= remaining_hours <= 6:
                 reasons.append(f"starts_within_{remaining_hours}h")
-    if campaign.is_ongoing and campaign.countdown_seconds is not None and 0 <= campaign.countdown_seconds <= 3600:
+    if campaign.is_ongoing and campaign.countdown_seconds is not None and 0 < campaign.countdown_seconds <= 3600:
         reasons.append("ends_within_1h")
     if config.remind_ongoing and campaign.is_ongoing and slot_hour is not None and now.hour == slot_hour:
         reasons.append("ongoing_daily")

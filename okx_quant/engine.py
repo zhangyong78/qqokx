@@ -3524,14 +3524,25 @@ class StrategyEngine:
         except Exception as exc:
             raise RuntimeError("SAR 实盘读取 OKX 实际持仓模式失败，拒绝启动") from exc
         account_mode = str(getattr(account_config, "position_mode", "") or "").strip().lower()
-        expected_account_mode = "long_short_mode" if config.position_mode == "long_short" else "net_mode"
-        if account_mode != expected_account_mode:
-            raise RuntimeError(
-                "SAR 实盘持仓模式与 OKX 账户不一致或无法验证，拒绝启动 "
-                f"（策略={config.position_mode}，账户={account_mode or '未知'}）"
-            )
+        account_position_mode = {
+            "net_mode": "net",
+            "long_short_mode": "long_short",
+        }.get(account_mode)
+        if account_position_mode is None:
+            raise RuntimeError(f"SAR 实盘无法识别 OKX 持仓模式，拒绝启动（账户={account_mode or '未知'}）")
         path = state_path(credentials, config)
         state = read_state(path)
+        if config.position_mode != account_position_mode:
+            previous_signature = [config.bar, config.sar_version, config.atr_period, str(config.risk_amount),
+                                  config.trade_mode, config.position_mode]
+            if state.get("position") or state.get("pending"):
+                raise RuntimeError("SAR 现有持仓或委托记录的持仓模式与 OKX 账户不一致，请核对后恢复")
+            if state.get("signature") not in (None, previous_signature):
+                raise RuntimeError("SAR 参数与持仓记录不一致，请核对原策略")
+            config = replace(config, position_mode=account_position_mode)
+            if state.get("signature"):
+                state["signature"] = [*previous_signature[:-1], account_position_mode]
+            self._logger(f"SAR 持仓模式已按 OKX 账户自动匹配：{account_position_mode}")
         signature = [config.bar, config.sar_version, config.atr_period, str(config.risk_amount),
                      config.trade_mode, config.position_mode]
         if state and state.get("signature") != signature:
@@ -3556,10 +3567,32 @@ class StrategyEngine:
                     fill_ts = order.raw.get("fillTime") or order.raw.get("uTime")
                     if not fill_ts:
                         raise RuntimeError("SAR 缺少成交时间")
+                    from okx_quant.strategies.sar_ef import atr_stop_price
+                    atr_at_entry = Decimal(str(pending.get("atr") or "0"))
+                    if atr_at_entry <= 0:
+                        from okx_quant.indicators import true_ranges
+                        stored = state.get("candles", {}).get(config.bar, [])
+                        signal_ts = int(pending["signal"])
+                        history = [Candle(int(row[0]), *map(Decimal, row[1:6]), bool(row[6]))
+                                   for row in stored]
+                        confirmed_history = [c for c in history if c.confirmed]
+                        signal_index = next((i for i, candle in enumerate(confirmed_history)
+                                             if candle.ts == signal_ts), None)
+                        if signal_index is None or not confirmed_history:
+                            raise RuntimeError("SAR 入场委托缺少开仓时ATR，无法恢复固定止损")
+                        ranges = true_ranges(confirmed_history)
+                        atr_at_entry = ranges[0]
+                        for tr in ranges[:signal_index + 1]:
+                            atr_at_entry = (atr_at_entry * (config.atr_period - 1) + tr) / config.atr_period
+                        pending["atr"] = str(atr_at_entry)
+                        self._logger("SAR 已从信号历史恢复入场ATR，用于补建固定3倍ATR止损")
+                    direction = 1 if pending["side"] == "buy" else -1
                     state["position"] = dict(id=order.ord_id, cid=pending["id"], size=str(size),
                         price=str(order.avg_price), side=pending["side"], ts=int(fill_ts),
                         pos_side=pending["pos_side"],
-                        pos_id=str(order.raw.get("posId") or ""))
+                        pos_id=str(order.raw.get("posId") or ""), atr_at_entry=str(atr_at_entry),
+                        stop_price=str(atr_stop_price(order.avg_price, atr_at_entry, direction)),
+                        entry_bar_ts=int(pending.get("entry_bar_ts") or pending["ts"]))
                 state["last"] = pending["signal"]
             else:
                 owned = state.get("position")
@@ -3634,7 +3667,13 @@ class StrategyEngine:
             self._place_entry_order(credentials, config, trade_instrument, position.close_side,
                 position.size, position.pos_side, cl_ord_id=cid, label="平仓报单")
             reconcile()
-            return owned_position()
+            remaining = owned_position()
+            if remaining is None:
+                state.pop("sar_atr_stop_cursor", None)
+                state.pop("sar_atr_entry_minute_cursor", None)
+                state.pop("sar_atr_entry_bar_checked", None)
+                save()
+            return remaining
 
         reconcile()
         position = owned_position()
@@ -3696,6 +3735,129 @@ class StrategyEngine:
                 raise RuntimeError("SAR 监控中断超过行情窗口，请核对持仓后恢复")
             if last is None:
                 last = confirmed[-2].ts
+            position = owned_position()
+            if position is not None:
+                from okx_quant.strategies.sar_ef import atr_stop_price, atr_stop_touched
+                position_state = state["position"]
+                if not position_state.get("stop_price"):
+                    signal_ts = state.get("last")
+                    signal_index = next((i for i, candle in enumerate(confirmed)
+                                         if candle.ts == signal_ts), None)
+                    if signal_index is None:
+                        raise RuntimeError("现有SAR持仓缺少开仓时ATR记录，且无法从历史信号恢复止损")
+                    from okx_quant.indicators import true_ranges
+                    ranges = true_ranges(confirmed)
+                    atr_at_entry = ranges[0]
+                    for tr in ranges[:signal_index + 1]:
+                        atr_at_entry = (atr_at_entry * (config.atr_period - 1) + tr) / config.atr_period
+                    direction = 1 if position.side == "buy" else -1
+                    position_state["atr_at_entry"] = str(atr_at_entry)
+                    position_state["stop_price"] = str(atr_stop_price(position.entry_price, atr_at_entry, direction))
+                    position_state.setdefault("entry_bar_ts", int(signal_ts) + bar_step_ms(config.bar))
+                    save()
+                    self._logger("SAR 已从原开仓信号恢复ATR，并为现有持仓设置固定3倍ATR止损")
+                stop_price = Decimal(position_state["stop_price"])
+                cursor = state.get("sar_atr_stop_cursor")
+                entry_bar_ts = state.get("position", {}).get("entry_bar_ts")
+                if entry_bar_ts is None and state.get("last") is not None:
+                    entry_bar_ts = int(state["last"]) + bar_step_ms(config.bar)
+                    state["position"]["entry_bar_ts"] = entry_bar_ts
+                if cursor is None:
+                    # Start after the fill candle: its high/low may contain pre-fill prices.
+                    cursor = int(entry_bar_ts) - 1 if entry_bar_ts is not None else int(position.entry_ts)
+                    state["sar_atr_stop_cursor"] = cursor
+                    save()
+                try:
+                    current_rows = self._dynamic_stop_candle_page(
+                        trade_instrument.inst_id, config.tp_sl_trigger_type, config.bar, limit=3,
+                    )
+                    current_candle = next(
+                        (c for c in reversed(current_rows) if not c.confirmed), None,
+                    )
+                    hit_candle = None
+                    direction = 1 if position.side == "buy" else -1
+                    if current_candle is not None:
+                        try:
+                            current_price = self._get_trigger_price_with_retry(
+                                trade_instrument.inst_id, config.tp_sl_trigger_type,
+                                environment=config.environment,
+                            )
+                            range_valid = current_candle.ts > position.entry_ts
+                            if atr_stop_touched(
+                                stop_price, direction,
+                                high=current_candle.high if range_valid else current_price,
+                                low=current_candle.low if range_valid else current_price,
+                                current_price=current_price,
+                            ):
+                                hit_candle = current_candle
+                        except Exception as exc:
+                            self._logger(
+                                f"SAR ATR止损实时价格读取失败，将继续补查K线并重试 | {str(exc).strip() or exc.__class__.__name__}"
+                            )
+                    if hit_candle is None:
+                        try:
+                            emergency_rows = self._sar_atr_candles_since(
+                                inst_id=trade_instrument.inst_id,
+                                trigger_type=config.tp_sl_trigger_type,
+                                bar=config.bar,
+                                cursor_ts=int(cursor),
+                            )
+                            for candle in emergency_rows:
+                                if entry_bar_ts is not None and candle.ts == int(entry_bar_ts):
+                                    minute_cursor = state.get("sar_atr_entry_minute_cursor")
+                                    if not state.get("sar_atr_entry_bar_checked"):
+                                        try:
+                                            minute_hit, minute_cursor = self._scan_sar_entry_period_minutes(
+                                                inst_id=trade_instrument.inst_id,
+                                                trigger_type=config.tp_sl_trigger_type,
+                                                direction="long" if direction > 0 else "short",
+                                                stop_price=stop_price,
+                                                entry_ts=position.entry_ts,
+                                                period_end_ts=candle.ts + bar_step_ms(config.bar),
+                                                last_candle_ts=minute_cursor,
+                                            )
+                                            state["sar_atr_entry_minute_cursor"] = minute_cursor
+                                            if minute_hit:
+                                                hit_candle = candle
+                                                break
+                                            if candle.confirmed and minute_cursor is not None and minute_cursor >= (
+                                                candle.ts + bar_step_ms(config.bar) - 60_000
+                                            ):
+                                                state["sar_atr_entry_bar_checked"] = True
+                                        except Exception as exc:
+                                            self._logger(
+                                                f"SAR 入场周期ATR止损分钟补查失败，保留游标并重试 | {str(exc).strip() or exc.__class__.__name__}"
+                                            )
+                                    if candle.confirmed:
+                                        state["sar_atr_stop_cursor"] = candle.ts
+                                    continue
+                                if candle.confirmed and atr_stop_touched(
+                                    stop_price, direction, high=candle.high, low=candle.low,
+                                ):
+                                    hit_candle = candle
+                                    break
+                                if candle.confirmed:
+                                    state["sar_atr_stop_cursor"] = candle.ts
+                        except Exception as exc:
+                            self._logger(
+                                f"SAR ATR止损历史K线补查失败，保留游标并重试 | {str(exc).strip() or exc.__class__.__name__}"
+                            )
+                    if hit_candle is not None:
+                        self._logger(
+                            f"SAR 触及开仓时3倍ATR固定止损，立即平仓 | 周期={config.bar} | "
+                            f"止损价={format_decimal(stop_price)} | "
+                            f"方向={'多' if direction > 0 else '空'}"
+                        )
+                        position = close_owned_position(position, hit_candle.ts - 1)
+                        state.pop("sar_atr_stop_cursor", None)
+                        save()
+                        last = state.get("last", last)
+                    else:
+                        save()
+                except Exception as exc:
+                    self._logger(
+                        f"SAR ATR止损行情检查失败，保留仓位并重试 | {str(exc).strip() or exc.__class__.__name__}"
+                    )
             for ts, side, qty in events:
                 if ts <= last:
                     continue
@@ -3734,7 +3896,9 @@ class StrategyEngine:
                         ensure_no_pending_orders()
                         cid = self._next_client_order_id(role="entry")
                         state["pending"] = dict(id=cid, role="entry", side=trade_side, pos_side=pos_side,
-                                                signal=ts, ts=ts + bar_step_ms(config.bar))
+                                                signal=ts, ts=ts + bar_step_ms(config.bar),
+                                                entry_bar_ts=ts + bar_step_ms(config.bar),
+                                                atr=str(volatility))
                         save()
                         self._place_entry_order(credentials, config, trade_instrument, trade_side, size, pos_side,
                                                 cl_ord_id=cid)
@@ -5049,6 +5213,79 @@ class StrategyEngine:
         else:
             raise ValueError(f"Unsupported trigger price type: {trigger_type}")
         return method(*args)
+
+    def _sar_atr_candles_since(
+        self,
+        *,
+        inst_id: str,
+        trigger_type: str,
+        bar: str,
+        cursor_ts: int,
+    ) -> list[Candle]:
+        """Load source-matched SAR candles after the persisted ATR-stop cursor."""
+        page = self._dynamic_stop_candle_page(inst_id, trigger_type, bar, limit=300)
+        collected = {candle.ts: candle for candle in page}
+        while page and min(candle.ts for candle in page) > cursor_ts:
+            oldest = min(candle.ts for candle in page)
+            older = self._dynamic_stop_candle_page(
+                inst_id, trigger_type, bar, before_ts=oldest, limit=300,
+            )
+            if not older or min(candle.ts for candle in older) >= oldest:
+                raise RuntimeError("SAR ATR止损历史分页未能到达保存游标")
+            collected.update((candle.ts, candle) for candle in older)
+            page = older
+        rows = sorted((c for c in collected.values() if c.ts > cursor_ts), key=lambda c: c.ts)
+        return rows
+
+    def _scan_sar_entry_period_minutes(
+        self,
+        *,
+        inst_id: str,
+        trigger_type: str,
+        direction: Literal["long", "short"],
+        stop_price: Decimal,
+        entry_ts: int,
+        period_end_ts: int,
+        last_candle_ts: int | None,
+    ) -> tuple[bool, int | None]:
+        """Backfill complete post-fill minutes inside the entry strategy candle."""
+        first_full_minute_ts = (entry_ts // 60_000 + 1) * 60_000
+        now_minute_ts = int(time.time() * 1000) // 60_000 * 60_000
+        if first_full_minute_ts >= min(period_end_ts, now_minute_ts + 60_000):
+            return False, last_candle_ts
+        page = self._dynamic_stop_candle_page(inst_id, trigger_type, "1m", limit=300)
+        latest_page = page
+        collected = {candle.ts: candle for candle in page}
+        cursor = last_candle_ts if last_candle_ts is not None else first_full_minute_ts - 60_000
+        while page and min(candle.ts for candle in page) > cursor:
+            oldest = min(candle.ts for candle in page)
+            older = self._dynamic_stop_candle_page(
+                inst_id, trigger_type, "1m", before_ts=oldest, limit=300,
+            )
+            if not older or min(candle.ts for candle in older) >= oldest:
+                raise RuntimeError("SAR ATR止损分钟补查未能到达保存游标")
+            collected.update((candle.ts, candle) for candle in older)
+            page = older
+        cutoff_ts = min(period_end_ts, now_minute_ts)
+        eligible = sorted(
+            (c for c in collected.values()
+             if c.confirmed and first_full_minute_ts <= c.ts < cutoff_ts and c.ts > cursor),
+            key=lambda c: c.ts,
+        )
+        for candle in eligible:
+            if candle.low <= stop_price if direction == "long" else candle.high >= stop_price:
+                return True, last_candle_ts
+        current_minute = next((c for c in reversed(latest_page) if not c.confirmed), None)
+        if current_minute is not None and first_full_minute_ts <= current_minute.ts < period_end_ts:
+            if current_minute.low <= stop_price if direction == "long" else current_minute.high >= stop_price:
+                return True, last_candle_ts
+        advanced = self._dynamic_stop_confirmed_minute_cursor(
+            list(collected.values()),
+            last_candle_ts=cursor,
+            minimum_candle_ts=first_full_minute_ts,
+            cutoff_ts=cutoff_ts,
+        )
+        return False, advanced
 
     @staticmethod
     def _dynamic_stop_confirmed_minute_cursor(

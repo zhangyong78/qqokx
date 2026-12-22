@@ -76,12 +76,9 @@ def fetch_campaigns(url: str = DEFAULT_URL) -> list[Campaign]:
             "产品页可能受地区限制" if region_restricted else "产品页未解析到活动"
         )
         raise RuntimeError(f"OKX {reason}，且官方活动公告暂时无法读取：{exc}") from exc
-    seen = {(campaign.name.casefold(), campaign.reward_text.replace(",", "").casefold()) for campaign in campaigns}
-    for announcement in announcement_campaigns:
-        key = (announcement.name.casefold(), announcement.reward_text.replace(",", "").casefold())
-        if key not in seen:
-            campaigns.append(announcement)
-            seen.add(key)
+    # Keep both sources for the identity reconciler. A dated announcement
+    # provides an independently computed status and a stable event identity.
+    campaigns.extend(announcement_campaigns)
     if campaigns:
         return campaigns
     if region_restricted:

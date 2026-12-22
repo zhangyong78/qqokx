@@ -35,6 +35,7 @@ from okx_quant.duration_input import format_duration_cn_compact
 from okx_quant.pricing import format_decimal
 from okx_quant.strategy_parameters import (
     iter_strategy_parameter_keys,
+    normalize_signal_mode_value,
     strategy_fixed_value,
     strategy_uses_parameter,
 )
@@ -185,8 +186,16 @@ class UiStrategySessionsMixin:
             bar="1H",
             ema_period=21,
             atr_period=10,
-            atr_stop_multiplier=Decimal("2"),
-            atr_take_multiplier=Decimal("4"),
+            atr_stop_multiplier=(
+                Decimal("0")
+                if definition.strategy_id == STRATEGY_XZZB_WEEKLY_B_ID
+                else Decimal("2")
+            ),
+            atr_take_multiplier=(
+                Decimal("0")
+                if definition.strategy_id == STRATEGY_XZZB_WEEKLY_B_ID
+                else Decimal("4")
+            ),
             order_size=Decimal("0"),
             trade_mode="cross",
             signal_mode="both",
@@ -196,6 +205,11 @@ class UiStrategySessionsMixin:
             strategy_id=definition.strategy_id,
             trade_inst_id=symbol,
             run_mode="trade",
+            take_profit_mode=(
+                "fixed"
+                if definition.strategy_id == STRATEGY_XZZB_WEEKLY_B_ID
+                else "dynamic"
+            ),
         )
         snapshot = _serialize_strategy_config_snapshot(base_config)
         config_field_names = {item.name for item in dataclass_fields(StrategyConfig)}
@@ -6330,7 +6344,7 @@ class UiStrategySessionsMixin:
         strategy_id = definition.strategy_id
         effective_signal_mode = resolve_dynamic_signal_mode(
             strategy_id,
-            SIGNAL_LABEL_TO_VALUE[self.signal_mode_label.get()],
+            normalize_signal_mode_value(self.signal_mode_label.get(), definition.default_signal_mode),
         )
         fixed_signal_mode = strategy_fixed_value(strategy_id, "signal_mode")
         if fixed_signal_mode is not None:
@@ -6557,9 +6571,13 @@ class UiStrategySessionsMixin:
             profile_name=self._current_credential_profile(),
         )
         raw_take_profit_mode = str(self.take_profit_mode_label.get()).strip()
-        resolved_take_profit_mode = TAKE_PROFIT_MODE_OPTIONS.get(
-            raw_take_profit_mode,
-            raw_take_profit_mode if raw_take_profit_mode in {"fixed", "dynamic"} else "dynamic",
+        resolved_take_profit_mode = (
+            "fixed"
+            if strategy_id == STRATEGY_XZZB_WEEKLY_B_ID
+            else TAKE_PROFIT_MODE_OPTIONS.get(
+                raw_take_profit_mode,
+                raw_take_profit_mode if raw_take_profit_mode in {"fixed", "dynamic"} else "dynamic",
+            )
         )
         config = StrategyConfig(
             inst_id=symbol,
@@ -6610,13 +6628,21 @@ class UiStrategySessionsMixin:
             sar_version=self.sar_version.get() if strategy_id == "sar_ef" else "E",
             atr_period=self._parse_positive_int(self.atr_period.get(), "ATR 周期"),
             atr_stop_multiplier=(
+                Decimal("0")
+                if strategy_id == STRATEGY_XZZB_WEEKLY_B_ID
+                else
                 self._parse_nonnegative_decimal(self.stop_atr.get(), "初始止损 ATR 倍数")
-                if is_triple_ema_strategy(strategy_id)
+                if is_triple_ema_strategy(strategy_id) or strategy_id == "sar_ef"
                 else self._parse_positive_decimal(self.stop_atr.get(), "止损 ATR 倍数")
             ),
             atr_take_multiplier=(
+                Decimal("0")
+                if strategy_id == STRATEGY_XZZB_WEEKLY_B_ID
+                else
                 Decimal("1")
                 if is_triple_ema_strategy(strategy_id)
+                else self._parse_nonnegative_decimal(self.take_atr.get(), "止盈 ATR 倍数")
+                if strategy_id == "sar_ef"
                 else self._parse_positive_decimal(self.take_atr.get(), "止盈 ATR 倍数")
             ),
             order_size=order_size,
@@ -6925,6 +6951,7 @@ class UiStrategySessionsMixin:
             smtp_password=self.smtp_password.get(),
             sender_email=sender_email,
             recipient_emails=recipients,
+            sender_label=self.sender_label.get().strip(),
             use_ssl=self.use_ssl.get(),
             notify_trade_fills=self.notify_trade_fills.get(),
             notify_signals=self.notify_signals.get(),
@@ -7078,7 +7105,7 @@ class UiStrategySessionsMixin:
                 atr_take_multiplier=Decimal("0"),
                 order_size=Decimal("0"),
                 trade_mode=RUN_MODE_OPTIONS[self.run_mode_label.get()],
-                signal_mode=SIGNAL_LABEL_TO_VALUE[self.signal_mode_label.get()],
+                signal_mode="both",
                 position_mode=POSITION_MODE_OPTIONS[self.position_mode_label.get()],
                 environment=ENV_OPTIONS[self.environment_label.get()],
                 tp_sl_trigger_type=TRIGGER_TYPE_OPTIONS[self.trigger_type_label.get()],

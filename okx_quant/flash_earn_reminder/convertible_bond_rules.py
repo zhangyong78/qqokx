@@ -24,7 +24,9 @@ def build_convertible_bond_notification(
 
     date_key = today.isoformat()
     completed = set(state.convertible_bond_alert_slots.get(date_key, []))
-    pending = [slot for slot in REMINDER_SLOTS if slot <= now.hour and slot not in completed]
+    # Checks run every 15 minutes. Only the scheduled hour is eligible and
+    # missed earlier slots are never sent later in the day.
+    pending = [slot for slot in REMINDER_SLOTS if slot == now.hour and slot not in completed]
     if not pending:
         return None
 
@@ -45,9 +47,5 @@ def build_convertible_bond_notification(
 
 
 def _build_timing_text(pending: list[int], now: datetime) -> str:
-    if pending == [10, 14]:
-        return "本次为合并补发 10:00 和 14:00 提醒。"
     slot = pending[0]
-    if now.hour == slot and now.minute == 0:
-        return f"现在是 {slot:02d}:00 申购提醒。"
-    return f"本次为补发 {slot:02d}:00 申购提醒。"
+    return f"本次为 {slot:02d}:00 申购提醒。"

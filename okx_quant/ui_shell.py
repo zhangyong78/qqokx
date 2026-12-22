@@ -3896,6 +3896,7 @@ class QuantApp(UiPositionsMixin, UiProtectionMixin, UiBacktestEntryMixin, UiStra
         self.smtp_username = StringVar()
         self.smtp_password = StringVar()
         self.sender_email = StringVar()
+        self.sender_label = StringVar()
         self.api_sender_email_override = StringVar()
         self.recipient_emails = StringVar()
         self.use_ssl = BooleanVar(value=True)
@@ -8500,6 +8501,15 @@ class QuantApp(UiPositionsMixin, UiProtectionMixin, UiBacktestEntryMixin, UiStra
         ttk.Entry(mail_frame, textvariable=self.recipient_emails).grid(row=row, column=3, sticky="ew", pady=(12, 0))
 
         row += 1
+        ttk.Label(mail_frame, text="邮件来源标识").grid(row=row, column=0, sticky="w", pady=(12, 0))
+        ttk.Entry(mail_frame, textvariable=self.sender_label).grid(
+            row=row, column=1, sticky="ew", padx=(0, 16), pady=(12, 0)
+        )
+        ttk.Label(mail_frame, text="自动附加客户端名称和实例标识到邮件末尾，如：Redmi / Mac / 112", justify="left").grid(
+            row=row, column=2, columnspan=2, sticky="w", pady=(12, 0)
+        )
+
+        row += 1
         ttk.Label(mail_frame, text="当前 API 专属收件邮箱").grid(row=row, column=0, sticky="w", pady=(12, 0))
         ttk.Entry(mail_frame, textvariable=self.api_sender_email_override).grid(
             row=row, column=1, sticky="ew", padx=(0, 16), pady=(12, 0)
@@ -9171,6 +9181,7 @@ class QuantApp(UiPositionsMixin, UiProtectionMixin, UiBacktestEntryMixin, UiStra
         self.smtp_username.set(str(snapshot["smtp_username"]))
         self.smtp_password.set(str(snapshot["smtp_password"]))
         self.sender_email.set(str(snapshot["sender_email"]))
+        self.sender_label.set(str(snapshot.get("sender_label", "")))
         self._api_sender_email_overrides = {
             str(key).strip(): str(value).strip()
             for key, value in dict(snapshot.get("api_sender_email_overrides", {})).items()
@@ -9352,6 +9363,7 @@ class QuantApp(UiPositionsMixin, UiProtectionMixin, UiBacktestEntryMixin, UiStra
             self.smtp_username,
             self.smtp_password,
             self.sender_email,
+            self.sender_label,
             self.recipient_emails,
             self.use_ssl,
             self.notify_trade_fills,
@@ -9823,6 +9835,7 @@ class QuantApp(UiPositionsMixin, UiProtectionMixin, UiBacktestEntryMixin, UiStra
                 smtp_password=self.smtp_password.get(),
                 sender_email=self.sender_email.get(),
                 recipient_emails=self.recipient_emails.get(),
+                sender_label=self.sender_label.get(),
                 api_sender_email_overrides=self._api_sender_email_overrides,
                 use_ssl=self.use_ssl.get(),
                 notify_trade_fills=self.notify_trade_fills.get(),
@@ -10281,12 +10294,16 @@ class QuantApp(UiPositionsMixin, UiProtectionMixin, UiBacktestEntryMixin, UiStra
                 raise ValueError("移动步长R 不能小于 1")
             if trend_ema_close_exit_after_trigger_r < 1:
                 raise ValueError("趋势EMA平仓触发R 不能小于 1")
+            dynamic_tp_enabled = (
+                strategy_supports_dynamic_take_profit(definition.strategy_id)
+                and TAKE_PROFIT_MODE_OPTIONS.get(self.take_profit_mode_label.get(), "dynamic") == "dynamic"
+            )
             dynamic_protection_rules = (
                 self._current_dynamic_protection_rules()
-                if TAKE_PROFIT_MODE_OPTIONS.get(self.take_profit_mode_label.get(), "dynamic") == "dynamic"
+                if dynamic_tp_enabled
                 else ()
             )
-            if TAKE_PROFIT_MODE_OPTIONS.get(self.take_profit_mode_label.get(), "dynamic") == "dynamic" and not dynamic_protection_rules:
+            if dynamic_tp_enabled and not dynamic_protection_rules:
                 raise ValueError("动态止盈至少需要一条动态保护规则")
             config = StrategyConfig(
                 sar_version=self.sar_version.get() if definition.strategy_id == "sar_ef" else "E",
@@ -10299,11 +10316,17 @@ class QuantApp(UiPositionsMixin, UiProtectionMixin, UiBacktestEntryMixin, UiStra
                 big_ema_period=self._parse_nonnegative_int(self.big_ema_period.get(), "EMA大周期"),
                 atr_period=self._parse_nonnegative_int(self.atr_period.get(), "ATR周期"),
                 atr_stop_multiplier=(
+                    Decimal("0")
+                    if definition.strategy_id == STRATEGY_XZZB_WEEKLY_B_ID
+                    else
                     self._parse_nonnegative_decimal(self.stop_atr.get(), "初始止损 ATR 倍数")
                     if is_triple_ema_strategy(definition.strategy_id)
                     else self._parse_positive_decimal(self.stop_atr.get(), "止损 ATR 倍数")
                 ),
                 atr_take_multiplier=(
+                    Decimal("0")
+                    if definition.strategy_id == STRATEGY_XZZB_WEEKLY_B_ID
+                    else
                     Decimal("1")
                     if is_triple_ema_strategy(definition.strategy_id)
                     else self._parse_positive_decimal(self.take_atr.get(), "止盈 ATR 倍数")
@@ -10320,7 +10343,11 @@ class QuantApp(UiPositionsMixin, UiProtectionMixin, UiBacktestEntryMixin, UiStra
                 tp_sl_mode=TP_SL_MODE_OPTIONS.get(self.tp_sl_mode_label.get(), "exchange"),
                 local_tp_sl_inst_id=_normalize_symbol_input(self.local_tp_sl_symbol.get()) or None,
                 run_mode=run_mode,
-                take_profit_mode=TAKE_PROFIT_MODE_OPTIONS.get(self.take_profit_mode_label.get(), "dynamic"),
+                take_profit_mode=(
+                    "fixed"
+                    if definition.strategy_id == STRATEGY_XZZB_WEEKLY_B_ID
+                    else TAKE_PROFIT_MODE_OPTIONS.get(self.take_profit_mode_label.get(), "dynamic")
+                ),
                 ema55_slope_exit_enabled=ema55_slope_exit_enabled,
                 dynamic_two_r_break_even=bool(self.dynamic_two_r_break_even.get()),
                 dynamic_break_even_trigger_r=dynamic_break_even_trigger_r,
@@ -10871,6 +10898,7 @@ class QuantApp(UiPositionsMixin, UiProtectionMixin, UiBacktestEntryMixin, UiStra
             self.smtp_username.get().strip(),
             self.smtp_password.get(),
             self.sender_email.get().strip(),
+            self.sender_label.get().strip(),
             tuple(sorted(self._normalized_api_sender_email_overrides().items())),
             self.recipient_emails.get().strip(),
             self.use_ssl.get(),
@@ -15985,5 +16013,8 @@ QuantApp._refresh_status = _refresh_status_with_recovery_support
 
 
 def run_app() -> None:
+    from okx_quant.notifications import set_email_client_name
+
+    set_email_client_name("OKX 策略工作台（服务器版本）")
     app = QuantApp()
     app.root.mainloop()

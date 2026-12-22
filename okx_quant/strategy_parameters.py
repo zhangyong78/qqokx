@@ -676,8 +676,10 @@ STRATEGY_PARAMETER_PROFILES: dict[str, StrategyParameterProfile] = {
 
 _TRIPLE_EMA_BASE_PROFILE = STRATEGY_PARAMETER_PROFILES[STRATEGY_TRIPLE_EMA_ID]
 STRATEGY_PARAMETER_PROFILES[STRATEGY_XZZB_WEEKLY_B_ID] = replace(
-    _TRIPLE_EMA_BASE_PROFILE, strategy_id=STRATEGY_XZZB_WEEKLY_B_ID,
-    fixed_values={"signal_mode": "both"},
+    _TRIPLE_EMA_BASE_PROFILE,
+    strategy_id=STRATEGY_XZZB_WEEKLY_B_ID,
+    parameter_keys=("bar", "signal_mode", "atr_period"),
+    fixed_values={"signal_mode": "both", "take_profit_mode": "fixed", "atr_stop_multiplier": "3"},
 )
 STRATEGY_PARAMETER_PROFILES[STRATEGY_XZZB_BTC_4H_BACKTEST_ID] = replace(
     _TRIPLE_EMA_BASE_PROFILE,
@@ -721,6 +723,16 @@ def strategy_parameter_default_value(key: str) -> object | None:
 
 def strategy_fixed_value(strategy_id: str, key: str) -> object | None:
     return get_strategy_parameter_profile(strategy_id).fixed_value(key)
+
+
+def normalize_signal_mode_value(value: object, default: str = "both") -> str:
+    raw = str(value or "").strip()
+    aliases = {"双向": "both", "只做多": "long_only", "只做空": "short_only"}
+    if raw in aliases:
+        return aliases[raw]
+    if raw in {"both", "long_only", "short_only"}:
+        return raw
+    return default if default in {"both", "long_only", "short_only"} else "both"
 
 
 def strategy_is_parameter_editable(strategy_id: str, key: str, scope: PageScope) -> bool:

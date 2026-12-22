@@ -11,6 +11,21 @@ from okx_quant.models import Candle
 
 
 HIGHER = {"1H": "4H", "4H": "1D"}
+ATR_STOP_MULTIPLE = Decimal("3")
+
+
+def atr_stop_price(entry_price: Decimal, atr_value: Decimal, direction: int) -> Decimal:
+    """Return the fixed 3x-ATR stop from actual entry price."""
+    if entry_price <= 0 or atr_value <= 0 or direction not in (-1, 1):
+        raise ValueError("invalid SAR ATR-stop inputs")
+    return entry_price - direction * ATR_STOP_MULTIPLE * atr_value
+
+
+def atr_stop_touched(stop_price: Decimal, direction: int, *, high: Decimal, low: Decimal,
+                     current_price: Decimal | None = None) -> bool:
+    if direction > 0:
+        return low <= stop_price or (current_price is not None and current_price <= stop_price)
+    return high >= stop_price or (current_price is not None and current_price >= stop_price)
 
 
 @dataclass(frozen=True)
@@ -124,35 +139,62 @@ def decisions(plan: Plan, rows: list[Candle], higher: list[Candle], *, allow_sta
 
 
 def simulate(plan: Plan, rows: list[Candle], higher: list[Candle], start: int, *, legacy=False):
-    """仅在翻转后的下一根开盘模拟成交。未收盘末根只能提供开盘价。"""
+    """模拟下一根开盘 SAR 成交和开仓时固定 3x ATR 止损。"""
     slip = Decimal(0) if legacy else Decimal("0.0003")
     taker = Decimal("0.00036")
     holding = pending = last_event = None
     trades = []
     peak = drawdown = net = Decimal(0)
+    scheduled = {}
     for i, side, qty in decisions(plan, rows, higher):
-        t = rows[i].ts + bar_step_ms(plan.bar)
-        if t < start:
-            continue
-        if i + 1 == len(rows):
-            pending = dict(ts=t, close_existing=bool(holding), side=side if qty else 0, qty=qty)
-            break
-        raw = rows[i+1].open
-        last_event = dict(ts=t, side=side, opened=bool(qty), closed=bool(holding))
+        event_ts = rows[i].ts + bar_step_ms(plan.bar)
+        if event_ts >= start:
+            scheduled[i + 1] = (event_ts, side, qty)
+    if not scheduled:
+        return dict(trades=trades, net=net, drawdown=drawdown, holding=holding,
+                    pending=pending, last_event=last_event)
+    first_index = min(scheduled)
+    for candle_index in range(first_index, len(rows)):
+        candle = rows[candle_index]
+        event = scheduled.get(candle_index)
+        if event is not None:
+            event_ts, side, qty = event
+            last_event = dict(ts=event_ts, side=side, opened=bool(qty), closed=bool(holding))
+            if holding:
+                d, size = holding["side"], holding["qty"]
+                price = candle.open * (1 - d * slip)
+                exit_rate = taker if legacy or d < 0 else Decimal("0.00028")
+                fees = holding["entry_fee"] + price * size * exit_rate
+                profit = d * size * (price - holding["entry"]) - fees
+                trades.append(dict(**holding, exit_ts=event_ts, exit=price, fees=fees,
+                                   pnl=profit, exit_reason="sar_flip"))
+                net += profit
+                peak = max(peak, net)
+                drawdown = max(drawdown, peak - net)
+                holding = None
+            if qty:
+                entry = candle.open * (1 + side * slip)
+                rate = taker if legacy or side < 0 else Decimal("0.0001")
+                atr_value = plan.risk / qty
+                holding = dict(ts=event_ts, side=side, qty=qty, entry=entry,
+                               entry_fee=entry * qty * rate,
+                               stop=atr_stop_price(entry, atr_value, side), atr=atr_value)
         if holding:
-            d, size = holding["side"], holding["qty"]
-            price = raw * (1 - d * slip)
-            exit_rate = taker if legacy or d < 0 else Decimal("0.00028")
-            fees = holding["entry_fee"] + price * size * exit_rate
-            profit = d * size * (price - holding["entry"]) - fees
-            trades.append(dict(**holding, exit_ts=t, exit=price, fees=fees, pnl=profit))
-            net += profit
-            peak = max(peak, net)
-            drawdown = max(drawdown, peak - net)
-            holding = None
-        if qty:
-            entry = raw * (1 + side * slip)
-            rate = taker if legacy or side < 0 else Decimal("0.0001")
-            holding = dict(ts=t, side=side, qty=qty, entry=entry, entry_fee=entry * qty * rate)
+            direction = holding["side"]
+            if atr_stop_touched(holding["stop"], direction, high=candle.high, low=candle.low):
+                raw = holding["stop"]
+                price = raw * (1 - direction * slip)
+                exit_rate = taker if legacy or direction < 0 else Decimal("0.00028")
+                fees = holding["entry_fee"] + price * holding["qty"] * exit_rate
+                profit = direction * holding["qty"] * (price - holding["entry"]) - fees
+                trades.append(dict(**holding, exit_ts=candle.ts, exit=price, fees=fees,
+                                   pnl=profit, exit_reason="atr_3x_stop"))
+                net += profit
+                peak = max(peak, net)
+                drawdown = max(drawdown, peak - net)
+                holding = None
+    if len(rows) in scheduled:
+        event_ts, side, qty = scheduled[len(rows)]
+        pending = dict(ts=event_ts, close_existing=bool(holding), side=side if qty else 0, qty=qty)
     return dict(trades=trades, net=net, drawdown=drawdown, holding=holding,
                 pending=pending, last_event=last_event)

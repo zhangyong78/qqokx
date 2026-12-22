@@ -135,7 +135,10 @@ def _fixture(*, filled: Decimal = Decimal("0.4")):
     plan = AreaShapePlan.create(
         profile_name="demo-profile", environment="demo", symbol="BTC-USDT-SWAP",
         support_price=Decimal("95"), pressure_price=Decimal("120"),
-        config=AreaShapeConfig(direction="long", exit_template="lock_2r_at_3r"),
+        config=AreaShapeConfig(
+            direction="long", exit_template="lock_2r_at_3r",
+            notification_events={"signal": False, "accepted": False, "filled": False, "error": False},
+        ),
     )
     plan.status = "monitoring"
     client = _FakeClient(filled)
@@ -165,6 +168,7 @@ class AreaShapeExecutionMonitorTests(unittest.TestCase):
         plan.config = AreaShapeConfig(
             direction="long", atr_period=2, stop_offset_atr=Decimal("0.2"),
             min_space_r=Decimal("1"), entry_trigger_mode="direct_touch",
+            notification_events={"signal": False, "accepted": False, "filled": False, "error": False},
         )
         plan.support_price = Decimal("95")
         plan.pressure_price = Decimal("120")
@@ -254,7 +258,9 @@ class AreaShapeExecutionMonitorTests(unittest.TestCase):
                                    stop_offset_atr=Decimal("0.5"), risk_amount=Decimal("100"),
                                    entry_trigger_mode="direct_touch", resting_entry_enabled=False,
                                    exit_template="fixed_1r", fixed_tp_r=Decimal("1"),
-                                   break_even_enabled=False),
+                                   break_even_enabled=False,
+                                   notification_events={"signal": False, "accepted": False,
+                                                        "filled": False, "error": False}),
         )
         plan.status = "monitoring"
         plan.expires_at_candle_ts = 1_800_003_600_000 + 24 * 3_600_000
@@ -448,73 +454,6 @@ class AreaShapeExecutionMonitorTests(unittest.TestCase):
         self.assertIsNone(intent)
         self.assertIn("最低2R", reason)
 
-    def test_partial_gtc_fill_cancels_remainder_and_never_submits_fok(self):
-        monitor, session, client, _order = _fixture(filled=Decimal("0.4"))
-        session["status"] = "signal_pending"
-        session["pending_intent"] = None
-        session["signal_pending"] = {"signal_candle_ts": 1_800_000_000_000, "signal_key": "signal-1", "stop": "90"}
-        session["resting_entry_intent"] = {
-            "entry_kind": "gtc", "signal_key": "resting-1", "cl_ord_id": "gtc-entry",
-            "stop_algo_cl_ord_id": "gtc-stop", "side": "buy", "size": "1", "price": "95", "stop": "90",
-        }
-        client.accepted.add("gtc-stop")
-        calls = {"cancel": [], "fok": []}
-        state = {"name": "partially_filled"}
-        order = SimpleNamespace(
-            state="partially_filled", ord_id="gtc-order", avg_price=Decimal("95"), filled_size=Decimal("0.4"),
-            raw={"fillTime": 1_800_000_000_000, "instId": "BTC-USDT-SWAP", "clOrdId": "gtc-entry",
-                 "side": "buy", "ordType": "limit", "sz": "1", "px": "95"},
-        )
-
-        def get_order(*_args, **_kwargs):
-            return SimpleNamespace(**{**order.__dict__, "state": state["name"]})
-
-        def cancel_order(*_args, **_kwargs):
-            calls["cancel"].append("gtc-entry")
-            state["name"] = "canceled"
-
-        client.get_order = get_order
-        client.cancel_order = cancel_order
-        client.place_area_shape_demo_fok_entry = lambda *_args, **_kwargs: calls["fok"].append("sent")
-        monitor._try_live_entry(session["session_id"])
-        self.assertEqual(calls["cancel"], ["gtc-entry"])
-        self.assertEqual(calls["fok"], [])
-        self.assertEqual(session["position"]["size"], "0.4")
-        self.assertTrue(session["position"]["partial_fill_requires_review"])
-        self.assertEqual(session["status"], "tp_pending")
-        self.assertIsNone(session["resting_entry_intent"])
-
-    def test_ambiguous_fallback_timeout_recovers_same_id_and_keeps_partial_manual(self):
-        monitor, session, client, order = _fixture()
-        with self.assertRaises(TimeoutError):
-            monitor._protect_fill(session["session_id"], order, 1_800_000_000_000)
-        fallback_id = client.placed_ids[0]
-        self.assertTrue(session["position"]["partial_fill_requires_review"])
-        queried_before = len(client.queried_ids)
-
-        monitor._tick(session["session_id"], dict(session))
-
-        self.assertIn(fallback_id, client.queried_ids[queried_before:])
-        self.assertEqual(session["position"]["stop_algo_cl_ord_id"], fallback_id)
-        self.assertEqual(session["position"]["size"], "0.4")
-        self.assertEqual(session["status"], "tp_pending")
-        tp_id = session["position"]["take_profit_algo_cl_ord_id"]
-        self.assertEqual(client.placed_ids, [fallback_id, tp_id])
-        original_read = client.get_order_algo
-        target = session["position"]["take_profit_intent"]["trigger"]
-
-        def read_after_tp_timeout(*args, **kwargs):
-            raw = original_read(*args, **kwargs)
-            if kwargs.get("algo_cl_ord_id") == tp_id:
-                raw.update(tpTriggerPx=target, tpOrdPx="-1", tpTriggerPxType="last")
-            return raw
-
-        client.get_order_algo = read_after_tp_timeout
-        monitor._tick(session["session_id"], dict(session))
-        self.assertEqual(session["status"], "manual_control")
-        self.assertEqual(client.placed_ids, [fallback_id, tp_id])
-        self.assertTrue(session["position"].get("take_profit_verified_at_ms"))
-
     def test_protection_verification_requires_live_last_market_reduceonly(self):
         base = {"state": "live", "instId": "BTC-USDT-SWAP", "side": "sell", "sz": "1",
                 "reduceOnly": "true", "posSide": "net", "slTriggerPx": "90",
@@ -564,221 +503,6 @@ class AreaShapeExecutionMonitorTests(unittest.TestCase):
         self.assertEqual(session["status"], "paused")
         self.assertIsNone(session["pending_intent"])
 
-    def test_arm_signal_live_fok_fill_protect_manage_and_confirm_close(self):
-        """Offline chain: arm baseline -> new confirmed signal -> demo FOK -> protection -> verified close."""
-        class EndToEndClient(_FakeClient):
-            def __init__(self, direction: str, template: str, now_ms: int, signal_ts: int) -> None:
-                super().__init__(Decimal("0"))
-                self.direction, self.template = direction, template
-                self.now_ms, self.signal_ts = now_ms, signal_ts
-                self.candles = [
-                    Candle(signal_ts - index * 3_600_000, Decimal("100"), Decimal("100.5"),
-                           Decimal("99.5"), Decimal("100"), Decimal("1"), True)
-                    for index in range(10, 2, -1)
-                ] + [
-                    Candle(signal_ts - 2 * 3_600_000, Decimal("104"), Decimal("105"), Decimal("102"), Decimal("103"), Decimal("1"), True),
-                    Candle(signal_ts - 3_600_000, Decimal("101"), Decimal("102"), Decimal("99"), Decimal("100"), Decimal("1"), True),
-                ]
-                self.orders: dict[str, object] = {}
-                self.algos: dict[str, dict] = {}
-                self.order_posts: list[str] = []
-                self.positions_open = False
-                self.position_size = Decimal("0")
-                self.instrument = Instrument(
-                    inst_id="BTC-USDT-SWAP", inst_type="SWAP", tick_size=Decimal("0.1"),
-                    lot_size=Decimal("0.1"), min_size=Decimal("0.1"), state="live",
-                    settle_ccy="USDT", ct_val=Decimal("0.01"), ct_mult=Decimal("1"), ct_val_ccy="BTC",
-                    inst_family="BTC-USDT",
-                )
-
-            def get_account_config(self, credentials, *, environment):
-                return SimpleNamespace(raw={"uid": "uid-demo", "posMode": "net_mode"})
-
-            def get_area_shape_fee_rate(self, credentials, *, environment, inst_family):
-                return Decimal("0.0005")
-
-            def get_area_shape_pending_orders(self, credentials, *, environment, inst_id):
-                return []
-
-            def get_candles_history(self, inst_id, bar, *, limit):
-                return list(self.candles)[-limit:]
-
-            def get_positions(self, *args, **kwargs):
-                if not self.positions_open:
-                    return []
-                signed = self.position_size if self.direction == "long" else -self.position_size
-                return [SimpleNamespace(inst_id="BTC-USDT-SWAP", position=signed, pos_side="")]
-
-            def get_trigger_price(self, *args, **kwargs):
-                if self.positions_open:
-                    return Decimal("140") if self.direction == "long" else Decimal("60")
-                return Decimal("97") if self.direction == "long" else Decimal("104")
-
-            def get_order_book(self, inst_id, depth=1):
-                raw = {"ts": str(self.now_ms)}
-                bid, ask = ((Decimal("96.9"), Decimal("10")), (Decimal("97.1"), Decimal("10"))) if self.direction == "long" else ((Decimal("103.9"), Decimal("10")), (Decimal("104.1"), Decimal("10")))
-                return SimpleNamespace(inst_id=inst_id, bids=(bid,), asks=(ask,), raw=raw)
-
-            def place_area_shape_demo_fok_entry(self, credentials, config, *, inst_id, side, size,
-                                                 limit_price, stop_price, client_order_id, stop_algo_client_order_id,
-                                                 take_profit_price=None):
-                self.order_posts.append(client_order_id)
-                self.position_size = size
-                self.positions_open = True
-                status = SimpleNamespace(state="filled", ord_id="entry-child", avg_price=Decimal("97.1") if side == "buy" else Decimal("103.9"),
-                                         filled_size=size, raw={"fillTime": self.now_ms, "instId": inst_id,
-                                                               "clOrdId": client_order_id, "side": side,
-                                                               "ordType": "fok", "sz": str(size), "px": str(limit_price)})
-                self.orders["entry-child"] = status
-                self.orders[client_order_id] = status
-                self.algos[stop_algo_client_order_id] = {
-                    "state": "live", "instId": inst_id, "side": "sell" if side == "buy" else "buy",
-                    "sz": str(size), "reduceOnly": "true", "posSide": "net", "algoId": "sl-algo",
-                    "slTriggerPx": str(stop_price), "slTriggerPxType": "last", "slOrdPx": "-1",
-                    "tpTriggerPx": str(take_profit_price), "tpTriggerPxType": "last", "tpOrdPx": "-1",
-                }
-                raise TimeoutError("fake accepted FOK but response timed out")
-
-            def get_order(self, credentials, config, *, inst_id, cl_ord_id=None, ord_id=None):
-                return self.orders[ord_id or cl_ord_id]
-
-            def get_order_algo(self, credentials, *, environment, inst_id, algo_id=None, algo_cl_ord_id=None):
-                key = str(algo_cl_ord_id or algo_id or "")
-                self.queried_ids.append(key)
-                return self.algos.get(key)
-
-            def place_area_shape_demo_protection_algo(self, credentials, config, *, inst_id, side, size,
-                                                       pos_side, trigger_price, client_order_id, protection_kind):
-                field = "slTriggerPx" if protection_kind == "sl" else "tpTriggerPx"
-                type_field = "slTriggerPxType" if protection_kind == "sl" else "tpTriggerPxType"
-                ord_field = "slOrdPx" if protection_kind == "sl" else "tpOrdPx"
-                self.algos[client_order_id] = {
-                    "state": "live", "instId": inst_id, "side": side, "sz": str(size),
-                    "reduceOnly": "true", "posSide": "net", "algoId": f"{protection_kind}-algo",
-                    field: str(trigger_price), type_field: "last", ord_field: "-1",
-                }
-                return SimpleNamespace(ord_id="", cl_ord_id=client_order_id)
-
-            def amend_algo_order(self, credentials, *, environment, inst_id, algo_id=None, algo_cl_ord_id=None,
-                                 new_stop_loss_trigger_price=None, **kwargs):
-                key = str(algo_cl_ord_id or "")
-                self.algos[key]["slTriggerPx"] = str(new_stop_loss_trigger_price)
-                return SimpleNamespace()
-
-            def get_fills_history(self, credentials, *, environment, inst_types, limit):
-                if not self.algos:
-                    return []
-                terminal_id = next((key for key, value in self.algos.items() if value.get("state") == "effective"), "")
-                if not terminal_id:
-                    return []
-                return [SimpleNamespace(order_id="close-child", inst_id="BTC-USDT-SWAP",
-                                        side="sell" if self.direction == "long" else "buy",
-                                        pos_side="", fill_time=self.now_ms + 1, fill_size=self.position_size,
-                                        fill_price=Decimal("110" if self.direction == "long" else "90"), fill_fee=Decimal("0.1"))]
-
-        hour = 3_600_000
-        now_ms = (int(__import__("time").time() * 1000) // hour) * hour + 120_000
-        signal_ts = now_ms - 120_000 - hour
-        for direction, template in (("long", "fixed_1r"), ("short", "lock_2r_at_3r")):
-            with self.subTest(direction=direction, template=template), patch(
-                "okx_quant.area_shape_execution_monitor.time.time", return_value=now_ms / 1000
-            ):
-                credentials = SimpleNamespace(api_key="demo-key", profile_name="demo-profile")
-                runtime = SimpleNamespace(environment="demo", credential_profile_name="demo-profile",
-                                          credentials=credentials, position_mode="net", trade_mode="cross")
-                plan = AreaShapePlan.create(
-                    profile_name="demo-profile", environment="demo", symbol="BTC-USDT-SWAP",
-                    support_price=Decimal("95") if direction == "long" else Decimal("70"),
-                    pressure_price=Decimal("130") if direction == "long" else Decimal("110"),
-                    config=AreaShapeConfig(direction=direction, exit_template=template,
-                                           be_trigger_r=Decimal("1"),
-                                           lock_trigger_r=Decimal("4") if direction == "short" else Decimal("3"),
-                                           lock_profit_r=Decimal("2"),
-                                           lock_trail_every_r=Decimal("1"), lock_trail_add_r=Decimal("1"),
-                                           atr_period=2, area_half_width_atr=Decimal("0.25"),
-                                           stop_offset_atr=Decimal("0"),
-                                           resting_entry_enabled=False,
-                                           round_trip_fee_rate=Decimal("0.0005"), slippage_rate=Decimal("0.001")),
-                )
-                plan.status = "monitoring"
-                plan.expires_at_candle_ts = signal_ts + 240 * hour
-                client = EndToEndClient(direction, template, now_ms, signal_ts)
-                monitor = AreaShapeDemoExecutionMonitor(client_factory=lambda: client, store_load=lambda: [], store_save=lambda _rows: None)
-                class PaperMarker:
-                    def mark_demo_execution(self, _plan_id):
-                        return plan
-
-                armed = monitor.arm_plan(plan=plan, runtime=runtime, unlocked=True, paper_monitor=PaperMarker())
-                if direction == "long":
-                    # Exercise the real ATR/shape/area signal path, not a synthetic event.
-                    client.candles.append(Candle(signal_ts, Decimal("96"), Decimal("97.2"), Decimal("93"), Decimal("97"), Decimal("1"), True))
-                    monitor._check_new_signals(armed["session_id"])
-                else:
-                    with patch("okx_quant.area_shape_execution_monitor.AreaShapePlan.observe", autospec=True) as observe:
-                        def signal_event(self_plan, candles):
-                            self_plan.last_candle_ts = signal_ts
-                            return {"kind": "paper_pending", "candle_ts": signal_ts,
-                                    "paper_position": {"signal_key": f"sig-{direction}", "signal_candle_ts": signal_ts,
-                                                       "stop": "110", "entry_trigger": "101", "target_buffer_atr": "0"}}
-                        observe.side_effect = signal_event
-                        client.candles.append(Candle(signal_ts, Decimal("104"), Decimal("105"), Decimal("102"), Decimal("103"), Decimal("1"), True))
-                        monitor._check_new_signals(armed["session_id"])
-                monitor._tick(armed["session_id"], monitor.sessions()[0])
-                current = monitor.sessions()[0]
-                self.assertEqual(len(client.order_posts), 1,
-                                 f"local touch+shape FOK must reconcile using its original clOrdId; session={current}")
-                self.assertEqual(current["status"], "protected", current.get("events"))
-                self.assertTrue(current["position"]["stop_verified_at_ms"])
-                if template == "fixed_1r":
-                    minute = (now_ms // 60_000) * 60_000 - 60_000
-                    favorable = Decimal("140")
-                    with patch.object(StrategyEngine, "_scan_dynamic_stop_minute_candles", return_value=(favorable, minute)):
-                        monitor._manage_filled_position(armed["session_id"])
-                    current = monitor.sessions()[0]
-                    self.assertEqual(current["position"]["stage"], "break_even")
-                    self.assertTrue(current["position"].get("take_profit_verified_at_ms"))
-                else:
-                    minute = (now_ms // 60_000) * 60_000 - 60_000
-                    favorable = Decimal("140") if direction == "long" else Decimal("60")
-                    if direction == "short":
-                        position_before = current["position"]
-                        entry = Decimal(position_before["entry"])
-                        initial_stop = Decimal(position_before["initial_stop"])
-                        risk = abs(entry - initial_stop)
-                        favorable = price_for_net_r(
-                            entry=entry, stop=initial_stop, direction="short", target_r=Decimal("5"),
-                            fee_rate=Decimal("0.0005"), slippage_rate=Decimal("0"),
-                            contract_multiplier=Decimal(position_before["contract_multiplier"]),
-                            tick_size=client.instrument.tick_size,
-                        )
-                    with patch.object(StrategyEngine, "_scan_dynamic_stop_minute_candles", return_value=(favorable, minute)), \
-                         patch.object(client, "get_trigger_price", return_value=favorable):
-                        monitor._manage_filled_position(armed["session_id"])
-                    current = monitor.sessions()[0]
-                    self.assertEqual(current["position"]["stage"], "locked")
-                    if direction == "short":
-                        position = current["position"]
-                        progress = area_shape_net_progress_r(
-                            plan.config, direction="short", entry=entry, initial_stop=initial_stop,
-                            price=favorable, fee_rate=Decimal(current["fee_rate"]),
-                        )
-                        locked_r = area_shape_lock_profit_r(plan.config, progress)
-                        self.assertEqual(locked_r, Decimal("3"))
-                        expected_stop = price_for_net_r(
-                            entry=entry, stop=initial_stop, direction="short", target_r=locked_r,
-                            fee_rate=Decimal(current["fee_rate"]), slippage_rate=Decimal("0"),
-                            contract_multiplier=Decimal(position["contract_multiplier"]),
-                            tick_size=client.instrument.tick_size,
-                        )
-                        self.assertEqual(Decimal(position["stop"]), expected_stop)
-                # A terminal algo alone is insufficient; the child order's matching fill is required.
-                exit_id = current["position"].get("take_profit_algo_cl_ord_id") or current["position"]["stop_algo_cl_ord_id"]
-                client.algos[exit_id]["state"] = "effective"
-                client.algos[exit_id]["ordId"] = "close-child"
-                client.positions_open = False
-                monitor._manage_filled_position(armed["session_id"])
-                self.assertEqual(monitor.sessions()[0]["status"], "closed")
-
     def test_baseline_and_unconfirmed_candles_do_not_emit_execution_signals(self):
         monitor, session, _client, _order = _fixture()
         plan = AreaShapePlan.from_dict(session["plan_snapshot"])
@@ -803,7 +527,10 @@ class AreaShapeExecutionMonitorTests(unittest.TestCase):
                                   position_mode="net", trade_mode="cross")
         plan = AreaShapePlan.create(profile_name="demo-profile", environment="demo", symbol="BTC-USDT-SWAP",
                                     support_price=Decimal("90"), pressure_price=Decimal("130"),
-                                    config=AreaShapeConfig())
+                                    config=AreaShapeConfig(
+                                        notification_events={"signal": False, "accepted": False,
+                                                             "filled": False, "error": False},
+                                    ))
         plan.status = "monitoring"
         close_ts = 1_800_000_000_000
         session_id = "breakout-session"

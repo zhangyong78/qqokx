@@ -2,7 +2,7 @@
   "bundle_version": 1,
   "bundle_name": "小雨XZZB",
   "created_at": "2026-12-20T07:30:39Z",
-  "source_report": "XZZB B 周线过滤七品种参数包；每个品种采用已设置的默认交易周期和ATR参数。",
+  "source_report": "小雨XZZB ATR三倍止损回测：2025-01-01至2026-12-19；按各品种原默认周期比较ATR10/15/20。",
   "auto_start_on_import": false,
   "profiles": [
     {
@@ -30,7 +30,7 @@
         "bar": "1D",
         "ema_period": 50,
         "atr_period": 10,
-        "atr_stop_multiplier": "0",
+        "atr_stop_multiplier": "3",
         "atr_take_multiplier": "0",
         "order_size": "0",
         "trade_mode": "cross",
@@ -159,7 +159,7 @@
         "XZZB B",
         "best-parameter"
       ],
-      "notes": "XZZB B 周线过滤；ATR仅用于定仓，参考风险金100U；无独立止盈止损；导入后默认模拟环境，不自动启动。",
+      "notes": "XZZB B 周线过滤；开仓时固定3倍ATR止损；ATR用于仓位计算；参考风险金100U；无独立止盈；导入后默认模拟环境，不自动启动。",
       "created_at": "2026-12-20T07:30:39Z",
       "source_report": "XZZB B 七品种默认参数"
     },
@@ -188,7 +188,7 @@
         "bar": "1D",
         "ema_period": 50,
         "atr_period": 10,
-        "atr_stop_multiplier": "0",
+        "atr_stop_multiplier": "3",
         "atr_take_multiplier": "0",
         "order_size": "0",
         "trade_mode": "cross",
@@ -317,7 +317,7 @@
         "XZZB B",
         "best-parameter"
       ],
-      "notes": "XZZB B 周线过滤；ATR仅用于定仓，参考风险金100U；无独立止盈止损；导入后默认模拟环境，不自动启动。",
+      "notes": "XZZB B 周线过滤；开仓时固定3倍ATR止损；ATR用于仓位计算；参考风险金100U；无独立止盈；导入后默认模拟环境，不自动启动。",
       "created_at": "2026-12-20T07:30:39Z",
       "source_report": "XZZB B 七品种默认参数"
     },
@@ -346,7 +346,7 @@
         "bar": "1D",
         "ema_period": 50,
         "atr_period": 10,
-        "atr_stop_multiplier": "0",
+        "atr_stop_multiplier": "3",
         "atr_take_multiplier": "0",
         "order_size": "0",
         "trade_mode": "cross",
@@ -475,13 +475,13 @@
         "XZZB B",
         "best-parameter"
       ],
-      "notes": "XZZB B 周线过滤；ATR仅用于定仓，参考风险金100U；无独立止盈止损；导入后默认模拟环境，不自动启动。",
+      "notes": "XZZB B 周线过滤；开仓时固定3倍ATR止损；ATR用于仓位计算；参考风险金100U；无独立止盈；导入后默认模拟环境，不自动启动。",
       "created_at": "2026-12-20T07:30:39Z",
       "source_report": "XZZB B 七品种默认参数"
     },
     {
       "profile_id": "xiaoyu_xzzb_doge",
-      "profile_name": "小雨XZZB | DOGE | 4H ATR14",
+      "profile_name": "小雨XZZB | DOGE | 4H ATR20",
       "strategy_id": "xzzb_weekly_b",
       "symbol": "DOGE-USDT-SWAP",
       "api_name": "",
@@ -503,8 +503,8 @@
         "inst_id": "DOGE-USDT-SWAP",
         "bar": "4H",
         "ema_period": 50,
-        "atr_period": 14,
-        "atr_stop_multiplier": "0",
+        "atr_period": 20,
+        "atr_stop_multiplier": "3",
         "atr_take_multiplier": "0",
         "order_size": "0",
         "trade_mode": "cross",
@@ -633,7 +633,7 @@
         "XZZB B",
         "best-parameter"
       ],
-      "notes": "XZZB B 周线过滤；ATR仅用于定仓，参考风险金100U；无独立止盈止损；导入后默认模拟环境，不自动启动。",
+      "notes": "XZZB B 周线过滤；开仓时固定3倍ATR止损；ATR用于仓位计算；参考风险金100U；无独立止盈；导入后默认模拟环境，不自动启动。",
       "created_at": "2026-12-20T07:30:39Z",
       "source_report": "XZZB B 七品种默认参数"
     },
@@ -662,7 +662,7 @@
         "bar": "1D",
         "ema_period": 50,
         "atr_period": 10,
-        "atr_stop_multiplier": "0",
+        "atr_stop_multiplier": "3",
         "atr_take_multiplier": "0",
         "order_size": "0",
         "trade_mode": "cross",
@@ -791,13 +791,13 @@
         "XZZB B",
         "best-parameter"
       ],
-      "notes": "XZZB B 周线过滤；ATR仅用于定仓，参考风险金100U；无独立止盈止损；导入后默认模拟环境，不自动启动。",
+      "notes": "XZZB B 周线过滤；开仓时固定3倍ATR止损；ATR用于仓位计算；参考风险金100U；无独立止盈；导入后默认模拟环境，不自动启动。",
       "created_at": "2026-12-20T07:30:39Z",
       "source_report": "XZZB B 七品种默认参数"
     },
     {
       "profile_id": "xiaoyu_xzzb_xau",
-      "profile_name": "小雨XZZB | XAU | 4H ATR20",
+      "profile_name": "小雨XZZB | XAU | 4H ATR15",
       "strategy_id": "xzzb_weekly_b",
       "symbol": "XAU-USDT-SWAP",
       "api_name": "",
@@ -819,8 +819,8 @@
         "inst_id": "XAU-USDT-SWAP",
         "bar": "4H",
         "ema_period": 50,
-        "atr_period": 20,
-        "atr_stop_multiplier": "0",
+        "atr_period": 15,
+        "atr_stop_multiplier": "3",
         "atr_take_multiplier": "0",
         "order_size": "0",
         "trade_mode": "cross",
@@ -949,13 +949,13 @@
         "XZZB B",
         "best-parameter"
       ],
-      "notes": "XZZB B 周线过滤；ATR仅用于定仓，参考风险金100U；无独立止盈止损；导入后默认模拟环境，不自动启动。",
+      "notes": "XZZB B 周线过滤；开仓时固定3倍ATR止损；ATR用于仓位计算；参考风险金100U；无独立止盈；导入后默认模拟环境，不自动启动。",
       "created_at": "2026-12-20T07:30:39Z",
       "source_report": "XZZB B 七品种默认参数"
     },
     {
       "profile_id": "xiaoyu_xzzb_nvda",
-      "profile_name": "小雨XZZB | NVDA | 1D ATR14",
+      "profile_name": "小雨XZZB | NVDA | 1D ATR15",
       "strategy_id": "xzzb_weekly_b",
       "symbol": "NVDA-USDT-SWAP",
       "api_name": "",
@@ -977,8 +977,8 @@
         "inst_id": "NVDA-USDT-SWAP",
         "bar": "1D",
         "ema_period": 50,
-        "atr_period": 14,
-        "atr_stop_multiplier": "0",
+        "atr_period": 15,
+        "atr_stop_multiplier": "3",
         "atr_take_multiplier": "0",
         "order_size": "0",
         "trade_mode": "cross",
@@ -1107,7 +1107,7 @@
         "XZZB B",
         "best-parameter"
       ],
-      "notes": "XZZB B 周线过滤；ATR仅用于定仓，参考风险金100U；无独立止盈止损；导入后默认模拟环境，不自动启动。",
+      "notes": "XZZB B 周线过滤；开仓时固定3倍ATR止损；ATR用于仓位计算；参考风险金100U；无独立止盈；导入后默认模拟环境，不自动启动。",
       "created_at": "2026-12-20T07:30:39Z",
       "source_report": "XZZB B 七品种默认参数"
     }

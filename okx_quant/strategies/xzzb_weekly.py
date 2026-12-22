@@ -11,7 +11,7 @@ from okx_quant.models import Candle
 
 PRESETS = {
     "BTC": ("1D", 10), "ETH": ("1D", 10), "SOL": ("1D", 10),
-    "DOGE": ("4H", 14), "BNB": ("1D", 10), "XAU": ("4H", 20), "NVDA": ("1D", 14),
+    "DOGE": ("4H", 20), "BNB": ("1D", 10), "XAU": ("4H", 15), "NVDA": ("1D", 15),
 }
 FEE = Decimal("0.00036")
 WEEK = bar_step_ms("1W")
@@ -84,8 +84,8 @@ def aligned_targets(weekly: list[Candle], rows: list[Candle], bar: str) -> list[
 def replay(weekly: list[Candle], rows: list[Candle], bar: str, period: int,
            risk: Decimal, start: int, until: int):
     """Return closed trades, current paper position, last pending signal and mark."""
-    if bar not in ("1D", "4H") or period not in (10, 14, 20):
-        raise ValueError("周期仅支持 4H/1D，ATR 仅支持 10/14/20")
+    if bar not in ("1D", "4H") or period not in (10, 14, 15, 20):
+        raise ValueError("周期仅支持 4H/1D，ATR 仅支持 10/14/15/20")
     if not risk.is_finite() or risk <= 0 or start >= until:
         raise ValueError("风险基准必须为正，起点须早于终点")
     step = bar_step_ms(bar)

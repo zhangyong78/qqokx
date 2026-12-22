@@ -136,8 +136,8 @@ ALL_STRATEGY_DEFINITIONS: tuple[StrategyDefinition, ...] = (
     StrategyDefinition(
         strategy_id=STRATEGY_SAR_EF_ID,
         name="SAR 趋势反手 E/F",
-        summary="SAR 翻转退出，EMA50 或大周期 SAR 过滤开仓。",
-        rule_description="已收盘 SAR 翻转时退出，过滤通过后下一根开盘反手。ATR 用于参考定仓。",
+        summary="SAR 翻转退出；开仓时固定3倍ATR止损。",
+        rule_description="按开仓成交价和开仓时ATR固定3倍ATR止损；止损后只有新的反向SAR翻转信号才重新开仓。EMA50或大周期SAR过滤开仓。",
         parameter_hint="E 使用 EMA50，F 使用高周期 SAR。ATR 支持 10、15、20。",
         default_signal_label="双向",
         allowed_signal_labels=("双向",),

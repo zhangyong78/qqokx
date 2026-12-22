@@ -10681,6 +10681,7 @@ class StrategyStopCleanupTest(TestCase):
             _refresh_selected_session_details=MagicMock(),
             _refresh_strategy_book_window=MagicMock(),
             _refresh_status=MagicMock(),
+            _retry_pending_strategy_recovery=MagicMock(),
             root=SimpleNamespace(after=MagicMock()),
         )
 

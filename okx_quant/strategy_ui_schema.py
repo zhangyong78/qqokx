@@ -936,9 +936,11 @@ STRATEGY_UI_SCHEMAS[STRATEGY_XZZB_BTC_4H_BACKTEST_ID] = replace(
 )
 STRATEGY_UI_SCHEMAS[STRATEGY_XZZB_WEEKLY_B_ID] = replace(
     _TRIPLE_EMA_BASE_SCHEMA, strategy_id=STRATEGY_XZZB_WEEKLY_B_ID,
-    parameter_defaults={scope: {**values, "signal_mode": "both", "bar": "1D", "atr_period": 10}
+    parameter_defaults={scope: {"signal_mode": "both", "bar": "1D", "atr_period": 10,
+                                "atr_stop_multiplier": "3", "take_profit_mode": "fixed"}
                         for scope, values in _TRIPLE_EMA_BASE_SCHEMA.parameter_defaults.items()},
-    extra_defaults={scope: {**values, "risk_amount": "100", "sizing_mode": "fixed_risk"}
+    extra_defaults={scope: {"risk_amount": "100", "sizing_mode": "fixed_risk",
+                            "atr_stop_multiplier": "3", "take_profit_mode": "fixed"}
                     for scope, values in _TRIPLE_EMA_BASE_SCHEMA.extra_defaults.items()},
     force_follow_signal=True, force_local_trade=True, supports_dynamic_take_profit=False,
 )

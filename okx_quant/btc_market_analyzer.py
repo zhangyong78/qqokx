@@ -445,6 +445,7 @@ def load_btc_market_email_notifier() -> EmailNotifier | None:
         smtp_password=str(snapshot.get("smtp_password", "")),
         sender_email=str(snapshot.get("sender_email", "")),
         recipient_emails=recipients,
+        sender_label=str(snapshot.get("sender_label", "")),
         use_ssl=bool(snapshot.get("use_ssl", True)),
         notify_trade_fills=bool(snapshot.get("notify_trade_fills", True)),
         notify_signals=bool(snapshot.get("notify_signals", True)),

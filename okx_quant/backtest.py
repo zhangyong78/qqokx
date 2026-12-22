@@ -114,6 +114,7 @@ EXIT_REASON_LABELS = {
     "slope_turn_positive": "斜率转正平仓",
     "trend_ema_close_exit": "跌破趋势EMA收盘平仓",
     "ema15_close_exit": "EMA15收破离场",
+    "atr_3x_stop": "开仓时3倍ATR止损",
 }
 
 
@@ -1814,7 +1815,7 @@ def format_backtest_report(result: BacktestResult) -> str:
     )
     if result.open_position is not None:
         open_position = result.open_position
-        xzzb_sizing_only = result.strategy_id == STRATEGY_XZZB_WEEKLY_B_ID
+        xzzb_atr_stop = result.strategy_id == STRATEGY_XZZB_WEEKLY_B_ID
         lines.extend(
             [
                 "期末未平仓：",
@@ -1823,10 +1824,10 @@ def format_backtest_report(result: BacktestResult) -> str:
                 f"当前时间：{_format_backtest_timestamp(open_position.current_ts)}",
                 f"开仓价格：{format_decimal_fixed(open_position.entry_price, 4)}",
                 f"当前价格：{format_decimal_fixed(open_position.current_price, 4)}",
-                "初始止损：未设置（ATR仅用于定仓）" if xzzb_sizing_only else f"初始止损：{format_decimal_fixed(open_position.initial_stop_loss, 4)}",
-                "当前止损：未设置" if xzzb_sizing_only else f"当前止损：{format_decimal_fixed(open_position.stop_loss, 4)}",
-                "初始止盈：未启用" if xzzb_sizing_only else f"初始止盈：{format_decimal_fixed(open_position.initial_take_profit, 4)}",
-                "当前止盈：未启用" if xzzb_sizing_only else f"当前止盈：{format_decimal_fixed(open_position.take_profit, 4)}",
+                f"初始止损：ATR{result.atr_period}×3 {format_decimal_fixed(open_position.initial_stop_loss, 4)}" if xzzb_atr_stop else f"初始止损：{format_decimal_fixed(open_position.initial_stop_loss, 4)}",
+                f"当前止损：ATR{result.atr_period}×3 {format_decimal_fixed(open_position.stop_loss, 4)}" if xzzb_atr_stop else f"当前止损：{format_decimal_fixed(open_position.stop_loss, 4)}",
+                "初始止盈：未启用" if xzzb_atr_stop else f"初始止盈：{format_decimal_fixed(open_position.initial_take_profit, 4)}",
+                "当前止盈：未启用" if xzzb_atr_stop else f"当前止盈：{format_decimal_fixed(open_position.take_profit, 4)}",
                 f"开仓数量：{format_decimal_fixed(open_position.size, 4)}",
                 f"浮动盈亏：{format_decimal_fixed(open_position.pnl, 4)}",
                 f"R倍数：{format_decimal_fixed(open_position.r_multiple, 4)}",
@@ -1950,6 +1951,10 @@ def _load_backtest_candles(
                 )
             candles, selected_count = _finalize_loaded_candles(raw_candles, used_range_fetcher=used_range_fetcher)
             if candle_limit <= 0 or selected_count >= candle_limit or all(candle.confirmed for candle in raw_candles):
+                return candles
+            if request_limit is not None and len(raw_candles) < request_limit:
+                # The local cache is exhausted. An unconfirmed tail cannot be
+                # replaced by older local bars once every cached row was read.
                 return candles
             request_limit = max(int(request_limit or 0) + (candle_limit - selected_count), candle_limit + 1)
 
@@ -3308,37 +3313,65 @@ def _run_sar_ef_backtest(
         ranges.append(value)
     trades: list[BacktestTrade] = []
     position = None
-    for index, side, quantity in events:
-        if index + 1 >= len(candles):
-            break
-        candle = candles[index + 1]
-        if position is not None:
-            price = _apply_slippage_price(candle.open, signal=position.signal,
+    event_at = {index + 1: (side, quantity, index) for index, side, quantity in events if index + 1 < len(candles)}
+    first_index = min(event_at, default=len(candles))
+    multiplier = _backtest_price_delta_multiplier(instrument)
+    for candle_index in range(first_index, len(candles)):
+        candle = candles[candle_index]
+        event = event_at.get(candle_index)
+        if event is not None:
+            side, quantity, signal_index = event
+            if position is not None:
+                price = _apply_slippage_price(candle.open, signal=position.signal,
+                    tick_size=instrument.tick_size, slippage_rate=config.resolved_backtest_exit_slippage_rate(),
+                    is_entry=False)
+                trades.append(_build_closed_trade(position, candle, candle_index,
+                    exit_price_raw=candle.open, exit_price=price, exit_reason="sar_flip",
+                    exit_fee_rate=taker_fee_rate, exit_fee_type="taker"))
+                position = None
+            if quantity and ranges[signal_index] is not None:
+                signal = "long" if side > 0 else "short"
+                sizing_stop = candle.open - side * ranges[signal_index]
+                try:
+                    size = determine_order_size(instrument=instrument, config=config,
+                        entry_price=candle.open, stop_loss=sizing_stop, risk_price_compatible=True)
+                except RuntimeError:
+                    size = Decimal("0")
+                if size > 0:
+                    entry_price = _apply_slippage_price(
+                        candle.open, signal="long" if side > 0 else "short",
+                        tick_size=instrument.tick_size,
+                        slippage_rate=config.resolved_backtest_entry_slippage_rate(), is_entry=True,
+                    )
+                    stop = sar_ef.atr_stop_price(entry_price, ranges[signal_index], side)
+                    position = _create_open_position(instrument=instrument, signal=signal,
+                        entry_index=candle_index, entry_ts=candle.ts, entry_price_raw=candle.open,
+                        stop_loss=stop, take_profit=candle.open, atr_value=ranges[signal_index], size=size,
+                        entry_fee_rate=taker_fee_rate, exit_fee_rate=taker_fee_rate, entry_fee_type="taker",
+                        entry_slippage_rate=config.resolved_backtest_entry_slippage_rate(),
+                        exit_slippage_rate=config.resolved_backtest_exit_slippage_rate(),
+                        funding_rate=config.backtest_funding_rate, entry_sequence=len(trades) + 1,
+                        take_profit_enabled=False, dynamic_take_profit_enabled=False,
+                        filled_entry_price=entry_price,
+                        metadata={"price_delta_multiplier": str(multiplier), "size_unit": "contracts" if multiplier != 1 else "units"})
+        if position is None:
+            continue
+        # The stop is fixed at entry price +/- 3 times the signal-time ATR.
+        # After it closes, only a later SAR event can open another position.
+        direction = 1 if position.signal == "long" else -1
+        stop = position.initial_stop_loss
+        crossed = sar_ef.atr_stop_touched(
+            stop, direction, high=candle.high, low=candle.low,
+        )
+        if crossed:
+            raw_exit = stop
+            price = _apply_slippage_price(raw_exit, signal=position.signal,
                 tick_size=instrument.tick_size, slippage_rate=config.resolved_backtest_exit_slippage_rate(),
                 is_entry=False)
-            trades.append(_build_closed_trade(position, candle, index + 1,
-                exit_price_raw=candle.open, exit_price=price, exit_reason="sar_flip",
+            trades.append(_build_closed_trade(position, candle, candle_index,
+                exit_price_raw=raw_exit, exit_price=price, exit_reason="atr_3x_stop",
                 exit_fee_rate=taker_fee_rate, exit_fee_type="taker"))
             position = None
-        if not quantity or ranges[index] is None:
-            continue
-        signal = "long" if side > 0 else "short"
-        stop = candle.open - side * ranges[index]
-        try:
-            size = determine_order_size(instrument=instrument, config=config,
-                entry_price=candle.open, stop_loss=stop, risk_price_compatible=True)
-        except RuntimeError:
-            continue
-        multiplier = _backtest_price_delta_multiplier(instrument)
-        position = _create_open_position(instrument=instrument, signal=signal,
-            entry_index=index + 1, entry_ts=candle.ts, entry_price_raw=candle.open,
-            stop_loss=stop, take_profit=candle.open, atr_value=ranges[index], size=size,
-            entry_fee_rate=taker_fee_rate, exit_fee_rate=taker_fee_rate, entry_fee_type="taker",
-            entry_slippage_rate=config.resolved_backtest_entry_slippage_rate(),
-            exit_slippage_rate=config.resolved_backtest_exit_slippage_rate(),
-            funding_rate=config.backtest_funding_rate, entry_sequence=len(trades) + 1,
-            take_profit_enabled=False, dynamic_take_profit_enabled=False,
-            metadata={"price_delta_multiplier": str(multiplier), "size_unit": "contracts" if multiplier != 1 else "units"})
     return trades, _build_terminal_open_position(position, candles)
 
 
@@ -4408,14 +4441,38 @@ def _build_adaptive_rail_backtest_stats(
 def _run_xzzb_weekly_backtest(
     candles: list[Candle], weekly: list[Candle], instrument: Instrument, config: StrategyConfig,
     *, taker_fee_rate: Decimal, start_ts: int | None = None, end_ts: int | None = None,
+    entry_slope_ema_period: int | None = None,
+    entry_slope_threshold: Decimal = Decimal("0"),
+    entry_slope_lookback: int = 5,
+    entry_ema_side_period: int | None = None,
+    entry_regime_metric: str | None = None,
+    entry_regime_threshold: Decimal = Decimal("0"),
+    entry_regime_candles: list[Candle] | None = None,
+    entry_regime_bar: str | None = None,
+    entry_filter_stats: dict[str, int] | None = None,
 ) -> tuple[list[BacktestTrade], BacktestOpenPosition | None]:
+    from bisect import bisect_right
     from okx_quant.candle_continuity import bar_step_ms
     from okx_quant.strategies.xzzb_weekly import aligned_targets, confirmed, WEEK
 
-    if config.bar not in ("4H", "1D") or config.atr_period not in (10, 14, 20):
-        raise ValueError("XZZB B 仅支持 4H/1D 与 ATR10/14/20")
+    if config.bar not in ("4H", "1D") or config.atr_period not in (10, 14, 15, 20):
+        raise ValueError("XZZB B 仅支持 4H/1D 与 ATR10/14/15/20")
     if not config.risk_amount or config.risk_amount <= 0:
         raise ValueError("XZZB B 参考风险金必须大于零")
+    if entry_slope_ema_period is not None and entry_slope_ema_period not in (20, 30):
+        raise ValueError("XZZB B 入场斜率EMA仅支持20或30")
+    if entry_slope_threshold < 0 or entry_slope_lookback < 1:
+        raise ValueError("XZZB B 入场斜率阈值/回看周期无效")
+    if entry_ema_side_period is not None and entry_ema_side_period != 20:
+        raise ValueError("XZZB B 入场方向确认仅支持EMA20")
+    if entry_regime_metric not in (None, "adx14", "er10"):
+        raise ValueError("XZZB B 震荡过滤指标仅支持ADX14或ER10")
+    if entry_regime_threshold < 0:
+        raise ValueError("XZZB B 震荡过滤阈值不能为负数")
+    if entry_regime_metric is not None and entry_regime_bar not in ("4H", "1D"):
+        raise ValueError("XZZB B 震荡过滤周期必须明确为4H或1D")
+    if entry_filter_stats is not None:
+        entry_filter_stats["blocked_entry_signals"] = 0
     if not candles:
         raise ValueError("缺少交易周期 K 线")
     base_ccy = config.inst_id.split("-")[0].upper()
@@ -4435,9 +4492,77 @@ def _run_xzzb_weekly_backtest(
     weeks = confirmed(weekly, WEEK, end)
     targets = aligned_targets(weeks, rows, config.bar)
     volatility = atr(rows, config.atr_period)
+    slope_ema_values = (
+        ema([row.close for row in rows], entry_slope_ema_period)
+        if entry_slope_ema_period is not None else None
+    )
+    side_ema_values = (
+        ema([row.close for row in rows], entry_ema_side_period)
+        if entry_ema_side_period is not None else None
+    )
+    regime_rows = []
+    regime_closes_at = []
+    regime_values = []
+    if entry_regime_metric is not None:
+        regime_source = entry_regime_candles if entry_regime_candles is not None else candles
+        regime_step = bar_step_ms(entry_regime_bar)
+        regime_rows = confirmed(regime_source, regime_step, end)
+        regime_closes_at = [row.ts + regime_step for row in regime_rows]
+        if entry_regime_metric == "er10":
+            closes = [row.close for row in regime_rows]
+            regime_values = [None] * len(closes)
+            for index in range(10, len(closes)):
+                path = sum((abs(closes[j] - closes[j - 1]) for j in range(index - 9, index + 1)), Decimal("0"))
+                if path > 0:
+                    regime_values[index] = abs(closes[index] - closes[index - 10]) / path
+        else:
+            true_ranges = []
+            positive_dm = []
+            negative_dm = []
+            for index, row in enumerate(regime_rows):
+                if index == 0:
+                    true_ranges.append(row.high - row.low)
+                    positive_dm.append(Decimal("0"))
+                    negative_dm.append(Decimal("0"))
+                    continue
+                previous = regime_rows[index - 1]
+                up_move = row.high - previous.high
+                down_move = previous.low - row.low
+                true_ranges.append(max(row.high - row.low, abs(row.high - previous.close), abs(row.low - previous.close)))
+                positive_dm.append(up_move if up_move > down_move and up_move > 0 else Decimal("0"))
+                negative_dm.append(down_move if down_move > up_move and down_move > 0 else Decimal("0"))
+            regime_values = [None] * len(regime_rows)
+            if len(regime_rows) >= 28:
+                smooth_tr = sum(true_ranges[1:15], Decimal("0"))
+                smooth_plus = sum(positive_dm[1:15], Decimal("0"))
+                smooth_minus = sum(negative_dm[1:15], Decimal("0"))
+                dx_values: list[Decimal | None] = [None] * len(regime_rows)
+                for index in range(14, len(regime_rows)):
+                    if index > 14:
+                        smooth_tr = smooth_tr - (smooth_tr / Decimal(14)) + true_ranges[index]
+                        smooth_plus = smooth_plus - (smooth_plus / Decimal(14)) + positive_dm[index]
+                        smooth_minus = smooth_minus - (smooth_minus / Decimal(14)) + negative_dm[index]
+                    if smooth_tr <= 0:
+                        continue
+                    plus_di = Decimal(100) * smooth_plus / smooth_tr
+                    minus_di = Decimal(100) * smooth_minus / smooth_tr
+                    di_sum = plus_di + minus_di
+                    if di_sum > 0:
+                        dx_values[index] = Decimal(100) * abs(plus_di - minus_di) / di_sum
+                initial_dx = [value for value in dx_values[14:28] if value is not None]
+                if len(initial_dx) == 14:
+                    previous_adx = sum(initial_dx, Decimal("0")) / Decimal(14)
+                    regime_values[27] = previous_adx
+                    for index in range(28, len(regime_rows)):
+                        current_dx = dx_values[index]
+                        if current_dx is None:
+                            continue
+                        previous_adx = (previous_adx * Decimal(13) + current_dx) / Decimal(14)
+                        regime_values[index] = previous_adx
     trades = []
     position = None
     sequence = 0
+    blocked_stop_side = None
     first_trade_ts = start_ts
     if first_trade_ts is None:
         first_trade_index = max(config.atr_period, 1)
@@ -4446,6 +4571,67 @@ def _run_xzzb_weekly_backtest(
         first_trade_index = max(first_trade_index, config.atr_period)
     multiplier = _backtest_price_delta_multiplier(instrument)
     lot_size = instrument.lot_size if instrument.lot_size > 0 else Decimal("1")
+
+    def slope_allows_entry(index: int, side: str) -> bool:
+        if slope_ema_values is None:
+            return True
+        signal_index = index - 1
+        previous_index = signal_index - entry_slope_lookback
+        if previous_index < 0:
+            return False
+        current = slope_ema_values[signal_index]
+        previous = slope_ema_values[previous_index]
+        if current is None or previous is None or previous == 0:
+            return False
+        change = (current - previous) / previous
+        return change >= entry_slope_threshold if side == "long" else change <= -entry_slope_threshold
+
+    def ema_side_allows_entry(index: int, side: str) -> bool:
+        if side_ema_values is None:
+            return True
+        signal_index = index - 1
+        current_ema = side_ema_values[signal_index]
+        if current_ema is None:
+            return False
+        signal_close = rows[signal_index].close
+        return signal_close > current_ema if side == "long" else signal_close < current_ema
+
+    def regime_allows_entry(index: int) -> bool:
+        if entry_regime_metric is None:
+            return True
+        signal_index = index - 1
+        signal_close_at = rows[signal_index].ts + bar_step_ms(config.bar)
+        regime_index = bisect_right(regime_closes_at, signal_close_at) - 1
+        if regime_index < 0:
+            return False
+        value = regime_values[regime_index]
+        return value is not None and value >= entry_regime_threshold
+
+    def close_at_stop(open_position, candle, candle_index):
+        stop_price = open_position.stop_loss
+        if open_position.signal == "long":
+            if candle.open <= stop_price:
+                exit_raw = candle.open
+            elif candle.low <= stop_price:
+                exit_raw = stop_price
+            else:
+                return None
+        else:
+            if candle.open >= stop_price:
+                exit_raw = candle.open
+            elif candle.high >= stop_price:
+                exit_raw = stop_price
+            else:
+                return None
+        exit_price = _apply_slippage_price(
+            exit_raw, signal=open_position.signal, tick_size=instrument.tick_size,
+            slippage_rate=config.resolved_backtest_exit_slippage_rate(), is_entry=False,
+        )
+        return _build_closed_trade(
+            open_position, candle, candle_index, exit_price_raw=exit_raw, exit_price=exit_price,
+            exit_reason="atr_3x_stop", exit_fee_rate=taker_fee_rate, exit_fee_type="taker",
+        )
+
     for i in range(first_trade_index, len(rows)):
         target = targets[i - 1]
         if target is None:
@@ -4458,21 +4644,44 @@ def _run_xzzb_weekly_backtest(
                 exit_fee_type="taker",
             ))
             position = None
+        if position is not None:
+            stopped = close_at_stop(position, candle, i)
+            if stopped is not None:
+                trades.append(stopped)
+                blocked_stop_side = position.signal
+                position = None
+        if blocked_stop_side:
+            if side == blocked_stop_side:
+                side = None
+            elif side is not None:
+                blocked_stop_side = None
         if side is None or position is not None:
+            continue
+        if not slope_allows_entry(i, side) or not ema_side_allows_entry(i, side) or not regime_allows_entry(i):
+            if entry_filter_stats is not None:
+                entry_filter_stats["blocked_entry_signals"] += 1
             continue
         distance = volatility[i - 1]
         if distance is None or distance <= 0:
             continue
-        # ATR is a sizing reference only. The synthetic distance is never tested as a stop.
         size = snap_to_increment(config.risk_amount / (distance * multiplier), lot_size, "down")
         if size < instrument.min_size:
             raise ValueError("XZZB B 风险金/ATR 计算数量低于合约最小下单量")
         entry = candle.open
-        synthetic_stop = entry - distance if side == "long" else entry + distance
+        filled_entry = _apply_slippage_price(
+            entry, signal=side, tick_size=instrument.tick_size,
+            slippage_rate=config.resolved_backtest_entry_slippage_rate(), is_entry=True,
+        )
+        stop_distance = distance * Decimal("3")
+        raw_stop = filled_entry - stop_distance if side == "long" else filled_entry + stop_distance
+        atr_stop = snap_to_increment(
+            raw_stop, instrument.tick_size, "down" if side == "long" else "up",
+        )
         sequence += 1
         position = _create_open_position(
             instrument=instrument, signal=side, entry_index=i, entry_ts=candle.ts,
-            entry_price_raw=entry, stop_loss=synthetic_stop, take_profit=entry, atr_value=distance, size=size,
+            entry_price_raw=entry, filled_entry_price=filled_entry, stop_loss=atr_stop,
+            take_profit=entry, atr_value=distance, size=size,
             entry_fee_rate=taker_fee_rate, exit_fee_rate=taker_fee_rate, entry_fee_type="taker",
             entry_slippage_rate=config.resolved_backtest_entry_slippage_rate(),
             exit_slippage_rate=config.resolved_backtest_exit_slippage_rate(),
@@ -4480,11 +4689,24 @@ def _run_xzzb_weekly_backtest(
             take_profit_enabled=False, dynamic_take_profit_enabled=False,
             metadata={
                 "xzzb_weekly_b": True,
-                "atr_is_sizing_only": True,
+                "atr_stop_multiplier": "3",
+                "atr_stop_distance": str(stop_distance),
+                "entry_slope_ema_period": entry_slope_ema_period,
+                "entry_slope_threshold": str(entry_slope_threshold),
+                "entry_slope_lookback": entry_slope_lookback,
+                "entry_ema_side_period": entry_ema_side_period,
+                "entry_regime_metric": entry_regime_metric,
+                "entry_regime_threshold": str(entry_regime_threshold),
+                "entry_regime_bar": entry_regime_bar,
                 "price_delta_multiplier": str(multiplier),
                 "size_unit": "contracts" if instrument.inst_type in {"SWAP", "FUTURES"} else "units",
             },
         )
+        stopped = close_at_stop(position, candle, i)
+        if stopped is not None:
+            trades.append(stopped)
+            blocked_stop_side = position.signal
+            position = None
     return trades, _build_terminal_open_position(position, rows)
 
 

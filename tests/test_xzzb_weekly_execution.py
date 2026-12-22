@@ -19,6 +19,7 @@ class FakeClient:
         self.calls = []
         self.statuses = {}
         self.position = None
+        self.stop_orders = {}
 
     def get_account_config(self, *args, **kwargs):
         return SimpleNamespace(position_mode="net_mode", raw={"uid": "mock-account"})
@@ -32,7 +33,35 @@ class FakeClient:
 
     def _fetch_algo_orders(self, *args, complete_types=None, **kwargs):
         complete_types.update({"conditional", "oco", "trigger", "move_order_stop"})
-        return []
+        return [
+            SimpleNamespace(
+                inst_id="BTC-USDT-SWAP", algo_client_order_id=algo_id, client_order_id=None,
+            )
+            for algo_id, raw in self.stop_orders.items()
+            if raw.get("state") == "live"
+        ]
+
+    def get_order_algo(self, credentials, *, environment, inst_id, algo_cl_ord_id):
+        return self.stop_orders.get(algo_cl_ord_id)
+
+    def place_stop_loss_algo_order(
+        self, credentials, config, *, inst_id, side, size, pos_side,
+        stop_loss_trigger_price, algo_cl_ord_id,
+    ):
+        self.stop_orders[algo_cl_ord_id] = {
+            "instId": inst_id,
+            "algoClOrdId": algo_cl_ord_id,
+            "state": "live",
+            "side": side,
+            "sz": str(size),
+            "slTriggerPx": str(stop_loss_trigger_price),
+            "slTriggerPxType": "mark",
+            "ordType": "conditional",
+            "slOrdPx": "-1",
+            "reduceOnly": True,
+            "cxlOnClosePos": True,
+        }
+        return SimpleNamespace(ord_id=f"algo-{algo_cl_ord_id}", cl_ord_id=algo_cl_ord_id)
 
     def place_simple_order(self, credentials, config, **kwargs):
         self.calls.append(kwargs)
@@ -104,12 +133,13 @@ class TestXzzbWeeklyLiveExecution(unittest.TestCase):
         self.instrument = SimpleNamespace(
             inst_id="BTC-USDT-SWAP", inst_type="SWAP", settle_ccy="USDT",
             ct_val_ccy="BTC", ct_val=D("0.01"), ct_mult=D("1"),
-            lot_size=D("1"), min_size=D("1"),
+            lot_size=D("1"), min_size=D("1"), tick_size=D("1"),
         )
         self.config = SimpleNamespace(
             inst_id="BTC-USDT-SWAP", bar="1D", atr_period=10,
             risk_amount=D("100"), entry_side_mode="follow_signal", position_mode="net",
             environment="demo", poll_seconds=0,
+            tp_sl_trigger_type="mark", trade_mode="cross",
         )
         self.credentials = SimpleNamespace(api_key="unused")
         self.signal_instrument = self.instrument
@@ -156,6 +186,37 @@ class TestXzzbWeeklyLiveExecution(unittest.TestCase):
                     live.run(engine2, self.credentials, self.config, self.signal_instrument, self.instrument)
                 self.assertEqual(len(client.calls), 1)
                 self.assertEqual(live.read_state(base)["owned"]["side"], "long")
+
+    def test_entries_install_fixed_three_atr_exchange_stop_for_both_directions(self):
+        for target, expected_side, expected_stop in ((1, "sell", D("97")), (-1, "buy", D("103"))):
+            with self.subTest(target=target):
+                client = FakeClient()
+                engine, state = self._run_once(client, target=target)
+                self.assertEqual(len(client.stop_orders), 1)
+                raw = next(iter(client.stop_orders.values()))
+                self.assertEqual(raw["side"], expected_side)
+                self.assertEqual(D(raw["slTriggerPx"]), expected_stop)
+                self.assertEqual(raw["slTriggerPxType"], "mark")
+                self.assertTrue(raw["reduceOnly"])
+                self.assertTrue(raw["cxlOnClosePos"])
+                self.assertEqual(state["owned"]["atr_at_entry"], "1")
+                self.assertEqual(state["owned"]["stop_price"], str(expected_stop))
+
+    def test_triggered_atr_stop_blocks_same_direction_until_opposite_signal(self):
+        client = FakeClient()
+        stop_id = "xzzbsl000000001"
+        client.stop_orders[stop_id] = {
+            "state": "effective", "actualSz": "100", "actualPx": "97", "triggerTime": "2000",
+        }
+        state = {"bar": "1D", "atr_period": 10, "owned": {
+            "side": "long", "qty": "100", "price": "100", "fill_time": "1000",
+            "pos_id": "p1", "pos_ctime": "1000", "atr_at_entry": "1",
+            "stop_algo_cl_ord_id": stop_id, "stop_price": "97",
+        }}
+        engine, after = self._run_once(client, state=state, target=1)
+        self.assertNotIn("owned", after)
+        self.assertEqual(after["blocked_after_stop_side"], "long")
+        self.assertEqual(client.calls, [])
 
     def test_reversal_closes_reduce_only_before_opening_opposite_side(self):
         client = FakeClient()

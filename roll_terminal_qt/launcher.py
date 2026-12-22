@@ -1714,6 +1714,9 @@ def _build_arg_parser() -> argparse.ArgumentParser:
 
 
 def run(argv: Iterable[str] | None = None) -> int:
+    from okx_quant.notifications import set_email_client_name
+
+    set_email_client_name("量化交易控制台（本地版本）")
     parser = _build_arg_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
     app = QApplication.instance()

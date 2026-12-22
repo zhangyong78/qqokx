@@ -53,14 +53,28 @@ class SarLiveExecutionTest(unittest.TestCase):
         ])
         return engine
 
-    def test_account_position_mode_mismatch_refuses_start(self):
+    def test_account_position_mode_is_adopted_for_new_sar_session(self):
         client = SimpleNamespace(
             _get_account_config_cached=Mock(return_value=SimpleNamespace(position_mode="long_short_mode")),
+            get_pending_orders=Mock(return_value=[]),
         )
         engine = self.make_engine(client)
-        with self.assertRaisesRegex(RuntimeError, "持仓模式与 OKX 账户不一致"):
-            engine._run_sar_ef_locked_strategy(CREDS, config("net"), INSTRUMENT, INSTRUMENT)
-        engine._get_positions_with_retry.assert_not_called()
+        messages = []
+        engine._logger = messages.append
+        engine._stop_event = StopAfterWait()
+        from okx_quant import sar_live_state
+
+        with tempfile.TemporaryDirectory() as directory:
+            state_file = Path(directory) / "sar.json"
+            with patch.object(sar_live_state, "state_path", return_value=state_file), \
+                 patch("okx_quant.strategies.sar_ef.decisions", return_value=[]):
+                engine._run_sar_ef_locked_strategy(CREDS, config("net"), INSTRUMENT, INSTRUMENT)
+
+            state = sar_live_state.read_state(state_file)
+
+        self.assertEqual(state["signature"][-1], "long_short")
+        self.assertTrue(any("SAR 持仓模式已按 OKX 账户自动匹配：long_short" in message for message in messages))
+        engine._get_positions_with_retry.assert_called()
 
     def test_sar_exit_order_is_submitted_reduce_only(self):
         submitted = []
@@ -76,6 +90,112 @@ class SarLiveExecutionTest(unittest.TestCase):
         engine._place_entry_order(CREDS, config(), INSTRUMENT, "sell", D("1"), None,
                                   cl_ord_id="sar-close-1", label="平仓报单")
         self.assertEqual(submitted, [True])
+
+    def test_three_atr_intrabar_move_closes_long_immediately(self):
+        client = SimpleNamespace(
+            _get_account_config_cached=Mock(return_value=SimpleNamespace(position_mode="net_mode")),
+            get_pending_orders=Mock(return_value=[]),
+        )
+        engine = self.make_engine(client)
+        engine._stop_event = StopAfterWait()
+        messages = []
+        engine._logger = messages.append
+        live_rows = [Candle(i * HOUR, D("100"), D("101"), D("99"), D("100"), D("1"), True)
+                     for i in range(55)]
+        current = Candle(55 * HOUR, D("100"), D("101"), D("90"), D("92"), D("1"), False)
+        price_rows = [*live_rows, current]
+        engine._dynamic_stop_candle_page = Mock(return_value=price_rows)
+        engine._get_trigger_price_with_retry = Mock(return_value=D("92"))
+        state_file_position = position("1")
+        submitted = []
+
+        def place(_credentials, _config, _instrument, side, size, pos_side, *, cl_ord_id, label=""):
+            submitted.append((side, size, pos_side, label))
+            return SimpleNamespace()
+
+        engine._place_entry_order = Mock(side_effect=place)
+        client.get_order = Mock(side_effect=lambda *_args, cl_ord_id, **_kwargs: SimpleNamespace(
+            state="filled", filled_size=D("1"), avg_price=D("92"), ord_id="exit-1",
+            raw={"fillTime": "200000000"},
+        ))
+        engine._get_positions_with_retry = Mock(side_effect=lambda *_args, **_kwargs:
+            [state_file_position] if len(submitted) == 0 else [])
+
+        from okx_quant import sar_live_state
+        with tempfile.TemporaryDirectory() as directory:
+            state_file = Path(directory) / "sar.json"
+            with patch.object(sar_live_state, "state_path", return_value=state_file), \
+                 patch("okx_quant.strategies.sar_ef.decisions", return_value=[]):
+                sar_live_state.write_state(state_file, {
+                    "signature": ["1H", "E", 10, "100", "cross", "net"],
+                    "last": 54 * HOUR,
+                    "position": {"id": "entry-1", "cid": "entry-cid", "size": "1", "price": "100",
+                                 "side": "buy", "ts": 10_000_000, "pos_side": None},
+                })
+                engine._run_sar_ef_locked_strategy(CREDS, config(), INSTRUMENT, INSTRUMENT)
+
+        self.assertEqual(len(submitted), 1)
+        self.assertEqual((submitted[0][0], submitted[0][3]), ("sell", "平仓报单"))
+        self.assertTrue(any("开仓时3倍ATR固定止损" in message for message in messages))
+
+    def test_entry_candle_minute_backfill_detects_brief_adverse_crossing(self):
+        engine = self.make_engine(SimpleNamespace())
+        minute = lambda ts, low, confirmed=True: Candle(
+            ts, D("100"), D("101"), D(low), D("100"), D("1"), confirmed,
+        )
+        engine._dynamic_stop_candle_page = Mock(side_effect=lambda _inst, _source, _bar,
+                                                 before_ts=None, limit=300: (
+            [minute(120_000, "92")] if before_ts is None else [minute(60_000, "99")]
+        ))
+        with patch("okx_quant.engine.time.time", return_value=180_000 / 1000):
+            hit, cursor = engine._scan_sar_entry_period_minutes(
+                inst_id="BTC-USDT-SWAP", trigger_type="mark", direction="long",
+                stop_price=D("94"), entry_ts=10_000, period_end_ts=3_600_000,
+                last_candle_ts=60_000,
+            )
+        self.assertTrue(hit)
+        self.assertEqual(cursor, 60_000)
+
+    def test_account_mode_matching_uses_long_short_pos_side_for_entry(self):
+        client = SimpleNamespace(
+            _get_account_config_cached=Mock(return_value=SimpleNamespace(position_mode="long_short_mode")),
+            get_pending_orders=Mock(return_value=[]),
+        )
+        engine = self.make_engine(client)
+        engine._stop_event = StopAfterWait()
+        engine._estimate_trade_entry_price_with_retry = Mock(return_value=D("100"))
+        submitted = []
+        active = {"position": None}
+        fill_time = 55 * HOUR + 1_000
+
+        def place(_credentials, _config, _instrument, side, size, pos_side, *, cl_ord_id, label=""):
+            submitted.append((side, size, pos_side, label))
+            active["position"] = SimpleNamespace(
+                inst_id="BTC-USDT-SWAP", position=size, pos_side="long", mgn_mode="cross",
+                avg_price=D("100"), raw={"cTime": str(fill_time), "posId": "position-1"},
+            )
+            return SimpleNamespace()
+
+        engine._place_entry_order = Mock(side_effect=place)
+        engine._get_positions_with_retry = Mock(side_effect=lambda *_args, **_kwargs:
+            [] if active["position"] is None else [active["position"]])
+        client.get_order = Mock(side_effect=lambda *_args, cl_ord_id, **_kwargs: SimpleNamespace(
+            state="filled", filled_size=submitted[-1][1], avg_price=D("100"), ord_id="entry-1",
+            raw={"fillTime": str(fill_time)},
+        ))
+        from okx_quant import sar_live_state
+
+        with tempfile.TemporaryDirectory() as directory:
+            state_file = Path(directory) / "sar.json"
+            with patch.object(sar_live_state, "state_path", return_value=state_file), \
+                 patch("okx_quant.strategies.sar_ef.decisions",
+                       return_value=[(54, 1, D("10"))]), \
+                 patch("okx_quant.engine.time.time", return_value=fill_time / 1000):
+                engine._run_sar_ef_locked_strategy(CREDS, config("net"), INSTRUMENT, INSTRUMENT)
+
+        self.assertEqual(len(submitted), 1)
+        self.assertEqual((submitted[0][0], submitted[0][2]), ("buy", "long"))
+        self.assertEqual(submitted[0][3], "")
 
     def test_partial_exit_recovery_only_reduces_remaining_position(self):
         client = SimpleNamespace(

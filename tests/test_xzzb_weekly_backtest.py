@@ -28,7 +28,7 @@ class TestXzzbWeeklyBacktest(unittest.TestCase):
     def setUp(self) -> None:
         self.config = StrategyConfig(
             inst_id="BTC-USDT-SWAP", bar="1D", ema_period=21, atr_period=10,
-            atr_stop_multiplier=D("0"), atr_take_multiplier=D("0"), order_size=D("0"),
+            atr_stop_multiplier=D("3"), atr_take_multiplier=D("0"), order_size=D("0"),
             trade_mode="cross", signal_mode="both", position_mode="net", environment="demo",
             tp_sl_trigger_type="mark", strategy_id="xzzb_weekly_b", risk_amount=D("100"),
             take_profit_mode="fixed", backtest_entry_slippage_rate=D("0"),
@@ -87,7 +87,32 @@ class TestXzzbWeeklyBacktest(unittest.TestCase):
         self.assertEqual(trades[0].gross_pnl, D("100"))
         self.assertEqual(trades[0].total_fee, D("2.10000"))
 
-    def test_range_preload_and_open_reports_do_not_advertise_a_synthetic_stop(self) -> None:
+    def test_xzzb_fixed_three_atr_stop_closes_long_and_short(self) -> None:
+        rows = _rows(DAY, 302)
+        rows[11] = replace(rows[11], low=D("69"))
+        weeks = _rows(WEEK, 300)
+        for target, expected_side, expected_stop in (
+            (1, "long", D("70")),
+            (-1, "short", D("130")),
+        ):
+            with self.subTest(side=expected_side), \
+                 patch("okx_quant.strategies.xzzb_weekly.aligned_targets", return_value=[target] * len(rows)), \
+                 patch("okx_quant.indicators.atr", return_value=[D("10")] * len(rows)):
+                test_rows = rows
+                if target == -1:
+                    test_rows = list(rows)
+                    test_rows[11] = replace(test_rows[11], low=D("95"), high=D("131"))
+                trades, terminal = _run_xzzb_weekly_backtest(
+                    test_rows, weeks, self.instrument, self.config, taker_fee_rate=D("0")
+                )
+            self.assertEqual(len(trades), 1)
+            self.assertIsNone(terminal)
+            self.assertEqual(trades[0].signal, expected_side)
+            self.assertEqual(trades[0].exit_reason, "atr_3x_stop")
+            self.assertEqual(trades[0].stop_loss, expected_stop)
+            self.assertEqual(trades[0].gross_pnl, D("-300"))
+
+    def test_open_reports_show_three_atr_stop(self) -> None:
         self.assertGreaterEqual(_required_backtest_preload_candles(self.config), 200)
         candle = _rows(DAY, 1)[0]
         open_position = BacktestOpenPosition(
@@ -108,11 +133,10 @@ class TestXzzbWeeklyBacktest(unittest.TestCase):
         )
 
         text = format_backtest_report(result)
-        self.assertIn("初始止损：未设置（ATR仅用于定仓）", text)
-        self.assertIn("当前止损：未设置", text)
+        self.assertIn("初始止损：ATR10×3 90.0000", text)
+        self.assertIn("当前止损：ATR10×3 90.0000", text)
         self.assertIn("初始止盈：未启用", text)
-        self.assertIn("保护=无（ATR仅用于定仓）", _build_open_position_summary(result))
-        self.assertEqual(_build_trade_tree_rows(result)[0][1][4], "未设置")
+        self.assertIn("ATR10×3止损=90.0000", _build_open_position_summary(result))
 
 
 if __name__ == "__main__":
