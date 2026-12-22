@@ -61,14 +61,18 @@ PRESETS = {
 }
 
 
-def flips(rows: list[Candle]):
-    """复现前次研究的初值、严格穿越和前两根极值限制。"""
+def indicator_series(rows: list[Candle]) -> tuple[list[Decimal | None], list[int | None]]:
+    """Return the SAR point and direction for each confirmed candle."""
+    values: list[Decimal | None] = [None] * len(rows)
+    directions: list[int | None] = [None] * len(rows)
     if len(rows) < 2 or not rows[1].confirmed:
-        return
+        return values, directions
     up = rows[1].close >= rows[0].close
     sar = rows[0].low if up else rows[0].high
     extreme = rows[0].high if up else rows[0].low
     step = acceleration = Decimal("0.02")
+    values[0] = sar
+    directions[0] = 1 if up else -1
     for i in range(1, len(rows)):
         bar = rows[i]
         if not bar.confirmed:
@@ -81,10 +85,20 @@ def flips(rows: list[Candle]):
             up = not up
             sar, extreme = extreme, bar.high if up else bar.low
             acceleration = step
-            yield i, 1 if up else -1
         elif (up and bar.high > extreme) or (not up and bar.low < extreme):
             extreme = bar.high if up else bar.low
             acceleration = min(Decimal("0.2"), acceleration + step)
+        values[i] = sar
+        directions[i] = 1 if up else -1
+    return values, directions
+
+
+def flips(rows: list[Candle]):
+    """复现前次研究的初值、严格穿越和前两根极值限制。"""
+    values, directions = indicator_series(rows)
+    for i in range(1, len(directions)):
+        if directions[i] is not None and directions[i] != directions[i - 1]:
+            yield i, directions[i]
 
 
 def validate(rows: list[Candle], bar: str):

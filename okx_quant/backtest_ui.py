@@ -74,6 +74,7 @@ from okx_quant.strategy_catalog import (
     STRATEGY_BTC_EMA15_MA50_PULLBACK_SHORT_ID,
     STRATEGY_BTC_EMA55_SLOPE_SHORT_ID,
     STRATEGY_BODY_RETEST_SHORT_ID,
+    STRATEGY_SAR_EF_ID,
     STRATEGY_DYNAMIC_ID,
     STRATEGY_EMA55_SLOPE_SHORT_ID,
     STRATEGY_XZZB_WEEKLY_B_ID,
@@ -105,6 +106,7 @@ from okx_quant.strategy_ui_schema import (
     strategy_ui_fixed_extra_value,
 )
 from okx_quant.window_layout import apply_adaptive_window_geometry
+from okx_quant.strategies import sar_ef, xzzb_weekly
 
 
 SIGNAL_LABEL_TO_VALUE = {
@@ -2189,6 +2191,10 @@ class BacktestWindow:
         self._chart_zoom_intro_label: ttk.Label | None = None
         self._chart_zoom_context_label: ttk.Label | None = None
         self._chart_zoom_metrics_label: ttk.Label | None = None
+        self._chart_indicator_toggle: ttk.Checkbutton | None = None
+        self._show_strategy_indicator = BooleanVar(value=True)
+        self._chart_indicator_cache_result: BacktestResult | None = None
+        self._chart_indicator_cache: tuple | None = None
         self._chart_redraw_job: str | None = None
         self._chart_canvas_redraw_jobs: dict[int, str] = {}
         self._chart_canvas_finalize_jobs: dict[int, str] = {}
@@ -7663,6 +7669,22 @@ class BacktestWindow:
         self._schedule_canvas_redraw(canvas, delay_ms=48, fast_mode=True)
         self._schedule_canvas_finalize_redraw(canvas, delay_ms=180)
 
+    def _strategy_indicator_data(self, result: BacktestResult) -> tuple | None:
+        if self._chart_indicator_cache_result is result:
+            return self._chart_indicator_cache
+        data = None
+        if result.strategy_id == STRATEGY_SAR_EF_ID:
+            values, directions = sar_ef.indicator_series(result.candles)
+            data = ("sar", values, directions)
+        elif result.strategy_id in {STRATEGY_XZZB_BTC_4H_BACKTEST_ID, STRATEGY_XZZB_WEEKLY_B_ID}:
+            data = ("xzzb", xzzb_weekly.colors(result.candles))
+        self._chart_indicator_cache_result = result
+        self._chart_indicator_cache = data
+        return data
+
+    def _toggle_strategy_indicator(self) -> None:
+        self._redraw_all_charts()
+
     def _draw_chart(self, result: BacktestResult, canvas: Canvas, *, fast_mode: bool = False) -> None:
         canvas.delete("all")
         candles = result.candles
@@ -7732,6 +7754,15 @@ class BacktestWindow:
         )
 
         visible_candles = candles[start_index:end_index]
+        indicator_data = self._strategy_indicator_data(result) if self._show_strategy_indicator.get() else None
+        visible_indicator_values: list[Decimal | None] = []
+        visible_indicator_directions: list[int | None] = []
+        visible_xzzb_states: list[int] = []
+        if indicator_data is not None and indicator_data[0] == "sar":
+            visible_indicator_values = indicator_data[1][start_index:end_index]
+            visible_indicator_directions = indicator_data[2][start_index:end_index]
+        elif indicator_data is not None and indicator_data[0] == "xzzb":
+            visible_xzzb_states = indicator_data[1][start_index:end_index]
         visible_ema = result.ema_values[start_index:end_index]
         visible_trend_ema = result.trend_ema_values[start_index:end_index]
         visible_reference_ema = result.entry_reference_ema_values[start_index:end_index]
@@ -7770,6 +7801,7 @@ class BacktestWindow:
         plotted_prices.extend(float(value) for value in visible_trend_ema if value is not None)
         plotted_prices.extend(float(value) for value in visible_reference_ema if value is not None)
         plotted_prices.extend(float(value) for value in visible_big_ema if value is not None)
+        plotted_prices.extend(float(value) for value in visible_indicator_values if value is not None)
         for trade in visible_trades:
             plotted_prices.extend([float(trade.entry_price), float(trade.exit_price)])
             if result.strategy_id != STRATEGY_XZZB_WEEKLY_B_ID:
@@ -7995,6 +8027,54 @@ class BacktestWindow:
                 body_bottom,
                 outline=color,
                 fill=color,
+            )
+
+        if visible_xzzb_states:
+            ribbon_top = top + 5
+            ribbon_bottom = ribbon_top + 7
+            canvas.create_text(
+                left + 4,
+                ribbon_bottom + 8,
+                text="XZZB 红=多头状态 / 绿=空头状态",
+                anchor="nw",
+                fill="#24292f",
+                font=("Microsoft YaHei UI", 8, "bold"),
+            )
+            label_width = 150
+            for local_index, state in enumerate(visible_xzzb_states):
+                global_index = start_index + local_index
+                if (global_index - start_index) % render_stride != 0 and global_index != end_index - 1:
+                    continue
+                x = x_for(global_index)
+                half_width = max(1.0, candle_step / 2)
+                if x + half_width <= left + label_width:
+                    continue
+                canvas.create_rectangle(
+                    max(left + label_width, x - half_width), ribbon_top,
+                    min(width - right, x + half_width), ribbon_bottom,
+                    fill="#1a7f37" if state > 0 else "#d1242f",
+                    outline="",
+                )
+        elif visible_indicator_values:
+            dot_radius = max(2.0, min(4.5, candle_step * 0.2))
+            for local_index, value in enumerate(visible_indicator_values):
+                if value is None:
+                    continue
+                global_index = start_index + local_index
+                if (global_index - start_index) % render_stride != 0 and global_index != end_index - 1:
+                    continue
+                x = x_for(global_index)
+                y = y_for(value)
+                color = "#1a7f37" if visible_indicator_directions[local_index] == 1 else "#d1242f"
+                canvas.create_oval(x - dot_radius, y - dot_radius, x + dot_radius, y + dot_radius,
+                                   fill=color, outline="#ffffff", width=1)
+            canvas.create_text(
+                left + 4,
+                top + 14,
+                text="SAR 点位（绿=上行 / 红=下行）",
+                anchor="nw",
+                fill="#24292f",
+                font=("Microsoft YaHei UI", 8, "bold"),
             )
 
         for trade in visible_trades:
@@ -8548,6 +8628,19 @@ class BacktestWindow:
     def _refresh_zoom_chart_header(self) -> None:
         snapshot = self._backtest_snapshots.get(self._current_snapshot_id) if self._current_snapshot_id else None
         context_line, metrics_line = self._build_zoom_chart_header_lines(snapshot)
+        indicator_enabled = bool(
+            self._latest_result is not None
+            and self._latest_result.strategy_id in {
+                STRATEGY_SAR_EF_ID,
+                STRATEGY_XZZB_BTC_4H_BACKTEST_ID,
+                STRATEGY_XZZB_WEEKLY_B_ID,
+            }
+        )
+        if self._chart_indicator_toggle is not None and self._widget_exists(self._chart_indicator_toggle):
+            if indicator_enabled:
+                self._chart_indicator_toggle.grid()
+            else:
+                self._chart_indicator_toggle.grid_remove()
         if self._chart_zoom_context_label is not None and self._widget_exists(self._chart_zoom_context_label):
             self._chart_zoom_context_label.configure(text=context_line)
         if self._chart_zoom_metrics_label is not None and self._widget_exists(self._chart_zoom_metrics_label):
@@ -8595,12 +8688,19 @@ class BacktestWindow:
         toolbar.columnconfigure(0, weight=1)
         self._chart_zoom_intro_label = ttk.Label(
             toolbar,
-            text="回测K线图：用于查看 K 线结构、EMA 轨迹、资金曲线、回撤曲线和止盈止损触发位置，支持滚轮缩放和拖动平移。",
+            text="回测K线图：查看K线、指标、进出场位置、资金曲线和回撤；滚轮缩放、拖动平移。",
             justify="left",
         )
         self._chart_zoom_intro_label.grid(row=0, column=0, sticky="w")
-        ttk.Button(toolbar, text="重置视图", command=self.reset_zoom_chart_view).grid(row=0, column=1, sticky="e", padx=(0, 8))
-        ttk.Button(toolbar, text="关闭", command=self._close_chart_zoom_window).grid(row=0, column=2, sticky="e")
+        self._chart_indicator_toggle = ttk.Checkbutton(
+            toolbar,
+            text="显示策略指标",
+            variable=self._show_strategy_indicator,
+            command=self._toggle_strategy_indicator,
+        )
+        self._chart_indicator_toggle.grid(row=0, column=1, sticky="e", padx=(8, 12))
+        ttk.Button(toolbar, text="重置视图", command=self.reset_zoom_chart_view).grid(row=0, column=2, sticky="e", padx=(0, 8))
+        ttk.Button(toolbar, text="关闭", command=self._close_chart_zoom_window).grid(row=0, column=3, sticky="e")
         self._chart_zoom_context_label = ttk.Label(toolbar, justify="left")
         self._chart_zoom_context_label.grid(row=1, column=0, columnspan=3, sticky="w", pady=(8, 0))
         self._chart_zoom_metrics_label = ttk.Label(toolbar, justify="left")
@@ -8628,6 +8728,7 @@ class BacktestWindow:
         self._chart_zoom_intro_label = None
         self._chart_zoom_context_label = None
         self._chart_zoom_metrics_label = None
+        self._chart_indicator_toggle = None
         self._zoom_chart_view = _ChartViewport()
         if zoom_canvas is not None:
             self._chart_render_states.pop(id(zoom_canvas), None)
