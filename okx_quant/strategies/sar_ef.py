@@ -10,7 +10,7 @@ from okx_quant.indicators import ema, true_ranges
 from okx_quant.models import Candle
 
 
-HIGHER = {"1H": "4H", "4H": "1D"}
+HIGHER = {"15m": "1H", "1H": "4H", "4H": "1D"}
 ATR_STOP_MULTIPLE = Decimal("3")
 
 
@@ -37,10 +37,10 @@ class Plan:
     risk: Decimal = Decimal("100")
 
     def __post_init__(self):
-        if self.version not in ("E", "F") or self.bar not in ("1H", "4H", "1D", "1W"):
+        if self.version not in ("E", "F") or self.bar not in ("15m", "1H", "4H", "1D", "1W"):
             raise ValueError("无效版本或周期")
         if self.version == "F" and self.bar not in HIGHER:
-            raise ValueError("F 仅支持 1H 和 4H")
+            raise ValueError("F 仅支持 15m、1H 和 4H")
         if self.period not in (10, 15, 20) or not self.risk.is_finite() or self.risk <= 0:
             raise ValueError("ATR 必须为 10、15 或 20，风险金必须为正数")
 

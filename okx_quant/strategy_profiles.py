@@ -122,6 +122,7 @@ class StrategyBundle:
     created_at: str = ""
     source_report: str = ""
     auto_start_on_import: bool = False
+    backtest_only: bool = False
 
     def to_payload(self) -> dict[str, object]:
         return {
@@ -130,6 +131,7 @@ class StrategyBundle:
             "created_at": self.created_at,
             "source_report": self.source_report,
             "auto_start_on_import": self.auto_start_on_import,
+            **({"backtest_only": True} if self.backtest_only else {}),
             "profiles": [item.to_payload() for item in self.profiles],
         }
 
@@ -150,6 +152,7 @@ class StrategyBundle:
             created_at=str(payload.get("created_at", "") or "").strip(),
             source_report=str(payload.get("source_report", "") or "").strip(),
             auto_start_on_import=bool(payload.get("auto_start_on_import", False)),
+            backtest_only=payload.get("backtest_only") is True,
         )
 
 

@@ -33,7 +33,7 @@ from okx_quant.timeframe import closed_candle_available_timestamps
 from okx_quant.strategies.ema_cross_ema_stop import EmaCrossEmaStopStrategy
 from okx_quant.strategies.ema_dynamic import EmaDynamicOrderStrategy
 from okx_quant.strategies.ema_dynamic_multi_timeframe import filter_bias_allows_signal
-from okx_quant.strategies import sar_ef
+from okx_quant.strategies import sar_ef, xzzb_weekly
 from okx_quant.strategies.body_retest_short import (
     BODY_RETEST_ATR_PERCENTILE_LOOKBACK,
     body_retest_short_bias_allows_short,
@@ -637,7 +637,8 @@ def run_backtest(
     mtf_filter_candles: list[Candle] | None = None
     if config.strategy_id == STRATEGY_XZZB_WEEKLY_B_ID:
         mtf_filter_candles = _load_backtest_candles(
-            client, config.inst_id, "1W", 0 if candle_limit == 0 else max(800, candle_limit),
+            client, config.inst_id, xzzb_weekly.backtest_confirmation_bar(config.bar, config.mtf_filter_bar),
+            0 if candle_limit == 0 else max(800, candle_limit),
             start_ts=start_ts, end_ts=end_ts, preload_count=300, local_only=local_only,
         )
     elif _backtest_uses_mtf_filter(config.strategy_id) or (config.strategy_id == "sar_ef" and config.sar_version == "F"):
@@ -1246,7 +1247,9 @@ def run_backtest_batch(
     mtf_filter_candles: list[Candle] | None = None
     if sample_config.strategy_id == STRATEGY_XZZB_WEEKLY_B_ID:
         mtf_filter_candles = _load_backtest_candles(
-            client, sample_config.inst_id, "1W", 0 if candle_limit == 0 else max(800, candle_limit),
+            client, sample_config.inst_id,
+            xzzb_weekly.backtest_confirmation_bar(sample_config.bar, sample_config.mtf_filter_bar),
+            0 if candle_limit == 0 else max(800, candle_limit),
             start_ts=start_ts, end_ts=end_ts, preload_count=300, local_only=local_only,
         )
     elif _backtest_uses_mtf_filter(sample_config.strategy_id) or (sample_config.strategy_id == "sar_ef" and sample_config.sar_version == "F"):
@@ -1345,7 +1348,7 @@ def _run_backtest_with_loaded_data(
     family = _backtest_strategy_family(config.strategy_id)
     if family == "xzzb_weekly":
         if mtf_filter_candles is None:
-            raise RuntimeError("XZZB B 缺少已确认周线")
+            raise RuntimeError("XZZB B 缺少对应周期的已确认过滤K线")
         trades, terminal_open_position = _run_xzzb_weekly_backtest(
             candles, mtf_filter_candles, instrument, config, taker_fee_rate=taker_fee_rate,
             start_ts=start_ts, end_ts=end_ts,
@@ -4439,8 +4442,9 @@ def _build_adaptive_rail_backtest_stats(
 
 
 def _run_xzzb_weekly_backtest(
-    candles: list[Candle], weekly: list[Candle], instrument: Instrument, config: StrategyConfig,
+    candles: list[Candle], confirmation_candles: list[Candle], instrument: Instrument, config: StrategyConfig,
     *, taker_fee_rate: Decimal, start_ts: int | None = None, end_ts: int | None = None,
+    confirmation_bar: str | None = None,
     entry_slope_ema_period: int | None = None,
     entry_slope_threshold: Decimal = Decimal("0"),
     entry_slope_lookback: int = 5,
@@ -4453,10 +4457,11 @@ def _run_xzzb_weekly_backtest(
 ) -> tuple[list[BacktestTrade], BacktestOpenPosition | None]:
     from bisect import bisect_right
     from okx_quant.candle_continuity import bar_step_ms
-    from okx_quant.strategies.xzzb_weekly import aligned_targets, confirmed, WEEK
+    from okx_quant.strategies.xzzb_weekly import aligned_targets, confirmed
 
-    if config.bar not in ("4H", "1D") or config.atr_period not in (10, 14, 15, 20):
-        raise ValueError("XZZB B 仅支持 4H/1D 与 ATR10/14/15/20")
+    higher_bar = xzzb_weekly.backtest_confirmation_bar(config.bar, confirmation_bar or config.mtf_filter_bar)
+    if config.atr_period not in (10, 14, 15, 20):
+        raise ValueError("XZZB B 仅支持 ATR10/14/15/20")
     if not config.risk_amount or config.risk_amount <= 0:
         raise ValueError("XZZB B 参考风险金必须大于零")
     if entry_slope_ema_period is not None and entry_slope_ema_period not in (20, 30):
@@ -4489,8 +4494,8 @@ def _run_xzzb_weekly_backtest(
     if end_ts is not None:
         end = min(end, end_ts + bar_step_ms(config.bar))
     rows = confirmed(candles, bar_step_ms(config.bar), end)
-    weeks = confirmed(weekly, WEEK, end)
-    targets = aligned_targets(weeks, rows, config.bar)
+    higher = confirmed(confirmation_candles, bar_step_ms(higher_bar), end)
+    targets = aligned_targets(higher, rows, config.bar, higher_bar=higher_bar)
     volatility = atr(rows, config.atr_period)
     slope_ema_values = (
         ema([row.close for row in rows], entry_slope_ema_period)
@@ -4689,6 +4694,7 @@ def _run_xzzb_weekly_backtest(
             take_profit_enabled=False, dynamic_take_profit_enabled=False,
             metadata={
                 "xzzb_weekly_b": True,
+                "xzzb_confirmation_bar": higher_bar,
                 "atr_stop_multiplier": "3",
                 "atr_stop_distance": str(stop_distance),
                 "entry_slope_ema_period": entry_slope_ema_period,

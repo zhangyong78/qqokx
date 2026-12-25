@@ -510,7 +510,7 @@ class StrategyConfig:
         if self.strategy_id == "sar_ef" and self.sar_version == "F":
             from okx_quant.strategies.sar_ef import HIGHER
             if self.bar not in HIGHER:
-                raise ValueError("SAR F 仅支持 1H 和 4H")
+                raise ValueError("SAR F 仅支持 15m、1H 和 4H")
             return HIGHER[self.bar]
         return (self.mtf_filter_bar or self.bar).strip()
 

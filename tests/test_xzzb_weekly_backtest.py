@@ -10,11 +10,12 @@ from okx_quant.backtest import (
     _required_backtest_preload_candles,
     _run_xzzb_weekly_backtest,
     format_backtest_report,
+    run_backtest,
 )
 from okx_quant.backtest_ui import _build_open_position_summary, _build_trade_tree_rows
 from okx_quant.candle_continuity import bar_step_ms
 from okx_quant.models import Candle, Instrument, StrategyConfig
-from okx_quant.strategies.xzzb_weekly import WEEK
+from okx_quant.strategies.xzzb_weekly import WEEK, XZZB_INTRADAY_BACKTEST_BARS, aligned_targets
 
 
 DAY = bar_step_ms("1D")
@@ -39,6 +40,25 @@ class TestXzzbWeeklyBacktest(unittest.TestCase):
             lot_size=D("0.01"), min_size=D("0.01"), state="live", settle_ccy="USDT",
             ct_val=D("0.01"), ct_mult=D("1"), ct_val_ccy="BTC",
         )
+
+    def test_backtest_loads_daily_confirmation_only_below_four_hours(self) -> None:
+        for bar, expected in (
+            *((bar, "1D") for bar in XZZB_INTRADAY_BACKTEST_BARS),
+            ("4H", "1W"), ("1D", "1W"),
+        ):
+            with self.subTest(bar=bar), patch("okx_quant.backtest._load_backtest_candles", return_value=[]) as load, \
+                 patch("okx_quant.backtest._load_backtest_instrument", return_value=self.instrument), \
+                 patch("okx_quant.backtest._build_backtest_data_source_note", return_value=""), \
+                 patch("okx_quant.backtest._run_backtest_with_loaded_data"):
+                run_backtest(None, replace(self.config, bar=bar))
+            self.assertEqual([call.args[2] for call in load.call_args_list], [bar, expected])
+
+    def test_intraday_uses_new_daily_color_only_after_daily_close(self) -> None:
+        hour = bar_step_ms("1H")
+        daily = _rows(DAY, 3)
+        intraday = [replace(row, ts=2 * DAY - 2 * hour + row.ts) for row in _rows(hour, 3)]
+        with patch("okx_quant.strategies.xzzb_weekly.colors", side_effect=[[-1, 1, -1], [1, 1, 1]]):
+            self.assertEqual(aligned_targets(daily, intraday, "1H", higher_bar="1D"), [0, 1, 1])
 
     def test_100u_atr_sizing_uses_swap_contract_value(self) -> None:
         rows = _rows(DAY, 301)

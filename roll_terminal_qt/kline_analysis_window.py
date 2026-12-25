@@ -6627,22 +6627,36 @@ if QChartView is not None:
 
                 label_rect: QRectF | None = None
                 text_x = x_center + 8.0
+                min_x = float(plot_area.left()) + 2.0
+                max_x = max(min_x, float(plot_area.right()) - label_width - 2.0)
+                min_top = float(plot_area.top()) + 2.0
+                max_top = max(min_top, float(plot_area.bottom()) - label_height - 2.0)
+                preferred_x = _clamp(x_center + 8.0, min_x, max_x)
+                preferred_top_by_side = {
+                    -1: arrow_tip - 6.0 - label_height,
+                    1: arrow_tip + 6.0,
+                }
+                column_step = max(label_width + 6.0, 12.0)
+                candidate_xs = [min_x + (column_step * column) for column in range(
+                    max(1, int((max_x - min_x) // column_step) + 1)
+                )]
+                candidate_xs.append(max_x)
+                candidate_xs = sorted(
+                    {_clamp(candidate_x, min_x, max_x) for candidate_x in candidate_xs},
+                    key=lambda candidate_x: abs(candidate_x - preferred_x),
+                )
+                row_step = label_height + 6.0
+                candidate_tops = [min_top + (row_step * row) for row in range(
+                    max(1, int((max_top - min_top) // row_step) + 1)
+                )]
+                candidate_tops.append(max_top)
+                candidate_tops = sorted(
+                    {_clamp(candidate_top, min_top, max_top) for candidate_top in candidate_tops}
+                )
                 for side in (-1 if is_sell else 1, 1 if is_sell else -1):
-                    for level in range(12):
-                        candidate_top = (
-                            arrow_tip - 6.0 - label_height - (level * (label_height + 8.0))
-                            if side < 0
-                            else arrow_tip + 6.0 + (level * (label_height + 8.0))
-                        )
-                        candidate_top = _clamp(
-                            candidate_top,
-                            float(plot_area.top()) + 2.0,
-                            float(plot_area.bottom()) - label_height - 2.0,
-                        )
-                        for candidate_x in (
-                            _clamp(x_center + 8.0, float(plot_area.left()) + 2.0, float(plot_area.right()) - label_width - 2.0),
-                            _clamp(x_center - label_width - 8.0, float(plot_area.left()) + 2.0, float(plot_area.right()) - label_width - 2.0),
-                        ):
+                    preferred_top = _clamp(preferred_top_by_side[side], min_top, max_top)
+                    for candidate_top in sorted(candidate_tops, key=lambda value: abs(value - preferred_top)):
+                        for candidate_x in candidate_xs:
                             candidate = QRectF(candidate_x, candidate_top, label_width, label_height)
                             if any(candidate.intersects(existing) for existing in occupied_label_rects):
                                 continue
@@ -6654,14 +6668,9 @@ if QChartView is not None:
                     if label_rect is not None:
                         break
                 if label_rect is None:
-                    fallback_top = _clamp(
-                        arrow_tip - 6.0 - label_height if is_sell else arrow_tip + 6.0,
-                        float(plot_area.top()) + 2.0,
-                        float(plot_area.bottom()) - label_height - 2.0,
-                    )
-                    fallback_x = _clamp(x_center + 8.0, float(plot_area.left()) + 2.0, float(plot_area.right()) - label_width - 2.0)
-                    label_rect = QRectF(fallback_x, fallback_top, label_width, label_height)
-                    text_x = fallback_x + padding_x
+                    # Keep the arrow marker visible without drawing a label over
+                    # another trade when the chart is too dense for another box.
+                    continue
                 occupied_label_rects.append(label_rect)
                 background = QColor(self._chart_theme["background"])
                 background.setAlpha(218)

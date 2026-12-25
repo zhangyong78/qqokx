@@ -16,8 +16,8 @@ class StrategySymbolDefaultsTest(TestCase):
     def test_xzzb_weekly_b_presets_apply_in_launcher_and_backtest(self) -> None:
         expected = {
             "BTC": ("1D", 10), "ETH": ("1D", 10), "SOL": ("1D", 10),
-            "DOGE": ("4H", 14), "BNB": ("1D", 10), "XAU": ("4H", 20),
-            "NVDA": ("1D", 14),
+            "DOGE": ("4H", 20), "BNB": ("1D", 10), "XAU": ("4H", 15),
+            "NVDA": ("1D", 15),
         }
         for symbol, (bar, period) in expected.items():
             for scope in ("launcher", "backtest"):

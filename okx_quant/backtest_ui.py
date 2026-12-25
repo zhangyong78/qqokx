@@ -148,6 +148,8 @@ BACKTEST_BAR_LABEL_TO_VALUE = {
     "日线": "1D",
 }
 BACKTEST_BAR_VALUE_TO_LABEL = {value: label for label, value in BACKTEST_BAR_LABEL_TO_VALUE.items()}
+XZZB_CONFIRMATION_LABEL_TO_BAR = {"自动": None, "日线": "1D", "周线": "1W"}
+XZZB_CONFIRMATION_BAR_TO_LABEL = {bar: label for label, bar in XZZB_CONFIRMATION_LABEL_TO_BAR.items()}
 DEFAULT_BACKTEST_BAR_LABEL = "15分钟"
 STRATEGY_ID_TO_NAME = {item.strategy_id: item.name for item in ALL_STRATEGY_DEFINITIONS}
 SIGNAL_VALUE_TO_LABEL = {value: label for label, value in SIGNAL_LABEL_TO_VALUE.items()}
@@ -986,10 +988,12 @@ def _build_backtest_param_summary(
     profile = get_strategy_runtime_profile(config.strategy_id)
 
     if config.strategy_id == STRATEGY_XZZB_WEEKLY_B_ID:
+        confirmation_bar = xzzb_weekly.backtest_confirmation_bar(config.bar, config.mtf_filter_bar)
+        confirmation_label = XZZB_CONFIRMATION_BAR_TO_LABEL[confirmation_bar]
         return (
-            f"XZZB B 周线过滤 / EMA50及30根高低窗口 / ATR{config.atr_period}定仓并设置3倍ATR止损 / "
+            f"XZZB B {confirmation_label}过滤 / EMA50及30根高低窗口 / ATR{config.atr_period}定仓并设置3倍ATR止损 / "
             f"风险金{format_decimal(config.risk_amount or Decimal('0'))}U固定不复利 / "
-            "固定开仓价3倍ATR止损、无止盈 / 周线与交易周期失去同向时平仓"
+            f"固定开仓价3倍ATR止损、无止盈 / {confirmation_label}与交易周期失去同向时平仓"
         )
 
     if is_triple_ema_strategy(config.strategy_id):
@@ -5373,7 +5377,9 @@ class BacktestWindow:
                     )
                 )
             )
-        if strategy_uses_parameter(definition.strategy_id, "mtf_filter_bar"):
+        if strategy_id == STRATEGY_XZZB_WEEKLY_B_ID:
+            mtf_filter_bar = XZZB_CONFIRMATION_LABEL_TO_BAR.get(self.mtf_filter_bar.get())
+        elif strategy_uses_parameter(definition.strategy_id, "mtf_filter_bar"):
             mtf_filter_bar = str(
                 self._resolve_strategy_parameter_value(
                     strategy_id,
@@ -5591,7 +5597,7 @@ class BacktestWindow:
             reentry_confirmation_ma_period=reentry_confirmation_ma_period,
             atr_period=self._parse_positive_int(self.atr_period.get(), "ATR 周期"),
             atr_stop_multiplier=(
-                Decimal("0")
+                Decimal("3")
                 if strategy_id == STRATEGY_XZZB_WEEKLY_B_ID
                 else
                 self._parse_nonnegative_decimal(self.stop_atr.get(), "初始止损 ATR 倍数")
@@ -5700,6 +5706,8 @@ class BacktestWindow:
         if previous_strategy_id and previous_strategy_id != strategy_id:
             self._save_strategy_parameter_draft(previous_strategy_id)
         self._restore_strategy_parameter_draft(strategy_id)
+        if strategy_id == STRATEGY_XZZB_WEEKLY_B_ID and previous_strategy_id != strategy_id:
+            self.mtf_filter_bar.set("自动")
         if strategy_id == STRATEGY_XZZB_BTC_4H_BACKTEST_ID:
             # This backtest entry has an intentional ready-to-run preset. Replace any
             # stale draft created before the preset was registered (for example SL=0).
@@ -5814,6 +5822,14 @@ class BacktestWindow:
                     widget.grid()
                 else:
                     widget.grid_remove()
+            xzzb_confirmation = strategy_id == STRATEGY_XZZB_WEEKLY_B_ID
+            self.mtf_filter_bar_caption_row.configure(text="XZZB 确认周期" if xzzb_confirmation else "Higher TF bar")
+            self.mtf_filter_bar_combo.configure(values=(
+                tuple(XZZB_CONFIRMATION_LABEL_TO_BAR) if xzzb_confirmation else tuple(BACKTEST_BAR_LABEL_TO_VALUE)
+            ))
+            if xzzb_confirmation:
+                self.mtf_filter_bar_caption_row.grid()
+                self.mtf_filter_bar_combo.grid()
             daily_filter_widgets = (
                 self.daily_filter_enabled_check,
                 self.daily_filter_boundary_caption,
@@ -6000,7 +6016,10 @@ class BacktestWindow:
             self._set_field_state(self.trend_ema_period_entry, editable=strategy_is_parameter_editable(strategy_id, "trend_ema_period", "backtest"))
             self._set_field_state(self.big_ema_entry, editable=strategy_is_parameter_editable(strategy_id, "big_ema_period", "backtest"))
             self._set_field_state(self.signal_combo, editable=strategy_is_parameter_editable(strategy_id, "signal_mode", "backtest"))
-            self._set_field_state(self.mtf_filter_bar_combo, editable=strategy_is_parameter_editable(strategy_id, "mtf_filter_bar", "backtest"))
+            self._set_field_state(
+                self.mtf_filter_bar_combo,
+                editable=xzzb_confirmation or strategy_is_parameter_editable(strategy_id, "mtf_filter_bar", "backtest"),
+            )
             self._set_field_state(self.mtf_filter_fast_ema_entry, editable=strategy_is_parameter_editable(strategy_id, "mtf_filter_fast_ema_period", "backtest"))
             self._set_field_state(self.mtf_filter_slow_ema_entry, editable=strategy_is_parameter_editable(strategy_id, "mtf_filter_slow_ema_period", "backtest"))
             self._set_field_state(self.mtf_reversal_mode_combo, editable=strategy_is_parameter_editable(strategy_id, "mtf_reversal_mode", "backtest"))
@@ -6146,6 +6165,8 @@ class BacktestWindow:
             self.backtest_profile_id.set("")
             self.backtest_profile_name.set("")
             self.backtest_profile_summary.set("")
+            if definition.strategy_id == STRATEGY_XZZB_WEEKLY_B_ID:
+                self.mtf_filter_bar.set("自动")
         self._rebuild_dynamic_protection_rule_editor()
         self._sync_dynamic_take_profit_controls()
         self._sync_ema55_slope_exit_condition_controls()
@@ -6404,7 +6425,10 @@ class BacktestWindow:
         self.reentry_confirmation_min_sequence.set(str(config.reentry_confirmation_min_sequence))
         self.reentry_confirmation_ma_type.set(str(config.resolved_reentry_confirmation_ma_type()).upper())
         self.reentry_confirmation_ma_period.set(str(config.reentry_confirmation_ma_period))
-        self.mtf_filter_bar.set(_normalize_backtest_bar_label(config.resolved_mtf_filter_bar()))
+        if definition.strategy_id == STRATEGY_XZZB_WEEKLY_B_ID:
+            self.mtf_filter_bar.set(XZZB_CONFIRMATION_BAR_TO_LABEL[config.mtf_filter_bar or None])
+        else:
+            self.mtf_filter_bar.set(_normalize_backtest_bar_label(config.resolved_mtf_filter_bar()))
         self.mtf_filter_fast_ema_period.set(str(config.mtf_filter_fast_ema_period))
         self.mtf_filter_slow_ema_period.set(str(config.mtf_filter_slow_ema_period))
         self.daily_filter_enabled.set(bool(config.daily_filter_enabled))
@@ -7754,7 +7778,10 @@ class BacktestWindow:
         )
 
         visible_candles = candles[start_index:end_index]
-        indicator_data = self._strategy_indicator_data(result) if self._show_strategy_indicator.get() else None
+        show_indicator = self._show_strategy_indicator.get()
+        is_xzzb = result.strategy_id in {STRATEGY_XZZB_BTC_4H_BACKTEST_ID, STRATEGY_XZZB_WEEKLY_B_ID}
+        # XZZB's state ribbon stays visible while the switch controls candle coloring.
+        indicator_data = self._strategy_indicator_data(result) if show_indicator or is_xzzb else None
         visible_indicator_values: list[Decimal | None] = []
         visible_indicator_directions: list[int | None] = []
         visible_xzzb_states: list[int] = []
@@ -8012,6 +8039,8 @@ class BacktestWindow:
             high_y = y_for(candle.high)
             low_y = y_for(candle.low)
             color = _backtest_candle_color(candle.open, candle.close)
+            if show_indicator and visible_xzzb_states:
+                color = _xzzb_state_color(visible_xzzb_states[index - start_index])
             if dense_display_mode:
                 canvas.create_line(x, high_y, x, low_y, fill=color, width=max(1, int(round(min(body_width, 3.0)))))
                 continue
@@ -8040,19 +8069,16 @@ class BacktestWindow:
                 fill="#24292f",
                 font=("Microsoft YaHei UI", 8, "bold"),
             )
-            label_width = 150
             for local_index, state in enumerate(visible_xzzb_states):
                 global_index = start_index + local_index
                 if (global_index - start_index) % render_stride != 0 and global_index != end_index - 1:
                     continue
                 x = x_for(global_index)
                 half_width = max(1.0, candle_step / 2)
-                if x + half_width <= left + label_width:
-                    continue
                 canvas.create_rectangle(
-                    max(left + label_width, x - half_width), ribbon_top,
+                    max(left, x - half_width), ribbon_top,
                     min(width - right, x + half_width), ribbon_bottom,
-                    fill="#1a7f37" if state > 0 else "#d1242f",
+                    fill=_xzzb_state_color(state),
                     outline="",
                 )
         elif visible_indicator_values:
@@ -8584,8 +8610,10 @@ class BacktestWindow:
             f"K线：{_normalize_backtest_bar_label(config.bar)} | 方向：{signal_label}"
         )
         if config.strategy_id == STRATEGY_XZZB_WEEKLY_B_ID:
+            confirmation_bar = xzzb_weekly.backtest_confirmation_bar(config.bar, config.mtf_filter_bar)
+            confirmation_label = XZZB_CONFIRMATION_BAR_TO_LABEL[confirmation_bar]
             metrics_parts = [
-                f"XZZB B 周线过滤 / EMA50 / ATR{result.atr_period}定仓与3倍ATR止损",
+                f"XZZB B {confirmation_label}过滤 / EMA50 / ATR{result.atr_period}定仓与3倍ATR止损",
                 "无独立止盈；周期失去同向后平仓",
                 "信号收盘确认，下一根开盘成交",
             ]
@@ -8948,6 +8976,10 @@ def _format_backtest_trade_exit_label(trade: BacktestTrade) -> str:
     pnl_sign = "+" if trade.pnl > 0 else ("−" if trade.pnl < 0 else "")
     pnl_text = format_decimal_fixed(abs(trade.pnl), 2)
     return f"{label} {pnl_sign}{pnl_text}U"
+
+
+def _xzzb_state_color(state: int) -> str:
+    return "#d1242f" if state > 0 else "#1a7f37"
 
 
 def _backtest_candle_color(open_price: Decimal, close_price: Decimal) -> str:

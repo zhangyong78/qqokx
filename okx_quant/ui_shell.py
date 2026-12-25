@@ -1967,6 +1967,10 @@ def _strategy_template_record_from_payload(payload: object) -> StrategyTemplateR
     strategy_id = str(payload.get("strategy_id") or config.strategy_id).strip()
     if not strategy_id:
         return None
+    if strategy_id == STRATEGY_XZZB_WEEKLY_B_ID and (
+        config.bar not in ("4H", "1D") or config.mtf_filter_bar not in (None, "", "1W")
+    ):
+        raise ValueError("这组小雨 XZZB 参数仅支持回测，请在回测窗口导入。")
     strategy_name = str(payload.get("strategy_name") or "").strip()
     api_name = str(payload.get("api_name") or "").strip()
     direction_label = str(payload.get("direction_label") or "").strip()
@@ -2106,6 +2110,8 @@ def _strategy_template_bundle_from_payload(
 ) -> StrategyTemplateBundleImport | None:
     if not isinstance(payload, dict):
         return None
+    if payload.get("backtest_only") is True:
+        raise ValueError("这是回测专用参数包，请在回测窗口使用「导入 Profile / Bundle」。")
     raw_items = payload.get("strategies")
     if not isinstance(raw_items, list) or not raw_items:
         raw_profiles = payload.get("profiles")
@@ -15254,6 +15260,10 @@ def _format_position_history_filter_stats(
 ) -> str:
     pnl_totals: dict[str, Decimal] = {}
     realized_totals: dict[str, Decimal] = {}
+    fee_totals: dict[str, Decimal] = {}
+    funding_totals: dict[str, Decimal] = {}
+    liquidation_penalty_totals: dict[str, Decimal] = {}
+    settled_totals: dict[str, Decimal] = {}
     profit_totals: dict[str, Decimal] = {}
     loss_totals: dict[str, Decimal] = {}
     realized_usdt_total = Decimal("0")
@@ -15282,6 +15292,28 @@ def _format_position_history_filter_stats(
                 loss_totals[currency] = loss_totals.get(currency, Decimal("0")) + realized_pnl
             else:
                 flat_count += 1
+        raw = item.raw if isinstance(item.raw, dict) else {}
+        fee = item.fee if item.fee is not None else _parse_decimal_or_none(raw.get("fee"))
+        funding_fee = (
+            item.funding_fee
+            if item.funding_fee is not None
+            else _parse_decimal_or_none(raw.get("fundingFee"))
+        )
+        liquidation_penalty = _parse_decimal_or_none(raw.get("liqPenalty"))
+        settled_pnl = (
+            item.settle_pnl
+            if item.settle_pnl is not None
+            else _parse_decimal_or_none(raw.get("settledPnl"))
+        )
+        fee_currency = str(item.fee_currency or raw.get("feeCcy") or currency).strip().upper()
+        for totals, amount, amount_currency in (
+            (fee_totals, fee, fee_currency),
+            (funding_totals, funding_fee, currency),
+            (liquidation_penalty_totals, liquidation_penalty, currency),
+            (settled_totals, settled_pnl, currency),
+        ):
+            if amount is not None:
+                totals[amount_currency] = totals.get(amount_currency, Decimal("0")) + amount
         realized_usdt = _position_history_realized_pnl_usdt(item, usdt_prices)
         if realized_usdt is not None:
             realized_usdt_total += realized_usdt
@@ -15332,8 +15364,16 @@ def _format_position_history_filter_stats(
         if decided_count
         else "-"
     )
+    fee_text = _format_position_history_currency_totals(fee_totals)
+    funding_text = _format_position_history_currency_totals(funding_totals)
+    liquidation_penalty_text = _format_position_history_currency_totals(liquidation_penalty_totals)
+    settled_text = _format_position_history_currency_totals(settled_totals)
     return (
         f"\u76c8\u4e8f\u5408\u8ba1 {_format_position_history_currency_totals(pnl_totals)} | "
+        f"\u624b\u7eed\u8d39 {fee_text} | "
+        f"\u8d44\u91d1\u8d39 {funding_text} | "
+        f"\u7206\u4ed3\u7f5a\u91d1 {liquidation_penalty_text} | "
+        f"\u4ea4\u5272\u7ed3\u7b97 {settled_text} | "
         f"\u5df2\u5b9e\u73b0\u5408\u8ba1 {_format_position_history_currency_totals(realized_totals)} | "
         f"\u6298\u5408USDT\u5408\u8ba1 {realized_usdt_text} | "
         f"\u76c8\u5229 {profit_count}\u7b14/{profit_amount_text} | "

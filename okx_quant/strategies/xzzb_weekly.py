@@ -15,6 +15,20 @@ PRESETS = {
 }
 FEE = Decimal("0.00036")
 WEEK = bar_step_ms("1W")
+XZZB_INTRADAY_BACKTEST_BARS = ("5m", "15m", "30m", "1H")
+
+
+def backtest_confirmation_bar(bar: str, override: str | None = None) -> str:
+    if bar in XZZB_INTRADAY_BACKTEST_BARS:
+        default = "1D"
+    elif bar in ("4H", "1D"):
+        default = "1W"
+    else:
+        raise ValueError(f"XZZB B 回测不支持周期 {bar}")
+    higher = override or default
+    if higher not in ("1D", "1W") or bar_step_ms(higher) <= bar_step_ms(bar):
+        raise ValueError("XZZB B 过滤周期必须是高于交易周期的日线或周线")
+    return higher
 
 
 def colors(rows: list[Candle]) -> list[int]:
@@ -65,19 +79,22 @@ def confirmed(rows: list[Candle], step: int, until: int) -> list[Candle]:
     return data
 
 
-def aligned_targets(weekly: list[Candle], rows: list[Candle], bar: str) -> list[int | None]:
-    """Only use weekly candles whose close is known at the local decision time."""
+def aligned_targets(
+    higher: list[Candle], rows: list[Candle], bar: str, *, higher_bar: str = "1W"
+) -> list[int | None]:
+    """Only use higher-period candles whose close is known at decision time."""
     step = bar_step_ms(bar)
-    ends = [w.ts + WEEK for w in weekly]
-    wc, lc = colors(weekly), colors(rows)
+    higher_step = bar_step_ms(higher_bar)
+    ends = [candle.ts + higher_step for candle in higher]
+    higher_colors, local_colors = colors(higher), colors(rows)
     result = []
-    for row, local in zip(rows, lc):
+    for row, local in zip(rows, local_colors):
         ts = row.ts + step
         j = bisect_right(ends, ts) - 1
-        if j < 0 or ts >= ends[j] + WEEK:
+        if j < 0 or ts >= ends[j] + higher_step:
             result.append(None)
         else:
-            result.append(local if local == wc[j] else 0)
+            result.append(local if local == higher_colors[j] else 0)
     return result
 
 

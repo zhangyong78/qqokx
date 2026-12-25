@@ -57,6 +57,7 @@ SCAN_COLUMNS: tuple[tuple[str, str], ...] = (
     ("spot", "现货"),
     ("derivative", "衍生品"),
     ("basis_abs", "绝对价差"),
+    ("coin_profit_10000", "1万U收益(币)"),
     ("basis", "基差%"),
     ("funding", "资金费年化%"),
     ("fee", "手续费%"),
@@ -112,12 +113,20 @@ def build_spot_arbitrage_spread_candles(
 
 
 def format_scan_opportunity_cells(opportunity: ArbitrageOpportunity) -> dict[str, str]:
+    coin_profit_10000 = None
+    if opportunity.spot_mid > 0 and opportunity.derivative_mid > 0:
+        quote_profit = Decimal("10000") * abs(opportunity.basis_abs) / opportunity.spot_mid
+        coin_profit_10000 = quote_profit / opportunity.spot_mid
     return {
         "base": opportunity.base_ccy,
         "kind": opportunity.pair_kind_label,
         "spot": opportunity.spot_inst_id,
         "derivative": opportunity.derivative_inst_id,
         "basis_abs": fmt_decimal(opportunity.basis_abs, 4),
+        "coin_profit_10000": (
+            "-" if coin_profit_10000 is None
+            else f"{fmt_decimal(coin_profit_10000, 8)} {opportunity.base_ccy}"
+        ),
         "basis": fmt_decimal(opportunity.basis_pct, 4),
         "funding": "-" if opportunity.funding_annual_pct is None else fmt_decimal(opportunity.funding_annual_pct, 4),
         "fee": fmt_decimal(opportunity.fee_round_trip_pct, 4),
@@ -404,6 +413,9 @@ class SpotArbitrageScanWidget(QWidget):
 
         self._table = QTableWidget(0, len(SCAN_COLUMNS))
         self._table.setHorizontalHeaderLabels([label for _key, label in SCAN_COLUMNS])
+        self._table.horizontalHeaderItem(5).setToolTip(
+            "按现货当前中间价估算。1万U × |基差| ÷ 现货价，再按现货当前价折算为币，未扣手续费、滑点及资金费。"
+        )
         self._table.verticalHeader().setVisible(False)
         self._table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self._table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
@@ -484,7 +496,7 @@ class SpotArbitrageScanWidget(QWidget):
             cells = format_scan_opportunity_cells(opportunity)
             for column, (key, _label) in enumerate(SCAN_COLUMNS):
                 item = QTableWidgetItem(cells[key])
-                if key in {"basis_abs", "basis", "funding", "fee", "slippage", "net", "days"}:
+                if key in {"basis_abs", "coin_profit_10000", "basis", "funding", "fee", "slippage", "net", "days"}:
                     item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
                 if key == "net":
                     item.setForeground(QColor("#16a34a" if opportunity.net_annual_pct >= 0 else "#dc2626"))
