@@ -1217,6 +1217,8 @@ class StrategySession:
             return self.runtime_alert
         if self.status == "运行中" and self.runtime_status:
             return self.runtime_status
+        if self.status == "待恢复" and self.runtime_status == "待人工核对":
+            return self.runtime_status
         return self.status
 
 
@@ -16011,6 +16013,11 @@ def _refresh_status_with_recovery_support(self: QuantApp) -> None:
             session.runtime_status = "已停止"
             if session.stopped_at is None:
                 session.stopped_at = datetime.now()
+        elif (
+            session.status in {"运行中", "恢复中"}
+            and UiStrategySessionsMixin._mark_durable_strategy_run_failure(self, session)
+        ):
+            pass
         elif session.status == "恢复中":
             session.status = "待恢复"
             session.runtime_status = "待恢复"

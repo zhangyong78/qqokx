@@ -1,7 +1,9 @@
+import os
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from okx_quant.sar_live_state import exclusive_session, read_state, state_path, write_state
 
@@ -17,6 +19,26 @@ class SarLiveStateTest(unittest.TestCase):
             state.pop("pending")
             write_state(path, state)
             self.assertEqual(read_state(path), state)
+
+    def test_state_replace_retries_temporary_windows_permission_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.json"
+            real_replace = os.replace
+            calls = 0
+
+            def replace_with_one_transient_failure(source, target):
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    raise PermissionError("temporary Windows file lock")
+                real_replace(source, target)
+
+            with patch("okx_quant.sar_live_state.os.replace", side_effect=replace_with_one_transient_failure):
+                write_state(path, {"running": True})
+
+            self.assertEqual(read_state(path), {"running": True})
+            self.assertEqual(calls, 2)
+            self.assertEqual(list(Path(directory).glob("*.tmp")), [])
 
     def test_account_environment_and_instrument_separation(self):
         credentials = SimpleNamespace(api_key="test")

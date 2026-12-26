@@ -1,0 +1,130 @@
+{
+  "bundle_version": 1,
+  "bundle_name": "小雨箱体顺势分层最佳参数包 2026",
+  "created_at": "2026-12-26T00:00:00Z",
+  "source_report": "reports/general_trade_plan_range_2026_optimizations/integrated_backtest_window.html",
+  "backtest_only": true,
+  "auto_start_on_import": false,
+  "profiles": [
+    {
+      "profile_id": "range_trend_layered:BTC-USDT-SWAP",
+      "profile_name": "箱体顺势分层 | BTC | 4H ATR10",
+      "strategy_id": "range_trend_layered",
+      "symbol": "BTC-USDT-SWAP",
+      "direction_label": "双向",
+      "run_mode_label": "回测",
+      "enabled": true,
+      "config_snapshot": {
+        "inst_id": "BTC-USDT-SWAP", "strategy_id": "range_trend_layered", "bar": "4H",
+        "ema_type": "ema", "ema_period": 20, "trend_ema_type": "ema", "trend_ema_period": 30, "big_ema_period": 40,
+        "atr_period": 10, "atr_stop_multiplier": "3", "signal_mode": "both", "risk_amount": "100",
+        "take_profit_mode": "dynamic", "max_entries_per_trend": 6,
+        "dynamic_two_r_break_even": true, "dynamic_break_even_trigger_r": 2, "dynamic_fee_offset_enabled": true,
+        "dynamic_protection_rules": [
+          {"trigger_r": 2, "action": "break_even", "lock_r": null, "trail_mode": "none", "trail_every_r": null, "trail_add_r": null},
+          {"trigger_r": 5, "action": "lock_profit", "lock_r": 4, "trail_mode": "step", "trail_every_r": 1, "trail_add_r": 1}
+        ],
+        "mtf_filter_bar": "1D", "backtest_initial_capital": "10000", "backtest_sizing_mode": "fixed_risk", "backtest_compounding": false
+      },
+      "tags": ["箱体顺势分层", "2026最佳参数"],
+      "notes": "单仓顺序执行复核后，2026已平仓净收益+163.05U、12笔；这是回测矩阵中BTC收益最高组合。基础风险金100U，六档权重0.5/0.5/1/0.5/0.5/1，止损3ATR。",
+      "source_report": "reports/general_trade_plan_range_2026_optimizations/integrated_backtest_window.html"
+    },
+    {
+      "profile_id": "range_trend_layered:SOL-USDT-SWAP",
+      "profile_name": "箱体顺势分层 | SOL | 4H ATR20",
+      "strategy_id": "range_trend_layered",
+      "symbol": "SOL-USDT-SWAP",
+      "direction_label": "双向",
+      "run_mode_label": "回测",
+      "enabled": true,
+      "config_snapshot": {
+        "inst_id": "SOL-USDT-SWAP", "strategy_id": "range_trend_layered", "bar": "4H",
+        "ema_type": "ema", "ema_period": 20, "trend_ema_type": "ema", "trend_ema_period": 30, "big_ema_period": 40,
+        "atr_period": 20, "atr_stop_multiplier": "3", "signal_mode": "both", "risk_amount": "100",
+        "take_profit_mode": "dynamic", "max_entries_per_trend": 6,
+        "dynamic_two_r_break_even": true, "dynamic_break_even_trigger_r": 2, "dynamic_fee_offset_enabled": true,
+        "dynamic_protection_rules": [
+          {"trigger_r": 2, "action": "break_even", "lock_r": null, "trail_mode": "none", "trail_every_r": null, "trail_add_r": null},
+          {"trigger_r": 5, "action": "lock_profit", "lock_r": 4, "trail_mode": "step", "trail_every_r": 1, "trail_add_r": 1}
+        ],
+        "mtf_filter_bar": "1D", "backtest_initial_capital": "10000", "backtest_sizing_mode": "fixed_risk", "backtest_compounding": false
+      },
+      "tags": ["箱体顺势分层", "2026最佳参数"],
+      "notes": "单仓顺序执行复核后，2026已平仓净收益-154.91U、9笔；这是回测矩阵中SOL收益最高组合。基础风险金100U，六档权重0.5/0.5/1/0.5/0.5/1，止损3ATR。",
+      "source_report": "reports/general_trade_plan_range_2026_optimizations/integrated_backtest_window.html"
+    },
+    {
+      "profile_id": "range_trend_layered:ETH-USDT-SWAP",
+      "profile_name": "箱体顺势分层 | ETH | 4H ATR14",
+      "strategy_id": "range_trend_layered",
+      "symbol": "ETH-USDT-SWAP",
+      "direction_label": "双向",
+      "run_mode_label": "回测",
+      "enabled": true,
+      "config_snapshot": {
+        "inst_id": "ETH-USDT-SWAP", "strategy_id": "range_trend_layered", "bar": "4H",
+        "ema_type": "ema", "ema_period": 20, "trend_ema_type": "ema", "trend_ema_period": 30, "big_ema_period": 40,
+        "atr_period": 14, "atr_stop_multiplier": "3", "signal_mode": "both", "risk_amount": "100",
+        "take_profit_mode": "dynamic", "max_entries_per_trend": 6,
+        "dynamic_two_r_break_even": true, "dynamic_break_even_trigger_r": 2, "dynamic_fee_offset_enabled": true,
+        "dynamic_protection_rules": [
+          {"trigger_r": 2, "action": "break_even", "lock_r": null, "trail_mode": "none", "trail_every_r": null, "trail_add_r": null},
+          {"trigger_r": 5, "action": "lock_profit", "lock_r": 4, "trail_mode": "step", "trail_every_r": 1, "trail_add_r": 1}
+        ],
+        "mtf_filter_bar": "1D", "backtest_initial_capital": "10000", "backtest_sizing_mode": "fixed_risk", "backtest_compounding": false
+      },
+      "tags": ["箱体顺势分层", "2026最佳参数"],
+      "notes": "单仓顺序执行复核后，2026已平仓净收益+438.67U、11笔；这是回测矩阵中ETH收益最高组合。基础风险金100U，六档权重0.5/0.5/1/0.5/0.5/1，止损3ATR。",
+      "source_report": "reports/general_trade_plan_range_2026_optimizations/integrated_backtest_window.html"
+    },
+    {
+      "profile_id": "range_trend_layered:XAU-USDT-SWAP",
+      "profile_name": "箱体顺势分层 | 黄金 | 4H ATR10",
+      "strategy_id": "range_trend_layered",
+      "symbol": "XAU-USDT-SWAP",
+      "direction_label": "双向",
+      "run_mode_label": "回测",
+      "enabled": true,
+      "config_snapshot": {
+        "inst_id": "XAU-USDT-SWAP", "strategy_id": "range_trend_layered", "bar": "4H",
+        "ema_type": "ema", "ema_period": 20, "trend_ema_type": "ema", "trend_ema_period": 30, "big_ema_period": 40,
+        "atr_period": 10, "atr_stop_multiplier": "3", "signal_mode": "both", "risk_amount": "100",
+        "take_profit_mode": "dynamic", "max_entries_per_trend": 6,
+        "dynamic_two_r_break_even": true, "dynamic_break_even_trigger_r": 2, "dynamic_fee_offset_enabled": true,
+        "dynamic_protection_rules": [
+          {"trigger_r": 2, "action": "break_even", "lock_r": null, "trail_mode": "none", "trail_every_r": null, "trail_add_r": null},
+          {"trigger_r": 5, "action": "lock_profit", "lock_r": 4, "trail_mode": "step", "trail_every_r": 1, "trail_add_r": 1}
+        ],
+        "mtf_filter_bar": "1D", "backtest_initial_capital": "10000", "backtest_sizing_mode": "fixed_risk", "backtest_compounding": false
+      },
+      "tags": ["箱体顺势分层", "2026最佳参数"],
+      "notes": "单仓顺序执行复核后，2026已平仓净收益+367.59U、7笔；这是回测矩阵中黄金收益最高组合。基础风险金100U，六档权重0.5/0.5/1/0.5/0.5/1，止损3ATR。",
+      "source_report": "reports/general_trade_plan_range_2026_optimizations/integrated_backtest_window.html"
+    },
+    {
+      "profile_id": "range_trend_layered:BNB-USDT-SWAP",
+      "profile_name": "箱体顺势分层 | BNB | 4H ATR10",
+      "strategy_id": "range_trend_layered",
+      "symbol": "BNB-USDT-SWAP",
+      "direction_label": "双向",
+      "run_mode_label": "回测",
+      "enabled": true,
+      "config_snapshot": {
+        "inst_id": "BNB-USDT-SWAP", "strategy_id": "range_trend_layered", "bar": "4H",
+        "ema_type": "ema", "ema_period": 20, "trend_ema_type": "ema", "trend_ema_period": 30, "big_ema_period": 40,
+        "atr_period": 10, "atr_stop_multiplier": "3", "signal_mode": "both", "risk_amount": "100",
+        "take_profit_mode": "dynamic", "max_entries_per_trend": 6,
+        "dynamic_two_r_break_even": true, "dynamic_break_even_trigger_r": 2, "dynamic_fee_offset_enabled": true,
+        "dynamic_protection_rules": [
+          {"trigger_r": 2, "action": "break_even", "lock_r": null, "trail_mode": "none", "trail_every_r": null, "trail_add_r": null},
+          {"trigger_r": 5, "action": "lock_profit", "lock_r": 4, "trail_mode": "step", "trail_every_r": 1, "trail_add_r": 1}
+        ],
+        "mtf_filter_bar": "1D", "backtest_initial_capital": "10000", "backtest_sizing_mode": "fixed_risk", "backtest_compounding": false
+      },
+      "tags": ["箱体顺势分层", "2026最佳参数"],
+      "notes": "单仓顺序执行复核后，2026已平仓净收益+59.19U、8笔；这是回测矩阵中BNB收益最高组合。基础风险金100U，六档权重0.5/0.5/1/0.5/0.5/1，止损3ATR。",
+      "source_report": "reports/general_trade_plan_range_2026_optimizations/integrated_backtest_window.html"
+    }
+  ]
+}

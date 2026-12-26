@@ -12,6 +12,7 @@ from okx_quant.strategy_catalog import (
     STRATEGY_BTC_EMA15_MA50_PULLBACK_SHORT_ID,
     STRATEGY_BTC_EMA55_SLOPE_SHORT_ID,
     STRATEGY_BODY_RETEST_SHORT_ID,
+    STRATEGY_RANGE_TREND_LAYERED_ID,
     STRATEGY_DYNAMIC_LONG_ID,
     STRATEGY_DYNAMIC_MTF_LONG_ID,
     STRATEGY_DYNAMIC_MTF_SHORT_ID,
@@ -64,6 +65,36 @@ _SCOPE_OBSERVER: PageScope = "observer"
 
 
 STRATEGY_UI_SCHEMAS: dict[str, StrategyUiSchema] = {
+    STRATEGY_RANGE_TREND_LAYERED_ID: StrategyUiSchema(
+        strategy_id=STRATEGY_RANGE_TREND_LAYERED_ID,
+        parameter_defaults={
+            _SCOPE_BACKTEST: {
+                "bar": "4H",
+                "signal_mode": "both",
+                "ema_type": "ema",
+                "ema_period": 20,
+                "trend_ema_type": "ema",
+                "trend_ema_period": 30,
+                "big_ema_period": 40,
+                "atr_period": 10,
+                "atr_stop_multiplier": "3",
+                "take_profit_mode": "dynamic",
+                "max_entries_per_trend": 6,
+                "dynamic_two_r_break_even": True,
+                "dynamic_break_even_trigger_r": 2,
+                "dynamic_fee_offset_enabled": True,
+                "dynamic_protection_rules": (
+                    {"trigger_r": 2, "action": "break_even", "lock_r": None, "trail_mode": "none", "trail_every_r": None, "trail_add_r": None},
+                    {"trigger_r": 5, "action": "lock_profit", "lock_r": 4, "trail_mode": "step", "trail_every_r": 1, "trail_add_r": 1},
+                ),
+            },
+        },
+        extra_defaults={
+            _SCOPE_BACKTEST: {"risk_amount": "100", "sizing_mode": "fixed_risk"},
+        },
+        force_follow_signal=True,
+        supports_dynamic_take_profit=True,
+    ),
     STRATEGY_SAR_EF_ID: StrategyUiSchema(
         strategy_id=STRATEGY_SAR_EF_ID,
         parameter_defaults={

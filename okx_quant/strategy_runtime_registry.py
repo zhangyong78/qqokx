@@ -12,6 +12,7 @@ from okx_quant.strategy_catalog import (
     STRATEGY_BTC_EMA15_MA50_PULLBACK_SHORT_ID,
     STRATEGY_BTC_EMA55_SLOPE_SHORT_ID,
     STRATEGY_BODY_RETEST_SHORT_ID,
+    STRATEGY_RANGE_TREND_LAYERED_ID,
     STRATEGY_CROSS_ID,
     STRATEGY_EMA5_EMA8_ID,
     STRATEGY_EMA55_SLOPE_SHORT_ID,
@@ -39,6 +40,7 @@ StrategyRuntimeFamily = Literal[
     "ema5_ema8",
     "triple_ema",
     "sar_ef",
+    "range_trend_layered",
     "xzzb_flip",
     "xzzb_weekly",
 ]
@@ -141,6 +143,12 @@ _TRIPLE_EMA_PROFILE = StrategyRuntimeProfile(
     signal_only_handler="_run_triple_ema_signal_only",
     local_trade_handler="_run_triple_ema_local_strategy",
 )
+_RANGE_TREND_LAYERED_PROFILE = StrategyRuntimeProfile(
+    family="range_trend_layered",
+    signal_only_handler="",
+    local_trade_handler="",
+    uses_mtf_filter=True,
+)
 _XZZB_BACKTEST_PROFILE = StrategyRuntimeProfile(
     family="xzzb_flip",
     signal_only_handler="",
@@ -152,6 +160,8 @@ _XZZB_WEEKLY_PROFILE = StrategyRuntimeProfile(
 
 
 def get_strategy_runtime_profile(strategy_id: str) -> StrategyRuntimeProfile:
+    if strategy_id == STRATEGY_RANGE_TREND_LAYERED_ID:
+        return _RANGE_TREND_LAYERED_PROFILE
     if strategy_id == STRATEGY_XZZB_WEEKLY_B_ID:
         return _XZZB_WEEKLY_PROFILE
     if strategy_id == "sar_ef":

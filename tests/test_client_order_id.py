@@ -2,7 +2,10 @@ import unittest
 
 from okx_quant.client_order_id import (
     CUSTOM_ORDER_ID_PREFIX,
+    is_session_order_id,
     new_strategy_order_id,
+    session_order_id_matches,
+    session_order_role,
     strategy_order_identity,
     with_custom_order_id_prefix,
 )
@@ -39,6 +42,15 @@ class ClientOrderIdTests(unittest.TestCase):
 
         self.assertEqual(first, strategy_order_identity("S233", "EMA 动态委托做多"))
         self.assertNotEqual(first, strategy_order_identity("S234", "EMA 动态委托做多"))
+
+    def test_session_order_ids_identify_owner_and_order_role(self) -> None:
+        value = new_strategy_order_id(session_id="S233", strategy_name="SAR", role="exit")
+        identity = strategy_order_identity("S233", "SAR")
+
+        self.assertTrue(is_session_order_id(value))
+        self.assertTrue(session_order_id_matches(value, identity))
+        self.assertFalse(session_order_id_matches(value, strategy_order_identity("S234", "SAR")))
+        self.assertEqual(session_order_role(value), "exi")
 
     def test_rr_executor_ids_keep_rebate_prefix_and_remain_deterministic(self) -> None:
         first = RRTradeExecutionService._client_id("plan-1", "entry", revision=0)

@@ -4677,7 +4677,6 @@ class UiStrategySessionsMixin:
                 if select_session:
                     self._focus_session_row(duplicate_session.session_id)
                 raise ValueError(self._format_duplicate_launch_block_message(duplicate_session, imported=False))
-
         session_id = self._next_session_id()
         session_symbol = self._format_strategy_symbol_display(config.inst_id, config.trade_inst_id)
         session_started_at = datetime.now()
@@ -5303,6 +5302,8 @@ class UiStrategySessionsMixin:
         try:
             return self._load_strategy_stop_cleanup_snapshot(session, credentials, environment)
         except Exception as exc:
+            if UiStrategySessionsMixin._uses_durable_strategy_recovery(session.config):
+                raise
             message = str(exc)
             if "50101" not in message or "current environment" not in message:
                 raise
@@ -9987,8 +9988,15 @@ class UiStrategySessionsMixin:
         return run_mode in {"trade", "signal_only"}
 
     @staticmethod
+    def _uses_durable_strategy_recovery(config: StrategyConfig) -> bool:
+        return (
+            getattr(config, "strategy_id", "") in {"sar_ef", STRATEGY_XZZB_WEEKLY_B_ID}
+            and getattr(config, "run_mode", "") == "trade"
+        )
+
+    @staticmethod
     def _strategy_session_supports_position_recovery(config: StrategyConfig) -> bool:
-        if str(getattr(config, "strategy_id", "") or "").strip() == STRATEGY_XZZB_WEEKLY_B_ID:
+        if UiStrategySessionsMixin._uses_durable_strategy_recovery(config):
             return False
         return (
             str(getattr(config, "run_mode", "") or "").strip().lower() == "trade"
@@ -9999,7 +10007,7 @@ class UiStrategySessionsMixin:
         if not session.recovery_supported:
             return False
         trade = session.active_trade
-        if trade is None:
+        if trade is None or UiStrategySessionsMixin._uses_durable_strategy_recovery(session.config):
             return True
         if trade.reconciliation_started:
             return False
@@ -10415,9 +10423,21 @@ class UiStrategySessionsMixin:
                 run_mode_label=record.run_mode_label or _reverse_lookup_label(RUN_MODE_OPTIONS, config.run_mode, ""),
             )
             history_record = getattr(self, "_strategy_history_by_id", {}).get(record.history_record_id)
+            history_ended_reason = str(
+                getattr(history_record, "ended_reason", "") or ""
+            ) if history_record is not None else ""
+            manual_check = (
+                UiStrategySessionsMixin._uses_durable_strategy_recovery(config)
+                and UiStrategySessionsMixin._durable_stop_needs_manual_check(history_ended_reason)
+            )
+            ended_reason = (
+                history_ended_reason
+                if manual_check
+                else "应用关闭后待恢复接管"
+            )
             auto_paused = bool(
                 history_record is not None
-                and "行情条件不满足" in str(getattr(history_record, "ended_reason", "") or "")
+                and "行情条件不满足" in history_ended_reason
             )
             session = StrategySession(
                 session_id=record.session_id,
@@ -10433,9 +10453,9 @@ class UiStrategySessionsMixin:
                 status="待恢复",
                 history_record_id=record.history_record_id or None,
                 stopped_at=record.updated_at or record.started_at,
-                ended_reason="应用关闭后待恢复接管",
+                ended_reason=ended_reason,
                 log_file_path=record.log_file_path,
-                runtime_status="待恢复",
+                runtime_status="待人工核对" if manual_check else "待恢复",
                 recovery_root_dir=record.recovery_root_dir,
                 recovery_supported=self._strategy_session_supports_recovery(config),
                 runtime_state=dict(record.runtime_state),
@@ -10466,7 +10486,13 @@ class UiStrategySessionsMixin:
             self._refresh_session_financials_from_trade_ledger(session)
 
     def _attempt_auto_restore_recoverable_sessions(self) -> None:
-        session_ids = list(self._recoverable_strategy_sessions.keys())
+        sessions = getattr(self, "sessions", {})
+        session_ids = [
+            sid for sid in self._recoverable_strategy_sessions
+            if not UiStrategySessionsMixin._durable_recovery_needs_manual_check(
+                sessions.get(sid)
+            )
+        ]
         if not session_ids:
             return
         root = getattr(self, "root", None)
@@ -10497,6 +10523,7 @@ class UiStrategySessionsMixin:
             and not session.stop_cleanup_in_progress
             and not session.market_condition_paused
             and "用户暂停" not in str(session.ended_reason or "")
+            and not UiStrategySessionsMixin._durable_recovery_needs_manual_check(session)
         }
         if pending:
             self._auto_restore_batch_session_ids = list(pending)
@@ -10504,6 +10531,55 @@ class UiStrategySessionsMixin:
             self._auto_restore_probe_cache = {}
             for sid in pending:
                 self._dispatch_auto_restore_probe(sid)
+
+    @staticmethod
+    def _durable_stop_needs_manual_check(reason: str) -> bool:
+        return any(marker in reason for marker in (
+            "禁止操作",
+            "禁止接管",
+            "未归属",
+            "持仓与记录不一致",
+            "已记录成交不一致",
+            "已记录持仓不一致",
+            "保证金模式发生变化",
+            "创建时间与策略成交时间不符",
+            "无法确认持仓归属",
+            "委托尚未确认终态",
+            "订单尚未终结",
+            "查询订单不存在",
+            "保留意图等待",
+            "需先核清",
+            "需人工核查",
+            "请人工核查",
+            "请核对",
+            "状态版本无效",
+            "已有实盘策略运行",
+            "已有 SAR 策略运行",
+            "WinError 5",
+        ))
+
+    @staticmethod
+    def _durable_recovery_needs_manual_check(session) -> bool:
+        return (
+            session is not None
+            and UiStrategySessionsMixin._uses_durable_strategy_recovery(getattr(session, "config", None))
+            and UiStrategySessionsMixin._durable_stop_needs_manual_check(str(getattr(session, "ended_reason", "") or ""))
+        )
+
+    def _mark_durable_strategy_run_failure(self, session: StrategySession) -> bool:
+        if not UiStrategySessionsMixin._uses_durable_strategy_recovery(session.config):
+            return False
+        reason = getattr(session.engine, "last_run_error", "")
+        if not isinstance(reason, str) or not reason:
+            return False
+        session.status = "待恢复"
+        session.runtime_status = (
+            "待人工核对" if UiStrategySessionsMixin._durable_stop_needs_manual_check(reason) else "待恢复"
+        )
+        session.stopped_at = session.stopped_at or datetime.now()
+        session.ended_reason = reason
+        self._upsert_recoverable_strategy_session(session)
+        return True
 
     def _run_auto_restore_batch_sync(self, session_ids: list[str]) -> None:
         for session_id in session_ids:
@@ -10547,13 +10623,12 @@ class UiStrategySessionsMixin:
         trade_inst_id = (session.config.trade_inst_id or session.config.inst_id or session.symbol).strip().upper()
         if not trade_inst_id:
             return {"ready": False, "reason": "缺少交易标的"}
-        if str(session.config.strategy_id or "").strip() == STRATEGY_XZZB_WEEKLY_B_ID:
+        if UiStrategySessionsMixin._uses_durable_strategy_recovery(session.config):
             return {
                 "ready": True,
                 "credentials": credentials,
                 "trade_inst_id": trade_inst_id,
                 "inst_type": "SWAP",
-                "xzzb_durable_recovery": True,
                 "supports_position_recovery": False,
             }
         try:
@@ -10628,6 +10703,9 @@ class UiStrategySessionsMixin:
 
     def _apply_auto_restore_probe_result(self, session_id: str, probe_result: dict[str, object]) -> None:
         try:
+            sessions = getattr(self, "sessions", {})
+            if UiStrategySessionsMixin._durable_recovery_needs_manual_check(sessions.get(session_id)):
+                return
             if probe_result.get("ready"):
                 cache = getattr(self, "_auto_restore_probe_cache", None)
                 if not isinstance(cache, dict):
@@ -10937,37 +11015,12 @@ class UiStrategySessionsMixin:
             return False
         return True
 
-    def _restart_xzzb_durable_strategy(self, session: StrategySession, credentials: Credentials) -> bool:
-        """Resume XZZB through its own persisted order and position reconciliation."""
+    def _restart_durable_strategy(self, session: StrategySession, credentials: Credentials) -> bool:
+        """Resume through the strategy's own persisted order and position reconciliation."""
         if session.engine.is_running:
             return True
 
-        def _mark_recovery_back_to_running() -> None:
-            session.status = "运行中"
-            session.runtime_status = "等待信号"
-            session.pause_after_cleanup = False
-            session.market_condition_paused = False
-            session.stopped_at = None
-            session.ended_reason = ""
-            self._remove_recoverable_strategy_session(session.session_id)
-            self._upsert_session_row(session)
-            self._sync_strategy_history_from_session(session)
-            self._log_session_message(session, "XZZB B 专属恢复已启动，持仓与挂单由策略持久状态核验。")
-
-        def _run_xzzb_recovery() -> None:
-            entered_runner = False
-            try:
-                session.engine._logger("XZZB B 恢复：跳过通用仓位接管，交由策略持久状态核验。")
-                self.root.after(0, _mark_recovery_back_to_running)
-                entered_runner = True
-                session.engine._run(credentials, session.config)
-            except Exception as exc:
-                session.engine._notify_error(session.config, str(exc))
-                session.engine._logger(f"策略停止，原因：{exc}")
-            finally:
-                if not entered_runner or session.engine._stop_event.is_set():
-                    session.engine._stop_event.set()
-
+        previous_reason = session.ended_reason
         session.status = "恢复中"
         session.runtime_status = "恢复中"
         session.stopped_at = None
@@ -10976,19 +11029,20 @@ class UiStrategySessionsMixin:
         self._upsert_session_row(session)
         self._sync_strategy_history_from_session(session)
         try:
-            session.engine.start_custom(
-                _run_xzzb_recovery,
-                thread_name=f"okx-{STRATEGY_XZZB_WEEKLY_B_ID}-recover",
-            )
+            session.engine.start(credentials, session.config)
         except Exception as exc:
             session.status = "待恢复"
-            session.runtime_status = "待恢复"
+            manual_check = UiStrategySessionsMixin._durable_stop_needs_manual_check(previous_reason or "")
+            session.runtime_status = "待人工核对" if manual_check else "待恢复"
             session.stopped_at = datetime.now()
-            session.ended_reason = "恢复启动失败"
+            session.ended_reason = previous_reason if manual_check else "恢复启动失败"
             self._upsert_session_row(session)
             self._sync_strategy_history_from_session(session)
-            self._enqueue_log(f"{session.log_prefix} XZZB B 恢复启动失败：{exc}")
+            self._enqueue_log(f"{session.log_prefix} 策略恢复启动失败：{exc}")
             return False
+        session.pause_after_cleanup = False
+        session.market_condition_paused = False
+        self._log_session_message(session, "已提交专属恢复请求，持仓与挂单由策略的订单记录核验。")
         return True
 
     def recover_selected_session(self) -> None:
@@ -11002,6 +11056,8 @@ class UiStrategySessionsMixin:
     def _recover_session(self, session_id: str, *, auto: bool) -> bool:
         session = self.sessions.get(session_id)
         if session is None:
+            return False
+        if auto and UiStrategySessionsMixin._durable_recovery_needs_manual_check(session):
             return False
         record = self._recoverable_strategy_sessions.get(session_id)
         auto_restore_probe: dict[str, object] | None = None
@@ -11042,8 +11098,8 @@ class UiStrategySessionsMixin:
             if not auto:
                 self._enqueue_log(f"{session.log_prefix} 缺少交易标的，无法恢复接管。")
             return False
-        if str(session.config.strategy_id or "").strip() == STRATEGY_XZZB_WEEKLY_B_ID:
-            return self._restart_xzzb_durable_strategy(session, credentials)
+        if UiStrategySessionsMixin._uses_durable_strategy_recovery(session.config):
+            return self._restart_durable_strategy(session, credentials)
         inst_type = (
             auto_restore_probe.get("inst_type")
             if auto_restore_probe is not None and auto_restore_probe.get("inst_type") is not None

@@ -1,12 +1,14 @@
 import tempfile
 import time
 import unittest
+import os
 from decimal import Decimal as D
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from okx_quant.models import Candle
+from okx_quant.engine import StrategyEngine
+from okx_quant.models import Candle, Credentials
 from okx_quant import xzzb_weekly_execution as live
 from okx_quant.candle_continuity import bar_step_ms
 from okx_quant.strategies.xzzb_weekly import WEEK
@@ -70,12 +72,22 @@ class FakeClient:
             raise TimeoutError("mock submit timeout after request")
         size = kwargs["size"]
         long = kwargs["side"] == "buy"
+        current = self.position.position if self.position else D("0")
+        signed_order_size = size if long else -size
         if kwargs["reduce_only"]:
-            self.position = None
-            qty = size
+            if current == 0 or (current > 0) == long:
+                qty = D("0")
+            else:
+                qty = min(abs(current), size)
+            remaining = abs(current) - qty
+            self.position = None if remaining == 0 else SimpleNamespace(
+                inst_id="BTC-USDT-SWAP", position=(remaining if current > 0 else -remaining),
+                pos_side="net", avg_price=D("100"), raw={"posId": "p1", "cTime": "1000"},
+            )
         else:
-            self.position = SimpleNamespace(
-                inst_id="BTC-USDT-SWAP", position=size if long else -size,
+            combined = current + signed_order_size
+            self.position = None if combined == 0 else SimpleNamespace(
+                inst_id="BTC-USDT-SWAP", position=combined,
                 pos_side="net", avg_price=D("100"), raw={"posId": "p1", "cTime": "1000"},
             )
             qty = size
@@ -93,6 +105,8 @@ class FakeEngine:
         self._stop_event = StopAfterWait()
         self.logs = []
         self.manual = SimpleNamespace(management_mode="auto")
+        self._session_id = "S901"
+        self._strategy_name = "XZZB B"
 
     def get_manual_trade_control(self):
         return self.manual
@@ -147,6 +161,25 @@ class TestXzzbWeeklyLiveExecution(unittest.TestCase):
         self.credentials = SimpleNamespace(api_key="unused")
         self.signal_instrument = self.instrument
 
+    def test_state_replace_retries_transient_windows_permission_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory) / "state"
+            real_replace = os.replace
+            calls = 0
+
+            def fail_once(source, target):
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    raise PermissionError("temporary Windows file lock")
+                real_replace(source, target)
+
+            with patch("okx_quant.xzzb_weekly_execution.os.replace", side_effect=fail_once):
+                live.write_state(base, {"last_ts": 123})
+            self.assertEqual(live.read_state(base)["last_ts"], 123)
+            self.assertEqual(calls, 2)
+            self.assertEqual(list(Path(directory).glob("*.tmp")), [])
+
     def _run_once(self, client, state=None, target=1, manual=None):
         engine = FakeEngine(client)
         if manual is not None:
@@ -161,6 +194,7 @@ class TestXzzbWeeklyLiveExecution(unittest.TestCase):
                 }
             live.write_state(base, state)
             with patch.object(live, "state_path", return_value=base), \
+                 patch("okx_quant.live_instrument_lock.state_dir_path", return_value=Path(directory)), \
                  patch("okx_quant.strategies.xzzb_weekly.aligned_targets", return_value=[target]), \
                  patch("okx_quant.indicators.atr", return_value=[D("1")] * 300):
                 live.run(engine, self.credentials, self.config, self.signal_instrument, self.instrument)
@@ -208,6 +242,7 @@ class TestXzzbWeeklyLiveExecution(unittest.TestCase):
                 self.assertEqual(len(client.stop_orders), 1)
                 raw = next(iter(client.stop_orders.values()))
                 self.assertEqual(raw["side"], expected_side)
+                self.assertEqual(D(raw["sz"]), D(state["owned"]["qty"]))
                 self.assertEqual(D(raw["slTriggerPx"]), expected_stop)
                 self.assertEqual(raw["slTriggerPxType"], "mark")
                 self.assertTrue(raw["reduceOnly"])
@@ -331,15 +366,49 @@ class TestXzzbWeeklyLiveExecution(unittest.TestCase):
         })
         self.assertTrue(any("人工管理状态" in message for message in engine.logs))
 
-    def test_unowned_external_position_fails_closed(self):
+    def test_same_direction_foreign_position_is_kept_when_strategy_opens_its_share(self):
         client = FakeClient()
         client.position = SimpleNamespace(
             inst_id="BTC-USDT-SWAP", position=D("1"), pos_side="net",
             avg_price=D("100"), raw={"posId": "external", "cTime": "1"},
         )
-        with self.assertRaisesRegex(RuntimeError, "未归属持仓"):
-            self._run_once(client, {"bar": "1D", "atr_period": 10})
+        self._run_once(client, {"bar": "1D", "atr_period": 10, "startup_entry_skip_pending": False})
+        self.assertEqual(len(client.calls), 1)
+        self.assertFalse(client.calls[0]["reduce_only"])
+        self.assertEqual(client.position.position, D("1") + client.calls[0]["size"])
+
+    def test_other_strategy_exit_reduces_only_xzzb_owned_quantity(self):
+        client = FakeClient()
+        client.position = SimpleNamespace(
+            inst_id="BTC-USDT-SWAP", position=D("2"), pos_side="net",
+            avg_price=D("100"), raw={"posId": "shared", "cTime": "1"},
+        )
+        stop_id = "9b182c653bfd49BC" + "a1b2c3xzzd4e5f67"
+        client.stop_orders[stop_id] = {
+            "instId": "BTC-USDT-SWAP", "algoClOrdId": stop_id, "state": "live",
+            "side": "sell", "sz": "1", "slTriggerPx": "97", "slTriggerPxType": "mark",
+            "ordType": "conditional", "slOrdPx": "-1", "reduceOnly": True, "cxlOnClosePos": True,
+        }
+        state = {"bar": "1D", "atr_period": 10, "startup_entry_skip_pending": False, "owned": {
+            "side": "long", "qty": "1", "price": "100", "atr_at_entry": "1",
+            "stop_algo_cl_ord_id": stop_id, "stop_price": "97",
+        }}
+        self._run_once(client, state, target=0)
+        self.assertEqual([call["size"] for call in client.calls if call["reduce_only"]], [D("1")])
+        self.assertEqual(client.position.position, D("1"))
+
+    def test_opposite_entry_does_not_reduce_another_strategy_position(self):
+        client = FakeClient()
+        client.position = SimpleNamespace(
+            inst_id="BTC-USDT-SWAP", position=D("1"), pos_side="net",
+            avg_price=D("100"), raw={"posId": "shared", "cTime": "1"},
+        )
+        _, state = self._run_once(
+            client, {"bar": "1D", "atr_period": 10, "startup_entry_skip_pending": False}, target=-1,
+        )
         self.assertEqual(client.calls, [])
+        self.assertEqual(client.position.position, D("1"))
+        self.assertEqual(state["waiting_for_flat_side"], "short")
 
     def test_history_cursor_pages_older_candles_and_rejects_missing_page(self):
         step = bar_step_ms("1D")

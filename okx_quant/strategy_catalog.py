@@ -26,6 +26,7 @@ STRATEGY_TRIPLE_EMA_ID = "triple_ema_trend"
 STRATEGY_SAR_EF_ID = "sar_ef"
 STRATEGY_TRIPLE_EMA_LONG_ID = "triple_ema_trend_long"
 STRATEGY_TRIPLE_EMA_SHORT_ID = "triple_ema_trend_short"
+STRATEGY_RANGE_TREND_LAYERED_ID = "range_trend_layered"
 
 
 def is_ema_atr_breakout_strategy(strategy_id: str) -> bool:
@@ -144,6 +145,23 @@ ALL_STRATEGY_DEFINITIONS: tuple[StrategyDefinition, ...] = (
         supports_trade=True,
         supports_backtest=True,
         supports_signal_only=True,
+    ),
+    StrategyDefinition(
+        strategy_id=STRATEGY_RANGE_TREND_LAYERED_ID,
+        name="箱体顺势分层策略",
+        summary="高周期定方向，在低周期箱体边界顺势分批进场。",
+        rule_description=(
+            "4小时图用已收盘日线、日线图用已收盘周线 EMA20/30/40 排列过滤方向；"
+            "顺趋势在箱体下沿做多或上沿做空，单趋势段最多6次，风险权重为"
+            "0.5/0.5/1/0.5/0.5/1，固定3ATR止损。移动保护沿用2R手续费保本、"
+            "5R锁4R后逐级锁盈。"
+        ),
+        parameter_hint="回测专用；可导入按品种匹配的最佳周期和ATR参数包。",
+        default_signal_label="双向",
+        allowed_signal_labels=("双向",),
+        supports_trade=False,
+        supports_signal_only=False,
+        supports_backtest=True,
     ),
     StrategyDefinition(
         strategy_id=STRATEGY_TRIPLE_EMA_ID,
@@ -535,6 +553,7 @@ _STRATEGY_IDS_HIDDEN_FROM_LAUNCHER: frozenset[str] = frozenset(
         STRATEGY_BTC_EMA15_MA50_PULLBACK_SHORT_ID,
         STRATEGY_BTC_DAILY_4H_LONG_SHORT_ID,
         STRATEGY_TRIPLE_EMA_ID,
+        STRATEGY_RANGE_TREND_LAYERED_ID,
     }
 )
 _STRATEGY_IDS_HIDDEN_FROM_BACKTEST: frozenset[str] = frozenset(

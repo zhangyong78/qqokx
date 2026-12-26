@@ -25,6 +25,7 @@ class EngineSessionRunner:
             if engine._thread is not None and engine._thread.is_alive():
                 raise RuntimeError("策略已经在运行中")
             engine._stop_event.clear()
+            engine.last_run_error = ""
             resolved_profile_name = credentials.profile_name.strip()
             if resolved_profile_name:
                 engine._api_name = resolved_profile_name
@@ -42,6 +43,7 @@ class EngineSessionRunner:
             if engine._thread is not None and engine._thread.is_alive():
                 raise RuntimeError("策略已经在运行中")
             engine._stop_event.clear()
+            engine.last_run_error = ""
             engine._thread = threading.Thread(
                 target=target,
                 daemon=True,

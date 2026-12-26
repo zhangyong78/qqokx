@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 from decimal import Decimal
@@ -13,6 +14,8 @@ import time
 from okx_quant.app_paths import state_dir_path
 from okx_quant.candle_cache import merge_candles
 from okx_quant.candle_continuity import bar_step_ms
+from okx_quant.client_order_id import is_session_order_id, session_order_id_matches, session_order_role, strategy_order_identity
+from okx_quant.live_instrument_lock import SharedInstrumentBusy, exclusive_live_instrument_session
 
 
 ATR_STOP_MULTIPLIER = Decimal("3")
@@ -49,12 +52,27 @@ def read_state(base: Path) -> dict:
 
 def write_state(base: Path, state: dict) -> None:
     path = Path(str(base) + ".json")
-    temporary = Path(str(base) + ".tmp")
-    with temporary.open("w", encoding="utf-8") as stream:
-        json.dump({"version": 1, **state}, stream, ensure_ascii=False)
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(temporary, path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump({"version": 1, **state}, stream, ensure_ascii=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        for attempt in range(5):
+            try:
+                os.replace(temporary, path)
+                return
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.1 * (attempt + 1))
+    finally:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _position(engine, credentials, config, instrument):
@@ -289,80 +307,61 @@ def _reconcile(engine, credentials, config, instrument, base, state):
             else:
                 state.pop("owned", None)
         state.pop("pending")
-    positions = _position(engine, credentials, config, instrument)
-    if pending:
-        for attempt in range(8):
-            if _positions_match(positions, state.get("owned")):
-                break
-            if attempt == 7 or engine._stop_event.wait(0.5):
-                raise RuntimeError("XZZB B 委托终态已知但最新持仓未收敛，保留意图等待恢复")
-            positions = _position(engine, credentials, config, instrument)
     owned = state.get("owned")
-    if not owned:
-        if positions:
-            raise RuntimeError("XZZB B 发现未归属持仓，禁止接管或下单")
+    positions = _position(engine, credentials, config, instrument)
+    if owned is None:
         if pending:
             write_state(base, state)
         return None
     if not positions and owned.get("stop_algo_cl_ord_id"):
-        raw = None
-        for attempt in range(8):
-            try:
-                raw = engine._client.get_order_algo(
-                    credentials, environment=config.environment, inst_id=instrument.inst_id,
-                    algo_cl_ord_id=owned["stop_algo_cl_ord_id"],
-                )
-            except Exception:
-                raw = None
-            if _record_triggered_stop(engine, base, state, owned, raw or {}):
-                return None
-            if attempt < 7 and engine._stop_event.wait(0.5):
-                break
-    if len(positions) != 1:
-        raise RuntimeError("XZZB B 持仓数量与归属记录不一致，禁止操作")
-    position = positions[0]
-    actual_side = ("long" if position.position > 0 else "short") if position.pos_side == "net" else position.pos_side
-    if actual_side != owned["side"]:
-        raise RuntimeError("XZZB B 持仓方向已变化，禁止操作")
-    if position.avg_price is None or position.avg_price != Decimal(owned["price"]):
-        raise RuntimeError("XZZB B 持仓均价变化或缺失，禁止操作")
-    raw_id = str(position.raw.get("posId") or "")
-    if not raw_id:
-        raise RuntimeError("XZZB B 无法验证持仓身份，禁止操作")
-    if owned.get("pos_id") and owned["pos_id"] != raw_id:
-        raise RuntimeError("XZZB B 持仓身份变化，禁止操作")
-    position_ctime = str(position.raw.get("cTime") or "")
-    if owned.get("pos_ctime") and position_ctime and owned["pos_ctime"] != position_ctime:
-        raise RuntimeError("XZZB B 持仓创建时间变化，禁止操作")
-    if not owned.get("pos_id"):
-        owned["pos_id"] = raw_id
-    if position_ctime and not owned.get("pos_ctime"):
-        owned["pos_ctime"] = position_ctime
-    if not owned.get("pos_id") or not owned.get("pos_ctime"):
-        raise RuntimeError("XZZB B 无法核验持仓身份时间，禁止操作")
-    if owned.get("fill_time") and position_ctime and position_ctime < owned["fill_time"]:
-        raise RuntimeError("XZZB B 持仓早于本策略成交，禁止操作")
-    if owned.get("pos_id") != raw_id or owned.get("pos_ctime") != position_ctime:
-        write_state(base, state)
-    elif pending:
-        write_state(base, state)
-    if abs(position.position) != Decimal(owned["qty"]):
-        stop_id = str(owned.get("stop_algo_cl_ord_id") or "")
+        stop_id = str(owned["stop_algo_cl_ord_id"])
         raw = engine._client.get_order_algo(
             credentials, environment=config.environment, inst_id=instrument.inst_id,
             algo_cl_ord_id=stop_id,
-        ) if stop_id else None
-        filled = _algo_filled_size(raw)
-        remaining = Decimal(owned["qty"]) - filled
-        if (
-            str((raw or {}).get("state") or "").lower() != "effective"
-            or filled <= 0 or remaining != abs(position.position)
-        ):
-            raise RuntimeError("XZZB B 持仓数量已变化且无止损成交可解释，禁止操作")
-        owned["qty"] = str(remaining)
-        owned.pop("stop_algo_cl_ord_id", None)
-        owned.pop("stop_price", None)
-        state["last_stop_partial"] = {"filled_size": str(filled), "actual_price": str(raw.get("actualPx") or "")}
+        )
+        if str((raw or {}).get("state") or "").lower() == "effective":
+            if _algo_filled_size(raw) != Decimal(owned["qty"]):
+                raise RuntimeError("XZZB B 止损成交数量与本策略份额不符，需人工核对")
+            _record_triggered_stop(engine, base, state, owned, raw)
+            return None
+    if len(positions) != 1:
+        raise RuntimeError("XZZB B 本策略持仓与交易所合计持仓不一致，需人工核对")
+    position = positions[0]
+    actual_side = "long" if position.position > 0 else "short"
+    if actual_side != owned["side"]:
+        raise RuntimeError("XZZB B 合计持仓方向与本策略持仓方向不一致，禁止平仓")
+
+    stop_id = str(owned.get("stop_algo_cl_ord_id") or "")
+    if stop_id:
+        raw = engine._client.get_order_algo(
+            credentials, environment=config.environment, inst_id=instrument.inst_id,
+            algo_cl_ord_id=stop_id,
+        )
+        stop_state = str((raw or {}).get("state") or "").lower()
+        if stop_state == "effective":
+            filled = _algo_filled_size(raw)
+            remaining = Decimal(owned["qty"]) - filled
+            if filled <= 0 or remaining < 0:
+                raise RuntimeError("XZZB B 止损成交数量无法确认，保留持仓记录并需人工核对")
+            if remaining == 0:
+                _record_triggered_stop(engine, base, state, owned, raw)
+                return None
+            owned["qty"] = str(remaining)
+            owned.pop("stop_algo_cl_ord_id", None)
+            owned.pop("stop_price", None)
+            state["last_stop_partial"] = {
+                "filled_size": str(filled),
+                "actual_price": str(raw.get("actualPx") or raw.get("avgPx") or ""),
+            }
+            if abs(position.position) < remaining:
+                raise RuntimeError("XZZB B 止损后合计持仓不足本策略剩余数量，需人工核对")
+            write_state(base, state)
+        elif stop_state != "live":
+            raise RuntimeError("XZZB B 本策略止损状态无法确认，暂停操作并核对委托")
+
+    if abs(position.position) < Decimal(owned["qty"]):
+        raise RuntimeError("XZZB B 合计持仓小于本策略持仓数量，禁止超量平仓并需人工核对")
+    if pending:
         write_state(base, state)
     return owned
 
@@ -441,7 +440,7 @@ def run(engine, credentials, config, signal_instrument, instrument):
                 engine._stop_event.wait(cycle_wait)
                 continue
             owned = _reconcile(engine, credentials, config, instrument, base, state)
-            # Refuse all outstanding orders, including unrelated algorithmic orders.
+            # Keep unknown/manual orders blocked while allowing other sessions' tagged orders.
             errors, complete = [], set()
             pending = engine._client.get_pending_orders(
                 credentials, environment=config.environment, inst_types=("SWAP",), limit=100, include_algo=False,
@@ -454,17 +453,27 @@ def run(engine, credentials, config, signal_instrument, instrument):
             )
             algo_pending = [item for item in algo_pending if item.inst_id.upper() == instrument.inst_id.upper()]
             stop_id = str(owned.get("stop_algo_cl_ord_id") or "") if owned else ""
+            from okx_quant.client_order_id import session_order_id_matches, strategy_order_identity
+            own_identity = strategy_order_identity(engine._session_id, engine._strategy_name)
             owned_stop_orders = [
                 item for item in algo_pending
                 if stop_id and (item.algo_client_order_id or item.client_order_id) == stop_id
             ]
-            unrelated_algo_orders = [item for item in algo_pending if item not in owned_stop_orders]
+            other_algo_orders = [item for item in algo_pending if item not in owned_stop_orders]
+            foreign_algo_orders = [
+                item for item in other_algo_orders
+                if (
+                    session_order_id_matches(item.algo_client_order_id or item.client_order_id, own_identity)
+                    or not is_session_order_id(item.algo_client_order_id or item.client_order_id)
+                    or session_order_role(item.algo_client_order_id or item.client_order_id) in {"ent", "exi"}
+                )
+            ]
             if (
                 errors
                 or "SWAP" not in complete
                 or algo_complete != {"conditional", "oco", "trigger", "move_order_stop"}
                 or pending
-                or unrelated_algo_orders
+                or foreign_algo_orders
                 or (stop_id and len(owned_stop_orders) != 1)
             ):
                 raise RuntimeError("XZZB B 无法确认标的无其他委托，禁止操作")
@@ -508,7 +517,12 @@ def run(engine, credentials, config, signal_instrument, instrument):
             ts = ts_values[-1]
             if cursor is not None and cursor > ts:
                 raise RuntimeError("XZZB B 已处理游标晚于最新收盘，需人工核查")
-            if cursor == ts:
+            side = "long" if target == 1 else "short" if target == -1 else None
+            waiting_side = str(state.get("waiting_for_flat_side") or "")
+            if waiting_side and side != waiting_side:
+                state.pop("waiting_for_flat_side", None)
+                waiting_side = ""
+            if cursor == ts and not waiting_side:
                 engine._stop_event.wait(cycle_wait)
                 continue
             first_new = max(0, next((index for index, close_ts in enumerate(ts_values)
@@ -516,7 +530,6 @@ def run(engine, credentials, config, signal_instrument, instrument):
             missed_targets = targets[first_new:]
             if any(value is None for value in missed_targets):
                 raise RuntimeError(f"XZZB B 历史补查缺少可用{confirmation_bar}过滤状态，禁止跳过信号")
-            side = "long" if target == 1 else "short" if target == -1 else None
             blocked_side = str(state.get("blocked_after_stop_side") or "")
             if blocked_side:
                 if side == blocked_side:
@@ -545,40 +558,69 @@ def run(engine, credentials, config, signal_instrument, instrument):
             ))
             if owned and (owned["side"] != side or missed_mismatch):
                 close_side = "sell" if owned["side"] == "long" else "buy"
-                cid = engine._next_client_order_id(role="exit")
-                state["pending"] = {"kind": "exit", "client_id": cid}
-                write_state(base, state)
-                engine._client.place_simple_order(
-                    credentials, config, inst_id=instrument.inst_id, side=close_side,
-                    size=Decimal(owned["qty"]), ord_type="market", pos_side=None,
-                    cl_ord_id=cid, reduce_only=True, instrument=instrument,
-                )
-                owned = _reconcile(engine, credentials, config, instrument, base, state)
+                try:
+                    with exclusive_live_instrument_session(account_uid, config.environment, instrument.inst_id):
+                        latest_owned = _reconcile(engine, credentials, config, instrument, base, state)
+                        if latest_owned:
+                            cid = engine._next_client_order_id(role="exit")
+                            state["pending"] = {"kind": "exit", "client_id": cid}
+                            write_state(base, state)
+                            engine._client.place_simple_order(
+                                credentials, config, inst_id=instrument.inst_id, side=close_side,
+                                size=Decimal(latest_owned["qty"]), ord_type="market", pos_side=None,
+                                cl_ord_id=cid, reduce_only=True, instrument=instrument,
+                            )
+                            owned = _reconcile(engine, credentials, config, instrument, base, state)
+                        else:
+                            owned = None
+                except SharedInstrumentBusy:
+                    engine._stop_event.wait(cycle_wait)
+                    continue
                 if owned:
                     raise RuntimeError("XZZB B 平仓未完成，禁止反手")
             if side and not owned:
-                distance = atr(rows, config.atr_period)[-1]
-                if distance is None or distance <= 0:
-                    raise RuntimeError("XZZB B ATR 无效")
-                size = snap_to_increment(config.risk_amount / (distance * multiplier), instrument.lot_size, "down")
-                if size < instrument.min_size:
-                    raise RuntimeError("XZZB B 计算数量低于最小下单量")
-                cid = engine._next_client_order_id(role="entry")
-                state["pending"] = {
-                    "kind": "entry", "client_id": cid, "side": side,
-                    "atr_at_entry": str(distance),
-                }
-                write_state(base, state)
-                engine._client.place_simple_order(
-                    credentials, config, inst_id=instrument.inst_id,
-                    side="buy" if side == "long" else "sell", size=size,
-                    ord_type="market", pos_side=None, cl_ord_id=cid,
-                    reduce_only=False, instrument=instrument,
-                )
-                owned = _reconcile(engine, credentials, config, instrument, base, state)
-                if not owned:
-                    raise RuntimeError("XZZB B 开仓没有确认成交")
-                _ensure_atr_stop(engine, credentials, config, instrument, base, state, owned, distance)
+                try:
+                    with exclusive_live_instrument_session(account_uid, config.environment, instrument.inst_id):
+                        current_owned = _reconcile(engine, credentials, config, instrument, base, state)
+                        aggregate = _position(engine, credentials, config, instrument)
+                        aggregate_side = (
+                            "long" if aggregate[0].position > 0 else "short"
+                        ) if len(aggregate) == 1 else None
+                        if current_owned:
+                            owned = current_owned
+                        elif aggregate and (aggregate_side is None or aggregate_side != side):
+                            if state.get("waiting_for_flat_side") != side:
+                                engine._logger(
+                                    f"XZZB B 反向信号已记录 | 等待账户原方向合计仓位平完后再开{side}"
+                                )
+                            state["waiting_for_flat_side"] = side
+                        else:
+                            state.pop("waiting_for_flat_side", None)
+                            distance = atr(rows, config.atr_period)[-1]
+                            if distance is None or distance <= 0:
+                                raise RuntimeError("XZZB B ATR 无效")
+                            size = snap_to_increment(config.risk_amount / (distance * multiplier), instrument.lot_size, "down")
+                            if size < instrument.min_size:
+                                raise RuntimeError("XZZB B 计算数量低于最小下单量")
+                            cid = engine._next_client_order_id(role="entry")
+                            state["pending"] = {
+                                "kind": "entry", "client_id": cid, "side": side,
+                                "atr_at_entry": str(distance),
+                            }
+                            write_state(base, state)
+                            engine._client.place_simple_order(
+                                credentials, config, inst_id=instrument.inst_id,
+                                side="buy" if side == "long" else "sell", size=size,
+                                ord_type="market", pos_side=None, cl_ord_id=cid,
+                                reduce_only=False, instrument=instrument,
+                            )
+                            owned = _reconcile(engine, credentials, config, instrument, base, state)
+                            if not owned:
+                                raise RuntimeError("XZZB B 开仓没有确认成交")
+                            _ensure_atr_stop(engine, credentials, config, instrument, base, state, owned, distance)
+                except SharedInstrumentBusy:
+                    engine._stop_event.wait(cycle_wait)
+                    continue
             state["last_ts"] = ts
             write_state(base, state)
             engine._logger(f"XZZB B 已处理收盘 | ts={ts} | 目标={side or '空仓'}")

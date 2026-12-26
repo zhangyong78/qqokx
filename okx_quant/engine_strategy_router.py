@@ -52,6 +52,7 @@ class EngineStrategyRouter:
                     trade_instrument,
                 )
         except Exception as exc:
+            engine.last_run_error = str(exc).strip() or type(exc).__name__
             engine._notify_error(config, str(exc))
             engine._logger(f"策略停止，原因：{exc}")
         finally:

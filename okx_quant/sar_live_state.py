@@ -3,6 +3,8 @@ import hashlib
 import json
 import os
 import sqlite3
+import tempfile
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -23,12 +25,30 @@ def read_state(path: Path):
 
 def write_state(path: Path, state):
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(".tmp")
-    with temporary.open("w", encoding="utf-8") as stream:
-        json.dump(state, stream, ensure_ascii=False)
-        stream.flush()
-        os.fsync(stream.fileno())
-    temporary.replace(path)
+    fd, temporary_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent),
+    )
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(state, stream, ensure_ascii=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        for attempt in range(5):
+            try:
+                os.replace(temporary, path)
+                return
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                # Windows scanners/readers may briefly deny replacement of an
+                # existing state file. Retry the already-flushed snapshot.
+                time.sleep(0.1 * (attempt + 1))
+    finally:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 @contextmanager

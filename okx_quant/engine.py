@@ -536,6 +536,7 @@ class StrategyEngine:
         self._trade_settlement_waiter = trade_settlement_waiter
         self._thread: threading.Thread | None = None
         self._stop_event = threading.Event()
+        self.last_run_error = ""
         self._lock = threading.Lock()
         self._order_ref_counter = 0
         self._manual_trade_control = ManualTradeControlState()
@@ -3501,10 +3502,14 @@ class StrategyEngine:
 
     def _run_sar_ef_local_strategy(self, credentials, config, signal_instrument, trade_instrument):
         from okx_quant.sar_live_state import exclusive_session, state_path
+        try:
+            account_config = self._client.get_account_config(credentials, environment=config.environment)
+        except Exception as exc:
+            raise RuntimeError("SAR 实盘读取 OKX 账户配置失败，拒绝启动") from exc
         with exclusive_session(state_path(credentials, config)):
-            self._run_sar_ef_locked_strategy(credentials, config, signal_instrument, trade_instrument)
+            self._run_sar_ef_locked_strategy(credentials, config, signal_instrument, trade_instrument, account_config)
 
-    def _run_sar_ef_locked_strategy(self, credentials, config, signal_instrument, trade_instrument):
+    def _run_sar_ef_locked_strategy(self, credentials, config, signal_instrument, trade_instrument, account_config):
         from okx_quant.sar_live_state import state_path, read_state, write_state
         from okx_quant.candle_continuity import bar_step_ms
         if resolve_trade_inst_id(config) != config.inst_id:
@@ -3516,14 +3521,10 @@ class StrategyEngine:
             raise RuntimeError("SAR 合约精度或最小下单量无效")
         if not config.risk_amount or config.risk_amount <= 0:
             raise ValueError("SAR 策略需要固定风险金")
-        get_account_config = getattr(self._client, "_get_account_config_cached", None)
-        if not callable(get_account_config):
-            raise RuntimeError("SAR 实盘无法验证 OKX 实际持仓模式，拒绝启动")
-        try:
-            account_config = get_account_config(credentials, config)
-        except Exception as exc:
-            raise RuntimeError("SAR 实盘读取 OKX 实际持仓模式失败，拒绝启动") from exc
         account_mode = str(getattr(account_config, "position_mode", "") or "").strip().lower()
+        account_uid = str((account_config.raw or {}).get("uid") or "").strip()
+        if not account_uid:
+            raise RuntimeError("SAR 无法读取 OKX 账户 UID，禁止自动下单")
         account_position_mode = {
             "net_mode": "net",
             "long_short_mode": "long_short",
@@ -3617,34 +3618,12 @@ class StrategyEngine:
             positions = self._get_positions_with_retry(credentials, config, inst_type=trade_instrument.inst_type)
             matching = [p for p in positions if p.inst_id == trade_instrument.inst_id and p.position != 0]
             if not owned:
-                if matching:
-                    raise RuntimeError("SAR 发现未归属本策略的仓位")
                 return None
-            if len(matching) != 1:
+            if len(matching) != 1 or abs(matching[0].position) < Decimal(owned["size"]):
                 raise RuntimeError("SAR 实际持仓与记录不一致")
             actual = matching[0]
             side = owned["side"]
-            active_pos_id = str(actual.raw.get("posId") or "")
-            expected_pos_id = str(owned.get("pos_id") or "")
-            if expected_pos_id and active_pos_id and expected_pos_id != active_pos_id:
-                raise RuntimeError("SAR 当前持仓 posId 与已记录成交不一致")
-            active_ctime = str(actual.raw.get("cTime") or "")
-            expected_ctime = str(owned.get("position_ctime") or "")
-            if expected_ctime and active_ctime and expected_ctime != active_ctime:
-                raise RuntimeError("SAR 当前持仓 cTime 与已记录持仓不一致")
-            if not expected_pos_id and not expected_ctime and active_ctime:
-                try:
-                    if abs(int(active_ctime) - int(owned["ts"])) > 120_000:
-                        raise RuntimeError("SAR 持仓创建时间与策略成交时间不符，疑似人工换仓")
-                except (TypeError, ValueError):
-                    raise RuntimeError("SAR 持仓创建时间无效，无法确认持仓归属")
-                owned["position_ctime"] = active_ctime
-                if active_pos_id:
-                    owned["pos_id"] = active_pos_id
-                save()
-            if (abs(actual.position) != Decimal(owned["size"])
-                or actual.avg_price != Decimal(owned["price"])
-                or (actual.pos_side in ("long", "short") and actual.pos_side !=
+            if ((actual.pos_side in ("long", "short") and actual.pos_side !=
                     ("long" if side == "buy" else "short"))
                 or (actual.pos_side == "net" and (actual.position > 0) != (side == "buy"))
                 or actual.mgn_mode != config.trade_mode):
@@ -3657,17 +3636,50 @@ class StrategyEngine:
             orders = self._client.get_pending_orders(credentials, environment=config.environment,
                 inst_types=(trade_instrument.inst_type,), inst_id=trade_instrument.inst_id,
                 include_algo=True)
-            if orders:
-                raise RuntimeError("SAR 发现该标的未完成委托，请核对后继续")
+            from okx_quant.client_order_id import (
+                is_session_order_id,
+                session_order_id_matches,
+                session_order_role,
+                strategy_order_identity,
+            )
+            own_identity = strategy_order_identity(self._session_id, self._strategy_name)
+            blocking_orders = [
+                order for order in orders
+                if (
+                    session_order_id_matches(
+                        order.client_order_id or order.algo_client_order_id, own_identity,
+                    )
+                    or not is_session_order_id(order.client_order_id or order.algo_client_order_id)
+                    or (
+                        not order.algo_client_order_id
+                        or session_order_role(order.algo_client_order_id or order.client_order_id) in {"ent", "exi"}
+                    )
+                )
+            ]
+            if blocking_orders:
+                raise RuntimeError("SAR 发现本策略或无法归属的未完成委托，请核对后继续")
 
         def close_owned_position(position, signal_ts):
-            ensure_no_pending_orders()
-            cid = self._next_client_order_id(role="exit")
-            state["pending"] = dict(id=cid, role="exit", signal=signal_ts)
-            save()
-            self._place_entry_order(credentials, config, trade_instrument, position.close_side,
-                position.size, position.pos_side, cl_ord_id=cid, label="平仓报单")
-            reconcile()
+            from okx_quant.live_instrument_lock import SharedInstrumentBusy, exclusive_live_instrument_session
+            while not self._stop_event.is_set():
+                try:
+                    with exclusive_live_instrument_session(account_uid, config.environment, trade_instrument.inst_id):
+                        ensure_no_pending_orders()
+                        position = owned_position()
+                        if position is None:
+                            return None
+                        cid = self._next_client_order_id(role="exit")
+                        state["pending"] = dict(id=cid, role="exit", signal=signal_ts)
+                        save()
+                        self._place_entry_order(credentials, config, trade_instrument, position.close_side,
+                            position.size, position.pos_side, cl_ord_id=cid, label="平仓报单")
+                        reconcile()
+                    break
+                except SharedInstrumentBusy:
+                    self._logger("SAR 等待另一策略完成同标的委托，再按本策略持仓数量平仓")
+                    self._stop_event.wait(config.poll_seconds)
+            else:
+                raise RuntimeError("SAR 停止前未能取得同标的委托锁，保留持仓等待恢复")
             remaining = owned_position()
             if remaining is None:
                 state.pop("sar_atr_stop_cursor", None)
@@ -3737,6 +3749,65 @@ class StrategyEngine:
             if last is None:
                 last = confirmed[-2].ts
             position = owned_position()
+            waiting_entry = state.get("waiting_for_flat_entry")
+            if waiting_entry:
+                newer_events = [event for event in events if event[0] > int(waiting_entry["signal_ts"])]
+                if newer_events and (1 if newer_events[-1][1] > 0 else -1) != int(waiting_entry["side_sign"]):
+                    state.pop("waiting_for_flat_entry", None)
+                    save()
+                    waiting_entry = None
+                if waiting_entry:
+                    from okx_quant.live_instrument_lock import SharedInstrumentBusy, exclusive_live_instrument_session
+                    try:
+                        with exclusive_live_instrument_session(account_uid, config.environment, trade_instrument.inst_id):
+                            ensure_no_pending_orders()
+                            aggregate = [
+                                item for item in self._get_positions_with_retry(
+                                    credentials, config, inst_type=trade_instrument.inst_type,
+                                )
+                                if item.inst_id == trade_instrument.inst_id and item.position != 0
+                            ]
+                            side_sign = int(waiting_entry["side_sign"])
+                            if aggregate and (
+                                len(aggregate) != 1
+                                or (aggregate[0].position > 0) != (side_sign > 0)
+                            ):
+                                pass
+                            else:
+                                from okx_quant.indicators import true_ranges
+                                ranges = true_ranges(confirmed)
+                                volatility = ranges[0]
+                                for tr in ranges:
+                                    volatility = (volatility * (config.atr_period - 1) + tr) / config.atr_period
+                                trade_side = resolve_entry_side(
+                                    "long" if side_sign > 0 else "short", config.entry_side_mode,
+                                )
+                                pos_side = resolve_open_pos_side(config, trade_side)
+                                self._estimate_trade_entry_price_with_retry(trade_instrument, trade_side)
+                                raw = config.risk_amount / (volatility * _instrument_price_delta_multiplier(trade_instrument))
+                                size = snap_to_increment(raw, trade_instrument.lot_size, "down")
+                                if size >= trade_instrument.min_size:
+                                    cid = self._next_client_order_id(role="entry")
+                                    state["pending"] = dict(
+                                        id=cid, role="entry", side=trade_side, pos_side=pos_side,
+                                        signal=int(waiting_entry["signal_ts"]), ts=int(time.time() * 1000),
+                                        atr=str(volatility),
+                                    )
+                                    state.pop("waiting_for_flat_entry", None)
+                                    save()
+                                    self._place_entry_order(
+                                        credentials, config, trade_instrument, trade_side, size, pos_side,
+                                        cl_ord_id=cid,
+                                    )
+                                    reconcile()
+                                    position = owned_position()
+                                else:
+                                    state.pop("waiting_for_flat_entry", None)
+                                    self._logger("SAR 等待反向开仓数量低于最小下单量，取消等待单")
+                                    save()
+                    except SharedInstrumentBusy:
+                        self._stop_event.wait(config.poll_seconds)
+                        continue
             if position is not None:
                 from okx_quant.strategies.sar_ef import atr_stop_price, atr_stop_touched
                 position_state = state["position"]
@@ -3898,17 +3969,44 @@ class StrategyEngine:
                         self._logger("SAR 数量低于最小下单量，跳过开仓")
                     else:
                         owned_position()
-                        ensure_no_pending_orders()
-                        cid = self._next_client_order_id(role="entry")
-                        state["pending"] = dict(id=cid, role="entry", side=trade_side, pos_side=pos_side,
-                                                signal=ts, ts=ts + bar_step_ms(config.bar),
-                                                entry_bar_ts=ts + bar_step_ms(config.bar),
-                                                atr=str(volatility))
-                        save()
-                        self._place_entry_order(credentials, config, trade_instrument, trade_side, size, pos_side,
-                                                cl_ord_id=cid)
-                        reconcile()
-                        position = owned_position()
+                        from okx_quant.live_instrument_lock import SharedInstrumentBusy, exclusive_live_instrument_session
+                        try:
+                            with exclusive_live_instrument_session(account_uid, config.environment, trade_instrument.inst_id):
+                                ensure_no_pending_orders()
+                                aggregate = [
+                                    item for item in self._get_positions_with_retry(
+                                        credentials, config, inst_type=trade_instrument.inst_type,
+                                    )
+                                    if item.inst_id == trade_instrument.inst_id and item.position != 0
+                                ]
+                                if aggregate and (
+                                    len(aggregate) != 1
+                                    or (aggregate[0].position > 0) != (trade_side == "buy")
+                                ):
+                                    state["waiting_for_flat_entry"] = {
+                                        "side_sign": side,
+                                        "signal_ts": ts,
+                                    }
+                                    save()
+                                    self._logger("SAR 反向信号已记录 | 等待账户原方向合计仓位平完后再开仓")
+                                else:
+                                    cid = self._next_client_order_id(role="entry")
+                                    state["pending"] = dict(id=cid, role="entry", side=trade_side, pos_side=pos_side,
+                                                            signal=ts, ts=ts + bar_step_ms(config.bar),
+                                                            entry_bar_ts=ts + bar_step_ms(config.bar),
+                                                            atr=str(volatility))
+                                    save()
+                                    self._place_entry_order(credentials, config, trade_instrument, trade_side, size, pos_side,
+                                                            cl_ord_id=cid)
+                                    reconcile()
+                                    position = owned_position()
+                        except SharedInstrumentBusy:
+                            state["waiting_for_flat_entry"] = {
+                                "side_sign": side,
+                                "signal_ts": ts,
+                            }
+                            save()
+                            self._logger("SAR 同标的委托正由另一策略处理，保留本次信号并稍后重试")
                 last = ts
                 state["last"] = ts
                 save()

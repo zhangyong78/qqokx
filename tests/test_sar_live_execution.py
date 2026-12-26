@@ -55,7 +55,7 @@ class SarLiveExecutionTest(unittest.TestCase):
 
     def test_account_position_mode_is_adopted_for_new_sar_session(self):
         client = SimpleNamespace(
-            _get_account_config_cached=Mock(return_value=SimpleNamespace(position_mode="long_short_mode")),
+            get_account_config=Mock(return_value=SimpleNamespace(position_mode="long_short_mode", raw={"uid": "mock-account"})),
             get_pending_orders=Mock(return_value=[]),
         )
         engine = self.make_engine(client)
@@ -66,9 +66,10 @@ class SarLiveExecutionTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             state_file = Path(directory) / "sar.json"
-            with patch.object(sar_live_state, "state_path", return_value=state_file), \
+            with patch("okx_quant.live_instrument_lock.state_dir_path", return_value=Path(directory)), \
+                 patch.object(sar_live_state, "state_path", return_value=state_file), \
                  patch("okx_quant.strategies.sar_ef.decisions", return_value=[]):
-                engine._run_sar_ef_locked_strategy(CREDS, config("net"), INSTRUMENT, INSTRUMENT)
+                engine._run_sar_ef_local_strategy(CREDS, config("net"), INSTRUMENT, INSTRUMENT)
 
             state = sar_live_state.read_state(state_file)
 
@@ -78,7 +79,7 @@ class SarLiveExecutionTest(unittest.TestCase):
 
     def test_first_fresh_entry_after_startup_is_skipped_and_persisted(self):
         client = SimpleNamespace(
-            _get_account_config_cached=Mock(return_value=SimpleNamespace(position_mode="net_mode")),
+            get_account_config=Mock(return_value=SimpleNamespace(position_mode="net_mode", raw={"uid": "mock-account"})),
             get_pending_orders=Mock(return_value=[]),
         )
         engine = self.make_engine(client)
@@ -90,16 +91,47 @@ class SarLiveExecutionTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             state_file = Path(directory) / "sar.json"
-            with patch.object(sar_live_state, "state_path", return_value=state_file), \
+            with patch("okx_quant.live_instrument_lock.state_dir_path", return_value=Path(directory)), \
+                 patch.object(sar_live_state, "state_path", return_value=state_file), \
                  patch("okx_quant.strategies.sar_ef.decisions", return_value=[(54, 1, D("10"))]), \
                  patch("okx_quant.engine.time.time", return_value=(55 * HOUR + 1_000) / 1000):
-                engine._run_sar_ef_locked_strategy(CREDS, config(), INSTRUMENT, INSTRUMENT)
+                engine._run_sar_ef_local_strategy(CREDS, config(), INSTRUMENT, INSTRUMENT)
 
             state = sar_live_state.read_state(state_file)
 
         engine._place_entry_order.assert_not_called()
         self.assertTrue(state["startup_entry_skip_done"])
         self.assertTrue(any("首次有效开仓机会按启动规则跳过" in message for message in messages))
+
+    def test_opposite_signal_waits_for_shared_net_position_without_submitting_order(self):
+        client = SimpleNamespace(
+            get_account_config=Mock(return_value=SimpleNamespace(position_mode="net_mode", raw={"uid": "mock-account"})),
+            get_pending_orders=Mock(return_value=[]),
+        )
+        engine = self.make_engine(client)
+        engine._stop_event = StopAfterWait()
+        engine._get_positions_with_retry = Mock(return_value=[position("1")])
+        engine._estimate_trade_entry_price_with_retry = Mock(return_value=D("100"))
+        engine._place_entry_order = Mock()
+        from okx_quant import sar_live_state
+
+        with tempfile.TemporaryDirectory() as directory:
+            state_file = Path(directory) / "sar.json"
+            with patch("okx_quant.live_instrument_lock.state_dir_path", return_value=Path(directory)), \
+                 patch.object(sar_live_state, "state_path", return_value=state_file), \
+                 patch("okx_quant.strategies.sar_ef.decisions", return_value=[(54, -1, D("10"))]), \
+                 patch("okx_quant.engine.time.time", return_value=(55 * HOUR + 1_000) / 1000):
+                sar_live_state.write_state(state_file, {
+                    "signature": ["1H", "E", 10, "100", "cross", "net"],
+                    "last": 53 * HOUR,
+                    "startup_entry_skip_done": True,
+                })
+                engine._run_sar_ef_local_strategy(CREDS, config(), INSTRUMENT, INSTRUMENT)
+
+            state = sar_live_state.read_state(state_file)
+
+        engine._place_entry_order.assert_not_called()
+        self.assertEqual(state["waiting_for_flat_entry"], {"side_sign": -1, "signal_ts": 54 * HOUR})
 
     def test_sar_exit_order_is_submitted_reduce_only(self):
         submitted = []
@@ -118,7 +150,7 @@ class SarLiveExecutionTest(unittest.TestCase):
 
     def test_three_atr_intrabar_move_closes_long_immediately(self):
         client = SimpleNamespace(
-            _get_account_config_cached=Mock(return_value=SimpleNamespace(position_mode="net_mode")),
+            get_account_config=Mock(return_value=SimpleNamespace(position_mode="net_mode", raw={"uid": "mock-account"})),
             get_pending_orders=Mock(return_value=[]),
         )
         engine = self.make_engine(client)
@@ -131,7 +163,9 @@ class SarLiveExecutionTest(unittest.TestCase):
         price_rows = [*live_rows, current]
         engine._dynamic_stop_candle_page = Mock(return_value=price_rows)
         engine._get_trigger_price_with_retry = Mock(return_value=D("92"))
-        state_file_position = position("1")
+        # The exchange net position includes one SAR unit plus one other
+        # strategy's unit. SAR must reduce only its own recorded unit.
+        state_file_position = position("2")
         submitted = []
 
         def place(_credentials, _config, _instrument, side, size, pos_side, *, cl_ord_id, label=""):
@@ -144,12 +178,13 @@ class SarLiveExecutionTest(unittest.TestCase):
             raw={"fillTime": "200000000"},
         ))
         engine._get_positions_with_retry = Mock(side_effect=lambda *_args, **_kwargs:
-            [state_file_position] if len(submitted) == 0 else [])
+            [state_file_position] if len(submitted) == 0 else [position("1")])
 
         from okx_quant import sar_live_state
         with tempfile.TemporaryDirectory() as directory:
             state_file = Path(directory) / "sar.json"
-            with patch.object(sar_live_state, "state_path", return_value=state_file), \
+            with patch("okx_quant.live_instrument_lock.state_dir_path", return_value=Path(directory)), \
+                 patch.object(sar_live_state, "state_path", return_value=state_file), \
                  patch("okx_quant.strategies.sar_ef.decisions", return_value=[]):
                 sar_live_state.write_state(state_file, {
                     "signature": ["1H", "E", 10, "100", "cross", "net"],
@@ -157,10 +192,11 @@ class SarLiveExecutionTest(unittest.TestCase):
                     "position": {"id": "entry-1", "cid": "entry-cid", "size": "1", "price": "100",
                                  "side": "buy", "ts": 10_000_000, "pos_side": None},
                 })
-                engine._run_sar_ef_locked_strategy(CREDS, config(), INSTRUMENT, INSTRUMENT)
+                engine._run_sar_ef_local_strategy(CREDS, config(), INSTRUMENT, INSTRUMENT)
 
-        self.assertEqual(len(submitted), 1)
+        self.assertEqual(len(submitted), 1, messages)
         self.assertEqual((submitted[0][0], submitted[0][3]), ("sell", "平仓报单"))
+        self.assertEqual(submitted[0][1], D("1"))
         self.assertTrue(any("开仓时3倍ATR固定止损" in message for message in messages))
 
     def test_entry_candle_minute_backfill_detects_brief_adverse_crossing(self):
@@ -183,7 +219,7 @@ class SarLiveExecutionTest(unittest.TestCase):
 
     def test_account_mode_matching_uses_long_short_pos_side_for_entry(self):
         client = SimpleNamespace(
-            _get_account_config_cached=Mock(return_value=SimpleNamespace(position_mode="long_short_mode")),
+            get_account_config=Mock(return_value=SimpleNamespace(position_mode="long_short_mode", raw={"uid": "mock-account"})),
             get_pending_orders=Mock(return_value=[]),
         )
         engine = self.make_engine(client)
@@ -217,11 +253,12 @@ class SarLiveExecutionTest(unittest.TestCase):
                 "last": 53 * HOUR,
                 "startup_entry_skip_done": True,
             })
-            with patch.object(sar_live_state, "state_path", return_value=state_file), \
+            with patch("okx_quant.live_instrument_lock.state_dir_path", return_value=Path(directory)), \
+                 patch.object(sar_live_state, "state_path", return_value=state_file), \
                  patch("okx_quant.strategies.sar_ef.decisions",
                        return_value=[(54, 1, D("10"))]), \
                  patch("okx_quant.engine.time.time", return_value=fill_time / 1000):
-                engine._run_sar_ef_locked_strategy(CREDS, config("net"), INSTRUMENT, INSTRUMENT)
+                engine._run_sar_ef_local_strategy(CREDS, config("net"), INSTRUMENT, INSTRUMENT)
 
         self.assertEqual(len(submitted), 1)
         self.assertEqual((submitted[0][0], submitted[0][2]), ("buy", "long"))
@@ -229,7 +266,7 @@ class SarLiveExecutionTest(unittest.TestCase):
 
     def test_partial_exit_recovery_only_reduces_remaining_position(self):
         client = SimpleNamespace(
-            _get_account_config_cached=Mock(return_value=SimpleNamespace(position_mode="net_mode")),
+            get_account_config=Mock(return_value=SimpleNamespace(position_mode="net_mode", raw={"uid": "mock-account"})),
             get_pending_orders=Mock(return_value=[]),
         )
         engine = self.make_engine(client)
@@ -263,10 +300,11 @@ class SarLiveExecutionTest(unittest.TestCase):
                              "side": "buy", "ts": 10_000_000, "pos_side": None},
             }
             from okx_quant import sar_live_state
-            with patch.object(sar_live_state, "state_path", return_value=state_file), \
+            with patch("okx_quant.live_instrument_lock.state_dir_path", return_value=Path(directory)), \
+                 patch.object(sar_live_state, "state_path", return_value=state_file), \
                  patch("okx_quant.strategies.sar_ef.decisions", return_value=[]):
                 sar_live_state.write_state(state_file, state)
-                engine._run_sar_ef_locked_strategy(CREDS, config(), INSTRUMENT, INSTRUMENT)
+                engine._run_sar_ef_local_strategy(CREDS, config(), INSTRUMENT, INSTRUMENT)
 
                 engine._stop_event = StopAfterWait()
                 engine._get_candles_with_retry.side_effect = lambda *_args, **_kwargs: [
@@ -275,7 +313,7 @@ class SarLiveExecutionTest(unittest.TestCase):
                 ]
                 # The exit recovery path runs before candles. The remaining unit is closed,
                 # and the patched decision stream contains no fresh signal to reverse into.
-                engine._run_sar_ef_locked_strategy(CREDS, config(), INSTRUMENT, INSTRUMENT)
+                engine._run_sar_ef_local_strategy(CREDS, config(), INSTRUMENT, INSTRUMENT)
 
             self.assertEqual(close_calls, [D("2"), D("1")])
             self.assertEqual(actual_size[0], 0)

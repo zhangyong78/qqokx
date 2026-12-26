@@ -13,6 +13,7 @@ from okx_quant.strategy_catalog import (
     STRATEGY_BTC_EMA15_MA50_PULLBACK_SHORT_ID,
     STRATEGY_BTC_EMA55_SLOPE_SHORT_ID,
     STRATEGY_BODY_RETEST_SHORT_ID,
+    STRATEGY_RANGE_TREND_LAYERED_ID,
     STRATEGY_CROSS_ID,
     STRATEGY_DYNAMIC_ID,
     STRATEGY_DYNAMIC_LONG_ID,
@@ -675,6 +676,25 @@ STRATEGY_PARAMETER_PROFILES: dict[str, StrategyParameterProfile] = {
 }
 
 _TRIPLE_EMA_BASE_PROFILE = STRATEGY_PARAMETER_PROFILES[STRATEGY_TRIPLE_EMA_ID]
+STRATEGY_PARAMETER_PROFILES[STRATEGY_RANGE_TREND_LAYERED_ID] = StrategyParameterProfile(
+    strategy_id=STRATEGY_RANGE_TREND_LAYERED_ID,
+    parameter_keys=(
+        "bar", "signal_mode", "ema_type", "ema_period", "trend_ema_type",
+        "trend_ema_period", "big_ema_period", "atr_period", "atr_stop_multiplier",
+        "take_profit_mode", "max_entries_per_trend", "dynamic_two_r_break_even",
+        "dynamic_break_even_trigger_r", "dynamic_protection_rules", "dynamic_fee_offset_enabled",
+    ),
+    fixed_values={
+        "signal_mode": "both",
+        "ema_type": "ema",
+        "ema_period": 20,
+        "trend_ema_type": "ema",
+        "trend_ema_period": 30,
+        "big_ema_period": 40,
+        "atr_stop_multiplier": "3",
+        "max_entries_per_trend": 6,
+    },
+)
 STRATEGY_PARAMETER_PROFILES[STRATEGY_XZZB_WEEKLY_B_ID] = replace(
     _TRIPLE_EMA_BASE_PROFILE,
     strategy_id=STRATEGY_XZZB_WEEKLY_B_ID,

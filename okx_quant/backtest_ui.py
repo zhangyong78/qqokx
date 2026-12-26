@@ -78,6 +78,7 @@ from okx_quant.strategy_catalog import (
     STRATEGY_DYNAMIC_ID,
     STRATEGY_EMA55_SLOPE_SHORT_ID,
     STRATEGY_XZZB_WEEKLY_B_ID,
+    STRATEGY_RANGE_TREND_LAYERED_ID,
     StrategyDefinition,
     get_strategy_definition,
     is_triple_ema_strategy,
@@ -4373,7 +4374,9 @@ class BacktestWindow:
         )
 
         if _backtest_uses_mtf_filter(config.strategy_id):
-            filter_limit = min(MAX_BACKTEST_CANDLES, max(800, candle_limit if candle_limit > 0 else len(primary_candles)))
+            filter_limit = (
+                0 if candle_limit <= 0 else min(MAX_BACKTEST_CANDLES, max(800, candle_limit))
+            )
             filter_candles = _load_backtest_candles(
                 self.client,
                 config.resolved_mtf_filter_inst_id(),
@@ -5379,6 +5382,11 @@ class BacktestWindow:
             )
         if strategy_id == STRATEGY_XZZB_WEEKLY_B_ID:
             mtf_filter_bar = XZZB_CONFIRMATION_LABEL_TO_BAR.get(self.mtf_filter_bar.get())
+        elif strategy_id == STRATEGY_RANGE_TREND_LAYERED_ID:
+            selected_bar = _backtest_bar_value_from_label(self.bar_label.get())
+            if selected_bar not in {"4H", "1D"}:
+                raise ValueError("箱体顺势分层策略仅支持4小时和日线回测。")
+            mtf_filter_bar = "1D" if selected_bar == "4H" else "1W"
         elif strategy_uses_parameter(definition.strategy_id, "mtf_filter_bar"):
             mtf_filter_bar = str(
                 self._resolve_strategy_parameter_value(
@@ -5598,7 +5606,7 @@ class BacktestWindow:
             atr_period=self._parse_positive_int(self.atr_period.get(), "ATR 周期"),
             atr_stop_multiplier=(
                 Decimal("3")
-                if strategy_id == STRATEGY_XZZB_WEEKLY_B_ID
+                if strategy_id in {STRATEGY_XZZB_WEEKLY_B_ID, STRATEGY_RANGE_TREND_LAYERED_ID}
                 else
                 self._parse_nonnegative_decimal(self.stop_atr.get(), "初始止损 ATR 倍数")
                 if is_triple_ema_strategy(strategy_id) or strategy_id == "sar_ef"

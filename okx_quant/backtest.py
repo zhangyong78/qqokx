@@ -77,6 +77,7 @@ from okx_quant.strategy_catalog import (
     STRATEGY_BTC_EMA55_SLOPE_SHORT_ID,
     STRATEGY_CROSS_ID,
     STRATEGY_DYNAMIC_ID,
+    STRATEGY_RANGE_TREND_LAYERED_ID,
     STRATEGY_TRIPLE_EMA_ID,
     is_adaptive_ema_rail_strategy,
     is_btc_ema15_ma50_pullback_long_strategy,
@@ -85,6 +86,10 @@ from okx_quant.strategy_catalog import (
     is_triple_ema_strategy,
     resolve_dynamic_signal_mode,
     resolve_triple_ema_signal_mode,
+)
+from okx_quant.strategies.general_trade_plan import (
+    GeneralTradePlanConfig,
+    evaluate_general_trade_plan,
 )
 
 
@@ -645,7 +650,9 @@ def run_backtest(
         filter_inst_id = config.resolved_mtf_filter_inst_id()
         filter_bar = config.resolved_mtf_filter_bar()
         filter_preload = _required_mtf_filter_preload_candles(config)
-        filter_limit = min(MAX_BACKTEST_CANDLES, max(800, candle_limit if candle_limit > 0 else len(candles)))
+        filter_limit = (
+            0 if candle_limit <= 0 else min(MAX_BACKTEST_CANDLES, max(800, candle_limit))
+        )
         mtf_filter_candles = _load_backtest_candles(
             client,
             filter_inst_id,
@@ -1253,7 +1260,9 @@ def run_backtest_batch(
             start_ts=start_ts, end_ts=end_ts, preload_count=300, local_only=local_only,
         )
     elif _backtest_uses_mtf_filter(sample_config.strategy_id) or (sample_config.strategy_id == "sar_ef" and sample_config.sar_version == "F"):
-        filter_limit = min(MAX_BACKTEST_CANDLES, max(800, candle_limit if candle_limit > 0 else len(candles)))
+        filter_limit = (
+            0 if candle_limit <= 0 else min(MAX_BACKTEST_CANDLES, max(800, candle_limit))
+        )
         mtf_filter_candles = _load_backtest_candles(
             client,
             sample_config.resolved_mtf_filter_inst_id(),
@@ -1357,7 +1366,7 @@ def _run_backtest_with_loaded_data(
         trades, terminal_open_position = _run_sar_ef_backtest(
             candles, instrument, config, mtf_filter_candles or [], maker_fee_rate, taker_fee_rate
         )
-    elif _backtest_uses_mtf_filter(config.strategy_id):
+    elif _backtest_uses_mtf_filter(config.strategy_id) and family != "range_trend_layered":
         if mtf_filter_candles is None:
             raise RuntimeError("多周期动态策略缺少高周期 K 线数据")
         mtf_filter_bias = _build_mtf_filter_bias(
@@ -1461,6 +1470,18 @@ def _run_backtest_with_loaded_data(
             instrument,
             config,
             taker_fee_rate=taker_fee_rate,
+        )
+    elif family == "range_trend_layered":
+        if mtf_filter_candles is None:
+            raise RuntimeError("箱体顺势分层策略缺少高周期K线数据")
+        trades, terminal_open_position = _run_range_trend_layered_backtest(
+            candles,
+            mtf_filter_candles,
+            instrument,
+            config,
+            taker_fee_rate=taker_fee_rate,
+            start_ts=start_ts,
+            end_ts=end_ts,
         )
     else:
         raise RuntimeError(f"鏆備笉鏀寔鐨勫洖娴嬬瓥鐣ワ細{config.strategy_id}")
@@ -2125,6 +2146,8 @@ def _required_backtest_preload_candles(config: StrategyConfig) -> int:
         minimum = max(50, 30, int(config.atr_period)) + 1
     elif family == "xzzb_flip":
         minimum = max(250, config.atr_period) + 1
+    elif family == "range_trend_layered":
+        minimum = max(21, config.ema_period, config.trend_ema_period, config.big_ema_period, config.atr_period) + 1
     elif strategy_is_cross_family(config.strategy_id):
         minimum = max(
             config.resolved_entry_reference_ema_period() + 2,
@@ -3376,6 +3399,155 @@ def _run_sar_ef_backtest(
                 exit_fee_rate=taker_fee_rate, exit_fee_type="taker"))
             position = None
     return trades, _build_terminal_open_position(position, candles)
+
+
+def _run_range_trend_layered_backtest(
+    candles: list[Candle],
+    higher_candles: list[Candle],
+    instrument: Instrument,
+    config: StrategyConfig,
+    *,
+    taker_fee_rate: Decimal = Decimal("0"),
+    start_ts: int | None = None,
+    end_ts: int | None = None,
+) -> tuple[list[BacktestTrade], BacktestOpenPosition | None]:
+    """Backtest the higher-timeframe filtered, six-stage box strategy."""
+    from bisect import bisect_right
+    from okx_quant.candle_continuity import bar_step_ms
+
+    if config.atr_period <= 0 or not config.risk_amount or config.risk_amount <= 0:
+        raise BacktestInvalidConfigError("箱体顺势分层策略需要正数ATR周期和风险金。")
+    if not 1 <= int(config.max_entries_per_trend) <= 6:
+        raise BacktestInvalidConfigError("箱体顺势分层策略每段趋势最多开仓次数必须为1到6。")
+    if not higher_candles:
+        raise RuntimeError("箱体顺势分层策略缺少高周期K线数据。")
+
+    entry_step = bar_step_ms(config.bar)
+    higher_step = bar_step_ms(config.resolved_mtf_filter_bar())
+    higher_closes = [item.close for item in higher_candles]
+    higher_fast = ema(higher_closes, 20)
+    higher_middle = ema(higher_closes, 30)
+    higher_slow = ema(higher_closes, 40)
+    higher_close_times = [item.ts + higher_step for item in higher_candles]
+    atr_values = atr(candles, int(config.atr_period))
+    weights = (Decimal("0.5"), Decimal("0.5"), Decimal("1"), Decimal("0.5"), Decimal("0.5"), Decimal("1"))
+    plan = GeneralTradePlanConfig(
+        mode="range",
+        fast_ema_period=20,
+        middle_ema_period=30,
+        slow_ema_period=40,
+        short_ema_period=20,
+        atr_period=int(config.atr_period),
+        box_lookback_bars=20,
+        box_boundary_tolerance_atr=Decimal("0.25"),
+        box_min_width_atr=Decimal("1"),
+        box_max_width_atr=Decimal("6"),
+        allow_long=config.signal_mode != "short_only",
+        allow_short=config.signal_mode != "long_only",
+    )
+    minimum = max(21, int(config.atr_period), int(config.ema_period), int(config.trend_ema_period), int(config.big_ema_period)) + 1
+    if len(candles) < minimum or len(higher_candles) < 41:
+        raise RuntimeError(f"已确认K线不足：交易周期至少{minimum}根，高周期至少41根。")
+
+    trades: list[BacktestTrade] = []
+    open_position: _OpenPosition | None = None
+    pending_signal: tuple[str, int, int] | None = None
+    entry_sequence = 0
+    stage = 0
+    last_regime: str | None = None
+    first_requested_index = 0
+    if start_ts is not None:
+        first_requested_index = next((i for i, item in enumerate(candles) if item.ts >= start_ts), len(candles))
+    # Pre-start candles are already loaded for indicator warmup. Start trading at
+    # the requested range boundary instead of the engine-wide 200-bar reserve so
+    # this strategy reproduces the full selected backtest interval.
+    start_index = max(max(minimum - 1, 0), first_requested_index)
+
+    for index in range(start_index, len(candles)):
+        candle = candles[index]
+        if end_ts is not None and candle.ts >= end_ts:
+            break
+        signal_close_ts = candle.ts + entry_step
+        higher_index = bisect_right(higher_close_times, signal_close_ts) - 1
+        regime = "flat"
+        if higher_index >= 39:
+            higher_bar = higher_candles[higher_index]
+            fast_value = higher_fast[higher_index]
+            middle_value = higher_middle[higher_index]
+            slow_value = higher_slow[higher_index]
+            if higher_bar.close > max(fast_value, middle_value, slow_value) and fast_value > middle_value > slow_value:
+                regime = "up"
+            elif higher_bar.close < min(fast_value, middle_value, slow_value) and fast_value < middle_value < slow_value:
+                regime = "down"
+        opened_this_candle = False
+        if pending_signal is not None and open_position is None:
+            signal, signal_index, requested_stage = pending_signal
+            entry_sequence += 1
+            weighted_config = replace(
+                config,
+                atr_stop_multiplier=Decimal("3"),
+                risk_amount=config.risk_amount * weights[requested_stage],
+                take_profit_mode="dynamic",
+            )
+            open_position = _triple_ema_open_position(
+                candles=candles,
+                instrument=instrument,
+                config=weighted_config,
+                trades=trades,
+                entry_index=index,
+                signal_index=signal_index,
+                signal=signal,
+                slow_ema=Decimal("0"),
+                atr_value=atr_values[signal_index],
+                entry_sequence=entry_sequence,
+                taker_fee_rate=taker_fee_rate,
+            )
+            opened_this_candle = open_position is not None
+            if opened_this_candle:
+                stage = requested_stage + 1
+            pending_signal = None
+
+        if open_position is not None and not opened_this_candle:
+            gap_stop_trade = _triple_ema_gap_stop_trade(open_position, candle, index, taker_fee_rate=taker_fee_rate)
+            if gap_stop_trade is not None:
+                trades.append(gap_stop_trade)
+                open_position = None
+        if open_position is not None:
+            closed_trade = _try_close_position(
+                open_position,
+                candle,
+                index,
+                allow_same_candle=opened_this_candle,
+                exit_fee_rate=taker_fee_rate,
+                exit_fee_type="taker",
+            )
+            if closed_trade is not None:
+                trades.append(closed_trade)
+                open_position = None
+
+        regime_signal = "long" if regime == "up" else "short" if regime == "down" else None
+        signal_mode_allows_regime = not (
+            (regime_signal == "long" and config.signal_mode == "short_only")
+            or (regime_signal == "short" and config.signal_mode == "long_only")
+        )
+        if (
+            open_position is None
+            and pending_signal is None
+        ):
+            if regime != last_regime:
+                stage = 0
+                last_regime = regime
+            if regime_signal is not None and signal_mode_allows_regime and stage < min(config.max_entries_per_trend, 6):
+                direction_plan = replace(
+                    plan,
+                    allow_long=regime_signal == "long",
+                    allow_short=regime_signal == "short",
+                )
+                decision = evaluate_general_trade_plan(candles[max(0, index - 100) : index + 1], direction_plan)
+                if decision.signal == regime_signal:
+                    pending_signal = (regime_signal, index, stage)
+
+    return trades, _build_terminal_open_position(open_position, candles)
 
 
 def _run_triple_ema_backtest(

@@ -12,6 +12,7 @@ CUSTOM_ORDER_ID_PREFIX = "9b182c653bfd49BC"
 OKX_BROKER_TAG = CUSTOM_ORDER_ID_PREFIX
 OKX_CLIENT_ORDER_ID_MAX_LENGTH = 32
 _ALPHANUMERIC = re.compile(r"[^A-Za-z0-9]")
+_SESSION_ORDER_SUFFIX = re.compile(r"^[a-f0-9]{6}[a-z0-9]{3}[a-f0-9]{7}$", re.IGNORECASE)
 
 
 def with_custom_order_id_prefix(value: str) -> str:
@@ -43,6 +44,29 @@ def strategy_order_identity(session_id: str, strategy_name: str) -> str:
     """Return a stable compact identity used to attribute fills after restart."""
     normalized = f"{str(session_id).strip().lower()}\0{str(strategy_name).strip().lower()}"
     return hashlib.blake2s(normalized.encode("utf-8"), digest_size=3).hexdigest()
+
+
+def is_session_order_id(value: str | None) -> bool:
+    candidate = str(value or "").strip()
+    if candidate[:len(CUSTOM_ORDER_ID_PREFIX)].lower() == CUSTOM_ORDER_ID_PREFIX.lower():
+        candidate = candidate[len(CUSTOM_ORDER_ID_PREFIX):]
+    return bool(_SESSION_ORDER_SUFFIX.fullmatch(candidate))
+
+
+def session_order_id_matches(value: str | None, identity: str) -> bool:
+    candidate = str(value or "").strip()
+    if candidate[:len(CUSTOM_ORDER_ID_PREFIX)].lower() == CUSTOM_ORDER_ID_PREFIX.lower():
+        candidate = candidate[len(CUSTOM_ORDER_ID_PREFIX):]
+    return candidate.startswith(identity.lower()) and is_session_order_id(value)
+
+
+def session_order_role(value: str | None) -> str:
+    candidate = str(value or "").strip()
+    if candidate[:len(CUSTOM_ORDER_ID_PREFIX)].lower() == CUSTOM_ORDER_ID_PREFIX.lower():
+        candidate = candidate[len(CUSTOM_ORDER_ID_PREFIX):]
+    if not is_session_order_id(value):
+        return ""
+    return candidate[6:9].lower()
 
 
 def new_strategy_order_id(*, session_id: str, strategy_name: str, role: str) -> str:
