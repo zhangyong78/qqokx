@@ -3548,6 +3548,7 @@ class StrategyEngine:
         if state and state.get("signature") != signature:
             raise RuntimeError("SAR 参数与持仓记录不一致，请核对原策略")
         state.setdefault("signature", signature)
+        state.setdefault("startup_entry_skip_done", False)
         def save():
             write_state(path, state)
 
@@ -3875,6 +3876,10 @@ class StrategyEngine:
                     # 仅在刚进入下一根 K 线时执行翻转开仓，恢复后不追赶旧信号。
                     if now_ms < signal_close_ms or now_ms - signal_close_ms > freshness_ms:
                         self._logger("SAR 最新翻转信号已错过下一根开盘窗口，跳过开仓")
+                        qty = Decimal(0)
+                    elif not state.get("startup_entry_skip_done", False):
+                        state["startup_entry_skip_done"] = True
+                        self._logger("SAR 首次有效开仓机会按启动规则跳过；后续信号恢复正常交易")
                         qty = Decimal(0)
                 if qty and ts == confirmed[-1].ts:
                     index = next(i for i, c in enumerate(rows) if c.ts == ts)

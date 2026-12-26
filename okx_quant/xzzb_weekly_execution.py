@@ -370,14 +370,18 @@ def _reconcile(engine, credentials, config, instrument, base, state):
 def run(engine, credentials, config, signal_instrument, instrument):
     from okx_quant.candle_continuity import bar_step_ms
     from okx_quant.pricing import snap_to_increment
-    from okx_quant.strategies.xzzb_weekly import PRESETS, WEEK, aligned_targets, confirmed
+    from okx_quant.strategies.xzzb_weekly import BEST_PRESETS, aligned_targets, backtest_confirmation_bar, confirmed
     from okx_quant.indicators import atr
 
     if config.inst_id != instrument.inst_id or signal_instrument.inst_id != instrument.inst_id:
         raise RuntimeError("XZZB B 仅允许信号与下单标的相同")
-    preset = PRESETS.get(config.inst_id.split("-")[0].upper())
-    if not preset or config.bar not in ("4H", "1D") or config.atr_period not in (10, 14, 15, 20):
+    preset = BEST_PRESETS.get(config.inst_id.split("-")[0].upper())
+    if not preset or config.bar not in ("1H", "4H", "1D") or config.atr_period not in (10, 14, 15, 20):
         raise RuntimeError("XZZB B 不支持此标的或周期参数")
+    try:
+        confirmation_bar = backtest_confirmation_bar(config.bar, getattr(config, "mtf_filter_bar", None))
+    except ValueError as exc:
+        raise RuntimeError(f"XZZB B 过滤周期无效：{exc}") from exc
     base_ccy = config.inst_id.split("-")[0].upper()
     if (
         instrument.inst_type != "SWAP" or instrument.settle_ccy != "USDT"
@@ -402,8 +406,18 @@ def run(engine, credentials, config, signal_instrument, instrument):
     base = state_path(account_uid, config.environment, instrument.inst_id)
     with execution_lock(base):
         state = read_state(base)
-        if state and state.get("bar") != config.bar:
-            raise RuntimeError("XZZB B K线周期与持久化状态不一致，需人工核查")
+        if "startup_entry_skip_pending" not in state:
+            state["startup_entry_skip_pending"] = bool(
+                state.get("last_ts") is None and not state.get("owned") and not state.get("pending")
+            )
+        if state and (
+            state.get("bar") != config.bar
+            or state.get("confirmation_bar", "1W") != confirmation_bar
+        ):
+            if state.get("owned") or state.get("pending"):
+                raise RuntimeError("XZZB B 信号周期或过滤周期与持仓状态不一致，需先核清活动持仓")
+            state.pop("last_ts", None)
+            engine._logger("XZZB B 已空仓，周期配置更新；清除旧信号游标后从最新收盘继续")
         if state and state.get("atr_period") != config.atr_period and state.get("pending"):
             raise RuntimeError("XZZB B 有待确认委托且ATR参数已变化，需人工核查")
         if state and state.get("atr_period") != config.atr_period:
@@ -413,10 +427,13 @@ def run(engine, credentials, config, signal_instrument, instrument):
                 f"XZZB B ATR参数由 {state.get('atr_period')} 调整为 {config.atr_period}；"
                 "现有持仓按成交时历史ATR迁移保护"
             )
-        state.update(bar=config.bar, atr_period=config.atr_period)
+        state.update(bar=config.bar, confirmation_bar=confirmation_bar, atr_period=config.atr_period)
         write_state(base, state)
         cycle_wait = float(config.poll_seconds)
-        engine._logger(f"XZZB B 启动 | 固定开仓ATR{config.atr_period}×3止损 | 交易所条件单保护")
+        engine._logger(
+            f"XZZB B 启动 | 信号周期={config.bar} | 已收盘{confirmation_bar}同色过滤 | "
+            f"固定开仓ATR{config.atr_period}×3止损 | 交易所条件单保护"
+        )
         while not engine._stop_event.is_set():
             manual_control = engine.get_manual_trade_control()
             if manual_control.management_mode == "manual":
@@ -454,19 +471,24 @@ def run(engine, credentials, config, signal_instrument, instrument):
             now = int(time.time() * 1000)
             cursor = state.get("last_ts")
             rows = engine._get_candles_with_retry(config.inst_id, config.bar, limit=300)
-            weeks = engine._get_candles_with_retry(config.inst_id, "1W", limit=300)
+            higher_rows = engine._get_candles_with_retry(config.inst_id, confirmation_bar, limit=300)
             rows = _history_through_cursor(engine, config.inst_id, config.bar, rows, cursor)
-            weeks = _history_through_cursor(engine, config.inst_id, "1W", weeks, cursor)
+            higher_rows = _history_through_cursor(
+                engine, config.inst_id, confirmation_bar, higher_rows, cursor,
+            )
             rows = confirmed(rows, bar_step_ms(config.bar), now)
-            weeks = confirmed(weeks, WEEK, now)
-            if len(rows) < max(50, config.atr_period + 1) or len(weeks) < 50:
+            higher_step = bar_step_ms(confirmation_bar)
+            higher_rows = confirmed(higher_rows, higher_step, now)
+            if len(rows) < max(50, config.atr_period + 1) or len(higher_rows) < 50:
                 raise RuntimeError("XZZB B EMA/ATR 指标预热数据不足")
-            if len(weeks) < 250:
-                engine._logger(f"XZZB B 周线历史仅 {len(weeks)} 根，EMA250 使用有限历史初始化")
+            if len(higher_rows) < 250:
+                engine._logger(
+                    f"XZZB B {confirmation_bar}历史仅 {len(higher_rows)} 根，EMA250 使用有限历史初始化"
+                )
             if now - (rows[-1].ts + bar_step_ms(config.bar)) >= bar_step_ms(config.bar):
                 raise RuntimeError("XZZB B 交易周期行情过期")
-            if now - (weeks[-1].ts + WEEK) >= WEEK:
-                raise RuntimeError("XZZB B 周线行情过期")
+            if now - (higher_rows[-1].ts + higher_step) >= higher_step:
+                raise RuntimeError(f"XZZB B {confirmation_bar}过滤行情过期")
             current_atr = atr(rows, config.atr_period)[-1]
             if owned:
                 if owned.get("legacy_atr_period") and owned.get("fill_time"):
@@ -478,11 +500,11 @@ def run(engine, credentials, config, signal_instrument, instrument):
                     current_atr = migrated_atr
                 _ensure_atr_stop(engine, credentials, config, instrument, base, state, owned, current_atr)
                 owned.pop("legacy_atr_period", None)
-            targets = aligned_targets(weeks, rows, config.bar)
+            targets = aligned_targets(higher_rows, rows, config.bar, higher_bar=confirmation_bar)
             ts_values = [row.ts + bar_step_ms(config.bar) for row in rows]
             target = targets[-1]
             if target is None:
-                raise RuntimeError("XZZB B 最新周线不可用")
+                raise RuntimeError(f"XZZB B 最新{confirmation_bar}过滤状态不可用")
             ts = ts_values[-1]
             if cursor is not None and cursor > ts:
                 raise RuntimeError("XZZB B 已处理游标晚于最新收盘，需人工核查")
@@ -493,7 +515,7 @@ def run(engine, credentials, config, signal_instrument, instrument):
                                      if cursor is None or close_ts > cursor), len(ts_values)))
             missed_targets = targets[first_new:]
             if any(value is None for value in missed_targets):
-                raise RuntimeError("XZZB B 历史补查缺少可用周线状态，禁止跳过信号")
+                raise RuntimeError(f"XZZB B 历史补查缺少可用{confirmation_bar}过滤状态，禁止跳过信号")
             side = "long" if target == 1 else "short" if target == -1 else None
             blocked_side = str(state.get("blocked_after_stop_side") or "")
             if blocked_side:
@@ -502,6 +524,21 @@ def run(engine, credentials, config, signal_instrument, instrument):
                 elif side is not None:
                     # Resume entries only after a fresh confirmed opposite signal.
                     state.pop("blocked_after_stop_side", None)
+            startup_blocked_side = str(state.get("startup_entry_blocked_side") or "")
+            if not owned and state.get("startup_entry_skip_pending") and side is not None:
+                state["startup_entry_skip_pending"] = False
+                state["startup_entry_blocked_side"] = side
+                engine._logger(
+                    f"XZZB B 首次启动机会已跳过 | 初始方向={side} | 等待失配或相反方向后再开仓"
+                )
+                side = None
+            elif not owned and startup_blocked_side:
+                if side == startup_blocked_side:
+                    side = None
+                else:
+                    state.pop("startup_entry_blocked_side", None)
+                    if side is not None:
+                        engine._logger(f"XZZB B 首次机会跳过结束 | 新方向={side} | 允许开仓")
             missed_mismatch = bool(owned and any(
                 ("long" if value == 1 else "short" if value == -1 else None) != owned["side"]
                 for value in missed_targets

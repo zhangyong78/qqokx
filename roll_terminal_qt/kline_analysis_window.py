@@ -10165,6 +10165,10 @@ class KlineAnalysisWindow(QMainWindow):
         self._xzzb_ma_check.setChecked(True)
         self._xzzb_ma_check.setToolTip("显示XZZB公式中的VAR1–VAR4组合均线；可单独关闭，不参与K线红绿波段判断。")
         self._xzzb_ma_check.toggled.connect(lambda enabled: self._on_chart_indicator_toggled("xzzb_ma", enabled))
+        xzzb_ma_help_button = QPushButton("说明")
+        xzzb_ma_help_button.setFixedWidth(42)
+        xzzb_ma_help_button.setToolTip("查看 XZZB 四条组合均线的构成和观察方法。")
+        xzzb_ma_help_button.clicked.connect(self._show_xzzb_ma_help)
 
         self._history_trade_group = QFrame()
         self._history_trade_group.setObjectName("ToolbarGroup")
@@ -10628,7 +10632,7 @@ class KlineAnalysisWindow(QMainWindow):
         ma_settings_btn.clicked.connect(self._open_chart_ma_settings)
         self._hide_advanced_indicators_check = QCheckBox("隐藏本行指标")
         self._hide_advanced_indicators_check.setToolTip(
-            "一键隐藏当前图表的结构、背景、ATR 和 XZZB 指标。取消勾选后恢复原有设置。"
+            "隐藏当前行的订单流、结构与背景、波动、XZZB 和成交量分布。取消勾选后恢复各项原有设置。"
         )
         self._hide_advanced_indicators_check.toggled.connect(
             lambda enabled: self._on_chart_indicator_toggled("hide_advanced_indicators", enabled)
@@ -10738,13 +10742,13 @@ class KlineAnalysisWindow(QMainWindow):
                 ("", (self._hide_advanced_indicators_check,)),
                 ("订单流", (self._avwap_check, self._cvd_check,
                             self._orderflow_settings_button, self._avwap_help_button)),
-                ("结构与背景", (
+                ("结构与背景 / XZZB", (
                     self._swing_breakout_check, self._swing_atr_buffers_check,
                     self._swing_ema60_check, self._swing_higher_context_check,
+                    self._wenhua_formula_check, self._xzzb_ma_check, xzzb_ma_help_button,
                 )),
                 ("", (self._shape_settings_button,)),
                 ("波动", (self._atr10_check,)),
-                ("XZZB", (self._wenhua_formula_check, self._xzzb_ma_check)),
                 ("成交量分布", (
                     self._volume_profile_visible_check,
                     self._volume_profile_fixed_check,
@@ -10766,7 +10770,7 @@ class KlineAnalysisWindow(QMainWindow):
                     label = QLabel(title, section)
                     label.setObjectName("IndicatorGroupTitle")
                     section_layout.addWidget(label)
-                    if row_index == 1 and title != "成交量分布":
+                    if row_index == 1 and title:
                         self._advanced_indicator_sections.append(section)
                 for control in controls:
                     section_layout.addWidget(control)
@@ -12565,6 +12569,7 @@ class KlineAnalysisWindow(QMainWindow):
             view.set_anchored_vwap_state(
                 anchor_ms=anchor_ms,
                 visible=self._avwap_check.isChecked()
+                and not self._chart_display_options[target].get("hide_advanced_indicators", False)
                 and not self._chart_display_options[target].get("bare_k", False)
                 and view._venue_label != "DERIBIT",
                 show_name=self._avwap_name_check.isChecked(),
@@ -12628,6 +12633,20 @@ class KlineAnalysisWindow(QMainWindow):
         buttons.accepted.connect(dialog.accept)
         layout.addWidget(buttons)
         dialog.exec()
+
+    def _show_xzzb_ma_help(self) -> None:
+        QMessageBox.information(
+            self,
+            "XZZB 四条组合均线",
+            "四条线都由收盘价上的一条 EMA 和两条 SMA 取平均组成，周期按当前图表 K 线根数计算。\n\n"
+            "VAR1：EMA 4、SMA 8、SMA 16 的平均，反应最快。\n"
+            "VAR2：EMA 6、SMA 12、SMA 24 的平均。\n"
+            "VAR3：EMA 9、SMA 18、SMA 36 的平均。\n"
+            "VAR4：EMA 13、SMA 26、SMA 52 的平均，变化最慢。\n\n"
+            "观察时可先看方向和排列：四线整体向上且短周期线在长周期线上方，表示短中期走势偏强；"
+            "整体向下且排列相反，表示走势偏弱。线条交错、缠绕或反复穿越时，趋势一致性较低。\n\n"
+            "这四条均线是辅助观察线，不参与 XZZB K 线红绿着色公式，也不单独构成买卖信号。",
+        )
 
     def _on_avwap_visibility_changed(self, _enabled: bool) -> None:
         self._sync_orderflow_display()
@@ -12757,6 +12776,7 @@ class KlineAnalysisWindow(QMainWindow):
             and self._cvd_check.isChecked()
             and not self._hide_chart_btn.isChecked()
             and not self._prefer_local_checkbox.isChecked()
+            and not self._chart_display_options["primary"].get("hide_advanced_indicators", False)
             and not self._chart_display_options["primary"].get("bare_k", False)
             and not self._all_charts_volatility_enabled()
             and not bool(getattr(self, "_shutdown_requested", False))
@@ -12964,6 +12984,18 @@ class KlineAnalysisWindow(QMainWindow):
         if key in {"bare_k", "hide_advanced_indicators"}:
             self._sync_chart_display_controls()
         if key == "fixed_volume_profile" and not enabled:
+            view = {
+                "primary": self._native_chart_view,
+                "secondary": self._secondary_native_chart_view,
+                "tertiary": self._tertiary_native_chart_view,
+                "quaternary": self._quaternary_native_chart_view,
+            }.get(self._active_chart_target)
+            if isinstance(view, InteractiveKlineChartView):
+                view.set_volume_profile_selection_enabled(False)
+            self._volume_profile_select_button.blockSignals(True)
+            self._volume_profile_select_button.setChecked(False)
+            self._volume_profile_select_button.blockSignals(False)
+        if key == "hide_advanced_indicators" and enabled:
             view = {
                 "primary": self._native_chart_view,
                 "secondary": self._secondary_native_chart_view,
@@ -16947,13 +16979,14 @@ class KlineAnalysisWindow(QMainWindow):
         # XZZB and swing-structure overlays use the current pane's OHLC data,
         # so they can also be shown on DVOL/volatility candles.
         pane_options = self._chart_display_options[display_target]
+        hide_row_indicators = bool(pane_options.get("hide_advanced_indicators", False))
         fixed_volume_profile_range = pane_options.get("volume_profile_fixed_range")
         if not (isinstance(fixed_volume_profile_range, (list, tuple)) and len(fixed_volume_profile_range) == 2):
             fixed_volume_profile_range = None
         if isinstance(chart_view, InteractiveKlineChartView):
             chart_view.set_volume_profile_state(
-                visible_enabled=bool(pane_options.get("visible_volume_profile", False)),
-                fixed_enabled=bool(pane_options.get("fixed_volume_profile", False)),
+                visible_enabled=bool(pane_options.get("visible_volume_profile", False)) and not hide_row_indicators,
+                fixed_enabled=bool(pane_options.get("fixed_volume_profile", False)) and not hide_row_indicators,
                 fixed_range=tuple(fixed_volume_profile_range) if fixed_volume_profile_range is not None else None,
             )
         bare_k = bool(pane_options.get("bare_k", False))
@@ -17442,6 +17475,7 @@ class KlineAnalysisWindow(QMainWindow):
             raw_payload = source_payload or payload
             avwap_enabled = bool(
                 QSettings("qqokx", "roll-terminal-qt").value(f"kline/avwap/{display_target}/enabled", False, type=bool)
+                and not hide_row_indicators
                 and not bare_k and venue_label.upper() != "DERIBIT"
             )
             anchor_key = f"kline/avwap/{display_target}/{symbol}/anchor_ms"

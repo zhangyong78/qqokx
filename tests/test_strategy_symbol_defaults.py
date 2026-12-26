@@ -15,9 +15,9 @@ from okx_quant.strategy_symbol_defaults import get_strategy_symbol_parameter_def
 class StrategySymbolDefaultsTest(TestCase):
     def test_xzzb_weekly_b_presets_apply_in_launcher_and_backtest(self) -> None:
         expected = {
-            "BTC": ("1D", 10), "ETH": ("1D", 10), "SOL": ("1D", 10),
-            "DOGE": ("4H", 20), "BNB": ("1D", 10), "XAU": ("4H", 15),
-            "NVDA": ("1D", 15),
+            "BTC": ("1H", 20), "ETH": ("1H", 14), "SOL": ("4H", 14),
+            "DOGE": ("1H", 20), "BNB": ("1H", 10), "XAU": ("4H", 20),
+            "NVDA": ("4H", 20),
         }
         for symbol, (bar, period) in expected.items():
             for scope in ("launcher", "backtest"):
@@ -29,15 +29,16 @@ class StrategySymbolDefaultsTest(TestCase):
                     self.assertEqual(defaults["atr_period"], period)
                     self.assertEqual(defaults["risk_amount"], "100")
                     self.assertEqual(defaults["signal_mode"], "both")
+                    self.assertEqual(defaults["mtf_filter_bar"], "1D")
 
     def test_sar_ef_defaults_are_applied_for_each_preset_symbol(self) -> None:
         expected = {
-            "XAU": ("4H", "E", 10),
+            "XAU": ("4H", "E", 20),
             "SOXL": ("1H", "E", 20),
             "NVDA": ("1H", "F", 20),
             "BTC": ("4H", "E", 20),
-            "ETH": ("1H", "E", 20),
-            "SOL": ("4H", "F", 10),
+            "ETH": ("1H", "E", 15),
+            "SOL": ("4H", "F", 15),
             "DOGE": ("4H", "F", 20),
             "BNB": ("1H", "F", 20),
         }

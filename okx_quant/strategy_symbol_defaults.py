@@ -590,12 +590,18 @@ def get_strategy_symbol_parameter_defaults(
 ) -> dict[str, object]:
     normalized_symbol = str(symbol or "").strip().upper()
     if strategy_id == STRATEGY_XZZB_WEEKLY_B_ID:
-        from okx_quant.strategies.xzzb_weekly import PRESETS
-        preset = PRESETS.get(normalized_symbol.split("-")[0])
+        from okx_quant.strategies.xzzb_weekly import BEST_PRESETS
+        preset = BEST_PRESETS.get(normalized_symbol.split("-")[0])
         if preset is None:
             return {}
         bar, period = preset
-        return {"bar": bar, "atr_period": period, "risk_amount": "100", "signal_mode": "both"}
+        return {
+            "bar": bar,
+            "atr_period": period,
+            "mtf_filter_bar": "1D" if bar in ("1H", "4H") else "1W",
+            "risk_amount": "100",
+            "signal_mode": "both",
+        }
     if strategy_id == "sar_ef":
         from okx_quant.strategies.sar_ef import PRESETS
 

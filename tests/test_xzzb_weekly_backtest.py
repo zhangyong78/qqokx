@@ -53,6 +53,20 @@ class TestXzzbWeeklyBacktest(unittest.TestCase):
                 run_backtest(None, replace(self.config, bar=bar))
             self.assertEqual([call.args[2] for call in load.call_args_list], [bar, expected])
 
+    def test_backtest_honors_explicit_xzzb_confirmation_override(self) -> None:
+        for bar, confirmation in (("4H", "1D"), ("1H", "1W")):
+            with self.subTest(bar=bar, confirmation=confirmation), patch(
+                "okx_quant.backtest._load_backtest_candles", return_value=[]
+            ) as load, patch(
+                "okx_quant.backtest._load_backtest_instrument", return_value=self.instrument
+            ), patch(
+                "okx_quant.backtest._build_backtest_data_source_note", return_value=""
+            ), patch(
+                "okx_quant.backtest._run_backtest_with_loaded_data"
+            ):
+                run_backtest(None, replace(self.config, bar=bar, mtf_filter_bar=confirmation))
+            self.assertEqual([call.args[2] for call in load.call_args_list], [bar, confirmation])
+
     def test_intraday_uses_new_daily_color_only_after_daily_close(self) -> None:
         hour = bar_step_ms("1H")
         daily = _rows(DAY, 3)

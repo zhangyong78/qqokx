@@ -5706,6 +5706,12 @@ class BacktestWindow:
         if previous_strategy_id and previous_strategy_id != strategy_id:
             self._save_strategy_parameter_draft(previous_strategy_id)
         self._restore_strategy_parameter_draft(strategy_id)
+        if (
+            previous_strategy_id == STRATEGY_XZZB_WEEKLY_B_ID
+            and strategy_id != STRATEGY_XZZB_WEEKLY_B_ID
+            and self.mtf_filter_bar.get() not in BACKTEST_BAR_VALUE_TO_LABEL.values()
+        ):
+            self.mtf_filter_bar.set(BACKTEST_BAR_VALUE_TO_LABEL["1H"])
         if strategy_id == STRATEGY_XZZB_WEEKLY_B_ID and previous_strategy_id != strategy_id:
             self.mtf_filter_bar.set("自动")
         if strategy_id == STRATEGY_XZZB_BTC_4H_BACKTEST_ID:
@@ -6151,6 +6157,8 @@ class BacktestWindow:
                 continue
             if key == "bar":
                 variable.set(_normalize_backtest_bar_label(str(value)))
+            elif key == "mtf_filter_bar" and definition.strategy_id == STRATEGY_XZZB_WEEKLY_B_ID:
+                variable.set(XZZB_CONFIRMATION_BAR_TO_LABEL.get(str(value), "自动"))
             elif key == "take_profit_mode":
                 variable.set(TAKE_PROFIT_MODE_VALUE_TO_LABEL.get(str(value), self.take_profit_mode_label.get()))
             elif key == "mtf_reversal_mode":
@@ -6165,8 +6173,6 @@ class BacktestWindow:
             self.backtest_profile_id.set("")
             self.backtest_profile_name.set("")
             self.backtest_profile_summary.set("")
-            if definition.strategy_id == STRATEGY_XZZB_WEEKLY_B_ID:
-                self.mtf_filter_bar.set("自动")
         self._rebuild_dynamic_protection_rule_editor()
         self._sync_dynamic_take_profit_controls()
         self._sync_ema55_slope_exit_condition_controls()
@@ -6505,7 +6511,12 @@ class BacktestWindow:
         self.funding_rate_percent.set(format_decimal(config.backtest_funding_rate * Decimal("100")))
         self.backtest_profile_id.set(profile.profile_id)
         self.backtest_profile_name.set(profile.profile_name)
-        self.backtest_profile_summary.set(config.daily_filter_summary())
+        if definition.strategy_id == STRATEGY_XZZB_WEEKLY_B_ID:
+            confirmation_bar = xzzb_weekly.backtest_confirmation_bar(config.bar, config.mtf_filter_bar)
+            confirmation_label = XZZB_CONFIRMATION_BAR_TO_LABEL[confirmation_bar]
+            self.backtest_profile_summary.set(f"XZZB 同色过滤：{confirmation_label}（已收盘）")
+        else:
+            self.backtest_profile_summary.set(config.daily_filter_summary())
         self._apply_strategy_parameter_fixed_values(definition.strategy_id, definition=definition)
         self._rebuild_dynamic_protection_rule_editor()
         self._refresh_profile_summary_text()

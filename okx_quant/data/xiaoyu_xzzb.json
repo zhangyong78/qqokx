@@ -1,13 +1,13 @@
 {
   "bundle_version": 1,
   "bundle_name": "小雨XZZB",
-  "created_at": "2026-12-20T07:30:39Z",
-  "source_report": "小雨XZZB ATR三倍止损回测：2025-01-01至2026-12-19；按各品种原默认周期比较ATR10/15/20。",
+  "created_at": "2026-12-22T00:00:00Z",
+  "source_report": "reports/xzzb_atr_filter_matrix_2025_2026/winners.csv；2025-01-01至2026-12-19；7品种×1H/4H×ATR10/14/20；按净收益最高值选取；实盘与回测使用一致的日线收盘同色过滤；开仓ATR×3止损；风险金参考100U。",
   "auto_start_on_import": false,
   "profiles": [
     {
       "profile_id": "xiaoyu_xzzb_btc",
-      "profile_name": "小雨XZZB | BTC | 1D ATR10",
+      "profile_name": "小雨XZZB | BTC | 1H 日线过滤 ATR20",
       "strategy_id": "xzzb_weekly_b",
       "symbol": "BTC-USDT-SWAP",
       "api_name": "",
@@ -23,13 +23,13 @@
         "scope": "both",
         "ma_type": "ema",
         "period": 5,
-        "notes": ""
+        "notes": "此处通用日线均线过滤关闭；XZZB 专用方向过滤由 config_snapshot.mtf_filter_bar=1D 执行。"
       },
       "config_snapshot": {
         "inst_id": "BTC-USDT-SWAP",
-        "bar": "1D",
+        "bar": "1H",
         "ema_period": 50,
-        "atr_period": 10,
+        "atr_period": 20,
         "atr_stop_multiplier": "3",
         "atr_take_multiplier": "0",
         "order_size": "0",
@@ -114,7 +114,7 @@
         "cross_higher_tf_bar": null,
         "cross_higher_tf_ref_ema_period": 0,
         "mtf_filter_inst_id": null,
-        "mtf_filter_bar": null,
+        "mtf_filter_bar": "1D",
         "mtf_filter_fast_ema_period": 21,
         "mtf_filter_slow_ema_period": 55,
         "mtf_reversal_mode": "block_new_entries",
@@ -157,15 +157,17 @@
       "tags": [
         "小雨XZZB",
         "XZZB B",
-        "best-parameter"
+        "best-parameter",
+        "回测专用",
+        "日线过滤"
       ],
-      "notes": "XZZB B 周线过滤；开仓时固定3倍ATR止损；ATR用于仓位计算；参考风险金100U；无独立止盈；导入后默认模拟环境，不自动启动。",
+      "notes": "回测冠军参数：1H，日线同色过滤，ATR20，开仓固定ATR×3止损；参考风险金100U。可用于回测与实盘导入；默认模拟环境，不自动启动。",
       "created_at": "2026-12-20T07:30:39Z",
-      "source_report": "XZZB B 七品种默认参数"
+      "source_report": "XZZB B 七品种全量对比：2025-01-01至2026-12-19；实盘参数映射与回测一致"
     },
     {
       "profile_id": "xiaoyu_xzzb_eth",
-      "profile_name": "小雨XZZB | ETH | 1D ATR10",
+      "profile_name": "小雨XZZB | ETH | 1H 日线过滤 ATR14",
       "strategy_id": "xzzb_weekly_b",
       "symbol": "ETH-USDT-SWAP",
       "api_name": "",
@@ -181,13 +183,13 @@
         "scope": "both",
         "ma_type": "ema",
         "period": 5,
-        "notes": ""
+        "notes": "此处通用日线均线过滤关闭；XZZB 专用方向过滤由 config_snapshot.mtf_filter_bar=1D 执行。"
       },
       "config_snapshot": {
         "inst_id": "ETH-USDT-SWAP",
-        "bar": "1D",
+        "bar": "1H",
         "ema_period": 50,
-        "atr_period": 10,
+        "atr_period": 14,
         "atr_stop_multiplier": "3",
         "atr_take_multiplier": "0",
         "order_size": "0",
@@ -272,7 +274,7 @@
         "cross_higher_tf_bar": null,
         "cross_higher_tf_ref_ema_period": 0,
         "mtf_filter_inst_id": null,
-        "mtf_filter_bar": null,
+        "mtf_filter_bar": "1D",
         "mtf_filter_fast_ema_period": 21,
         "mtf_filter_slow_ema_period": 55,
         "mtf_reversal_mode": "block_new_entries",
@@ -315,15 +317,17 @@
       "tags": [
         "小雨XZZB",
         "XZZB B",
-        "best-parameter"
+        "best-parameter",
+        "回测专用",
+        "日线过滤"
       ],
-      "notes": "XZZB B 周线过滤；开仓时固定3倍ATR止损；ATR用于仓位计算；参考风险金100U；无独立止盈；导入后默认模拟环境，不自动启动。",
+      "notes": "回测冠军参数：1H，日线同色过滤，ATR14，开仓固定ATR×3止损；参考风险金100U。可用于回测与实盘导入；默认模拟环境，不自动启动。",
       "created_at": "2026-12-20T07:30:39Z",
-      "source_report": "XZZB B 七品种默认参数"
+      "source_report": "XZZB B 七品种全量对比：2025-01-01至2026-12-19；实盘参数映射与回测一致"
     },
     {
       "profile_id": "xiaoyu_xzzb_sol",
-      "profile_name": "小雨XZZB | SOL | 1D ATR10",
+      "profile_name": "小雨XZZB | SOL | 4H 日线过滤 ATR14",
       "strategy_id": "xzzb_weekly_b",
       "symbol": "SOL-USDT-SWAP",
       "api_name": "",
@@ -339,13 +343,13 @@
         "scope": "both",
         "ma_type": "ema",
         "period": 5,
-        "notes": ""
+        "notes": "此处通用日线均线过滤关闭；XZZB 专用方向过滤由 config_snapshot.mtf_filter_bar=1D 执行。"
       },
       "config_snapshot": {
         "inst_id": "SOL-USDT-SWAP",
-        "bar": "1D",
+        "bar": "4H",
         "ema_period": 50,
-        "atr_period": 10,
+        "atr_period": 14,
         "atr_stop_multiplier": "3",
         "atr_take_multiplier": "0",
         "order_size": "0",
@@ -430,7 +434,7 @@
         "cross_higher_tf_bar": null,
         "cross_higher_tf_ref_ema_period": 0,
         "mtf_filter_inst_id": null,
-        "mtf_filter_bar": null,
+        "mtf_filter_bar": "1D",
         "mtf_filter_fast_ema_period": 21,
         "mtf_filter_slow_ema_period": 55,
         "mtf_reversal_mode": "block_new_entries",
@@ -473,15 +477,17 @@
       "tags": [
         "小雨XZZB",
         "XZZB B",
-        "best-parameter"
+        "best-parameter",
+        "回测专用",
+        "日线过滤"
       ],
-      "notes": "XZZB B 周线过滤；开仓时固定3倍ATR止损；ATR用于仓位计算；参考风险金100U；无独立止盈；导入后默认模拟环境，不自动启动。",
+      "notes": "回测冠军参数：4H，日线同色过滤，ATR14，开仓固定ATR×3止损；参考风险金100U。可用于回测与实盘导入；默认模拟环境，不自动启动。",
       "created_at": "2026-12-20T07:30:39Z",
-      "source_report": "XZZB B 七品种默认参数"
+      "source_report": "XZZB B 七品种全量对比：2025-01-01至2026-12-19；实盘参数映射与回测一致"
     },
     {
       "profile_id": "xiaoyu_xzzb_doge",
-      "profile_name": "小雨XZZB | DOGE | 4H ATR20",
+      "profile_name": "小雨XZZB | DOGE | 1H 日线过滤 ATR20",
       "strategy_id": "xzzb_weekly_b",
       "symbol": "DOGE-USDT-SWAP",
       "api_name": "",
@@ -497,11 +503,11 @@
         "scope": "both",
         "ma_type": "ema",
         "period": 5,
-        "notes": ""
+        "notes": "此处通用日线均线过滤关闭；XZZB 专用方向过滤由 config_snapshot.mtf_filter_bar=1D 执行。"
       },
       "config_snapshot": {
         "inst_id": "DOGE-USDT-SWAP",
-        "bar": "4H",
+        "bar": "1H",
         "ema_period": 50,
         "atr_period": 20,
         "atr_stop_multiplier": "3",
@@ -588,7 +594,7 @@
         "cross_higher_tf_bar": null,
         "cross_higher_tf_ref_ema_period": 0,
         "mtf_filter_inst_id": null,
-        "mtf_filter_bar": null,
+        "mtf_filter_bar": "1D",
         "mtf_filter_fast_ema_period": 21,
         "mtf_filter_slow_ema_period": 55,
         "mtf_reversal_mode": "block_new_entries",
@@ -631,15 +637,17 @@
       "tags": [
         "小雨XZZB",
         "XZZB B",
-        "best-parameter"
+        "best-parameter",
+        "回测专用",
+        "日线过滤"
       ],
-      "notes": "XZZB B 周线过滤；开仓时固定3倍ATR止损；ATR用于仓位计算；参考风险金100U；无独立止盈；导入后默认模拟环境，不自动启动。",
+      "notes": "回测冠军参数：1H，日线同色过滤，ATR20，开仓固定ATR×3止损；参考风险金100U。可用于回测与实盘导入；默认模拟环境，不自动启动。",
       "created_at": "2026-12-20T07:30:39Z",
-      "source_report": "XZZB B 七品种默认参数"
+      "source_report": "XZZB B 七品种全量对比：2025-01-01至2026-12-19；实盘参数映射与回测一致"
     },
     {
       "profile_id": "xiaoyu_xzzb_bnb",
-      "profile_name": "小雨XZZB | BNB | 1D ATR10",
+      "profile_name": "小雨XZZB | BNB | 1H 日线过滤 ATR10",
       "strategy_id": "xzzb_weekly_b",
       "symbol": "BNB-USDT-SWAP",
       "api_name": "",
@@ -655,11 +663,11 @@
         "scope": "both",
         "ma_type": "ema",
         "period": 5,
-        "notes": ""
+        "notes": "此处通用日线均线过滤关闭；XZZB 专用方向过滤由 config_snapshot.mtf_filter_bar=1D 执行。"
       },
       "config_snapshot": {
         "inst_id": "BNB-USDT-SWAP",
-        "bar": "1D",
+        "bar": "1H",
         "ema_period": 50,
         "atr_period": 10,
         "atr_stop_multiplier": "3",
@@ -746,7 +754,7 @@
         "cross_higher_tf_bar": null,
         "cross_higher_tf_ref_ema_period": 0,
         "mtf_filter_inst_id": null,
-        "mtf_filter_bar": null,
+        "mtf_filter_bar": "1D",
         "mtf_filter_fast_ema_period": 21,
         "mtf_filter_slow_ema_period": 55,
         "mtf_reversal_mode": "block_new_entries",
@@ -789,15 +797,17 @@
       "tags": [
         "小雨XZZB",
         "XZZB B",
-        "best-parameter"
+        "best-parameter",
+        "回测专用",
+        "日线过滤"
       ],
-      "notes": "XZZB B 周线过滤；开仓时固定3倍ATR止损；ATR用于仓位计算；参考风险金100U；无独立止盈；导入后默认模拟环境，不自动启动。",
+      "notes": "回测冠军参数：1H，日线同色过滤，ATR10，开仓固定ATR×3止损；参考风险金100U。可用于回测与实盘导入；默认模拟环境，不自动启动。",
       "created_at": "2026-12-20T07:30:39Z",
-      "source_report": "XZZB B 七品种默认参数"
+      "source_report": "XZZB B 七品种全量对比：2025-01-01至2026-12-19；实盘参数映射与回测一致"
     },
     {
       "profile_id": "xiaoyu_xzzb_xau",
-      "profile_name": "小雨XZZB | XAU | 4H ATR15",
+      "profile_name": "小雨XZZB | XAU | 4H 日线过滤 ATR20",
       "strategy_id": "xzzb_weekly_b",
       "symbol": "XAU-USDT-SWAP",
       "api_name": "",
@@ -813,13 +823,13 @@
         "scope": "both",
         "ma_type": "ema",
         "period": 5,
-        "notes": ""
+        "notes": "此处通用日线均线过滤关闭；XZZB 专用方向过滤由 config_snapshot.mtf_filter_bar=1D 执行。"
       },
       "config_snapshot": {
         "inst_id": "XAU-USDT-SWAP",
         "bar": "4H",
         "ema_period": 50,
-        "atr_period": 15,
+        "atr_period": 20,
         "atr_stop_multiplier": "3",
         "atr_take_multiplier": "0",
         "order_size": "0",
@@ -904,7 +914,7 @@
         "cross_higher_tf_bar": null,
         "cross_higher_tf_ref_ema_period": 0,
         "mtf_filter_inst_id": null,
-        "mtf_filter_bar": null,
+        "mtf_filter_bar": "1D",
         "mtf_filter_fast_ema_period": 21,
         "mtf_filter_slow_ema_period": 55,
         "mtf_reversal_mode": "block_new_entries",
@@ -947,15 +957,17 @@
       "tags": [
         "小雨XZZB",
         "XZZB B",
-        "best-parameter"
+        "best-parameter",
+        "回测专用",
+        "日线过滤"
       ],
-      "notes": "XZZB B 周线过滤；开仓时固定3倍ATR止损；ATR用于仓位计算；参考风险金100U；无独立止盈；导入后默认模拟环境，不自动启动。",
+      "notes": "回测冠军参数：4H，日线同色过滤，ATR20，开仓固定ATR×3止损；参考风险金100U。可用于回测与实盘导入；默认模拟环境，不自动启动。",
       "created_at": "2026-12-20T07:30:39Z",
-      "source_report": "XZZB B 七品种默认参数"
+      "source_report": "XZZB B 七品种全量对比：2025-01-01至2026-12-19；实盘参数映射与回测一致"
     },
     {
       "profile_id": "xiaoyu_xzzb_nvda",
-      "profile_name": "小雨XZZB | NVDA | 1D ATR15",
+      "profile_name": "小雨XZZB | NVDA | 4H 日线过滤 ATR20",
       "strategy_id": "xzzb_weekly_b",
       "symbol": "NVDA-USDT-SWAP",
       "api_name": "",
@@ -971,13 +983,13 @@
         "scope": "both",
         "ma_type": "ema",
         "period": 5,
-        "notes": ""
+        "notes": "此处通用日线均线过滤关闭；XZZB 专用方向过滤由 config_snapshot.mtf_filter_bar=1D 执行。"
       },
       "config_snapshot": {
         "inst_id": "NVDA-USDT-SWAP",
-        "bar": "1D",
+        "bar": "4H",
         "ema_period": 50,
-        "atr_period": 15,
+        "atr_period": 20,
         "atr_stop_multiplier": "3",
         "atr_take_multiplier": "0",
         "order_size": "0",
@@ -1062,7 +1074,7 @@
         "cross_higher_tf_bar": null,
         "cross_higher_tf_ref_ema_period": 0,
         "mtf_filter_inst_id": null,
-        "mtf_filter_bar": null,
+        "mtf_filter_bar": "1D",
         "mtf_filter_fast_ema_period": 21,
         "mtf_filter_slow_ema_period": 55,
         "mtf_reversal_mode": "block_new_entries",
@@ -1105,11 +1117,14 @@
       "tags": [
         "小雨XZZB",
         "XZZB B",
-        "best-parameter"
+        "best-parameter",
+        "回测专用",
+        "日线过滤"
       ],
-      "notes": "XZZB B 周线过滤；开仓时固定3倍ATR止损；ATR用于仓位计算；参考风险金100U；无独立止盈；导入后默认模拟环境，不自动启动。",
+      "notes": "回测冠军参数：4H，日线同色过滤，ATR20，开仓固定ATR×3止损；参考风险金100U。可用于回测与实盘导入；默认模拟环境，不自动启动。",
       "created_at": "2026-12-20T07:30:39Z",
-      "source_report": "XZZB B 七品种默认参数"
+      "source_report": "XZZB B 七品种全量对比：2025-01-01至2026-12-19；实盘参数映射与回测一致"
     }
-  ]
+  ],
+  "backtest_only": false
 }

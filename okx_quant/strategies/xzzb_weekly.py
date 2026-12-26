@@ -10,8 +10,13 @@ from okx_quant.indicators import atr, ema
 from okx_quant.models import Candle
 
 PRESETS = {
+    # Historical weekly-only CLI presets retained for scripts.xzzb_weekly.
     "BTC": ("1D", 10), "ETH": ("1D", 10), "SOL": ("1D", 10),
     "DOGE": ("4H", 20), "BNB": ("1D", 10), "XAU": ("4H", 15), "NVDA": ("1D", 15),
+}
+BEST_PRESETS = {
+    "BTC": ("1H", 20), "ETH": ("1H", 14), "SOL": ("4H", 14),
+    "DOGE": ("1H", 20), "BNB": ("1H", 10), "XAU": ("4H", 20), "NVDA": ("4H", 20),
 }
 FEE = Decimal("0.00036")
 WEEK = bar_step_ms("1W")

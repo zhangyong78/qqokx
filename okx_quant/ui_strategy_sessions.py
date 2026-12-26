@@ -5745,6 +5745,12 @@ class UiStrategySessionsMixin:
         if previous_strategy_id and previous_strategy_id != strategy_id:
             self._save_strategy_parameter_draft(previous_strategy_id)
         self._restore_strategy_parameter_draft(strategy_id)
+        if (
+            previous_strategy_id == STRATEGY_XZZB_WEEKLY_B_ID
+            and strategy_id != STRATEGY_XZZB_WEEKLY_B_ID
+            and self.mtf_filter_bar.get() not in BAR_OPTIONS
+        ):
+            self.mtf_filter_bar.set("1H")
         visibility = build_strategy_widget_visibility(strategy_id, "launcher")
         self.signal_combo["values"] = definition.allowed_signal_labels
         fixed_signal_mode = strategy_fixed_value(strategy_id, "signal_mode")
@@ -5941,11 +5947,22 @@ class UiStrategySessionsMixin:
             self._mtf_reversal_mode_label,
             self._mtf_reversal_mode_combo,
         )
-        for widget in mtf_widgets:
-            if visibility.show_mtf_controls:
-                widget.grid()
-            else:
+        xzzb_confirmation = strategy_id == STRATEGY_XZZB_WEEKLY_B_ID
+        if xzzb_confirmation:
+            self._mtf_filter_bar_label.grid_remove()
+            self._mtf_filter_bar_label_row.configure(text="XZZB 确认周期")
+            self._mtf_filter_bar_label_row.grid()
+            self._mtf_filter_bar_combo.configure(values=("1D", "1W"))
+            self._mtf_filter_bar_combo.grid()
+            for widget in mtf_widgets[3:]:
                 widget.grid_remove()
+        else:
+            for widget in mtf_widgets:
+                if visibility.show_mtf_controls:
+                    widget.grid()
+                else:
+                    widget.grid_remove()
+            self._mtf_filter_bar_combo.configure(values=BAR_OPTIONS)
         daily_filter_widgets = (
             self._daily_filter_enabled_check,
             self._daily_filter_boundary_label,
@@ -5998,7 +6015,10 @@ class UiStrategySessionsMixin:
         self._set_field_state(self._trend_ema_entry, editable=strategy_is_parameter_editable(strategy_id, "trend_ema_period", "launcher"))
         self._set_field_state(self._big_ema_entry, editable=strategy_is_parameter_editable(strategy_id, "big_ema_period", "launcher"))
         self._set_field_state(self.signal_combo, editable=strategy_is_parameter_editable(strategy_id, "signal_mode", "launcher"))
-        self._set_field_state(self._mtf_filter_bar_combo, editable=strategy_is_parameter_editable(strategy_id, "mtf_filter_bar", "launcher"))
+        self._set_field_state(
+            self._mtf_filter_bar_combo,
+            editable=xzzb_confirmation or strategy_is_parameter_editable(strategy_id, "mtf_filter_bar", "launcher"),
+        )
         self._set_field_state(self._mtf_filter_fast_ema_entry, editable=strategy_is_parameter_editable(strategy_id, "mtf_filter_fast_ema_period", "launcher"))
         self._set_field_state(self._mtf_filter_slow_ema_entry, editable=strategy_is_parameter_editable(strategy_id, "mtf_filter_slow_ema_period", "launcher"))
         self._set_field_state(self._mtf_reversal_mode_combo, editable=strategy_is_parameter_editable(strategy_id, "mtf_reversal_mode", "launcher"))
@@ -6373,7 +6393,11 @@ class UiStrategySessionsMixin:
                 self.entry_reference_ema_period.get(),
                 self._entry_reference_ema_caption(strategy_id),
             )
-        if strategy_uses_parameter(strategy_id, "mtf_filter_bar"):
+        if strategy_id == STRATEGY_XZZB_WEEKLY_B_ID:
+            mtf_filter_bar = str(self.mtf_filter_bar.get() or "").strip() or (
+                "1W" if str(self.bar.get()).strip() == "1D" else "1D"
+            )
+        elif strategy_uses_parameter(strategy_id, "mtf_filter_bar"):
             mtf_filter_bar = str(
                 self._resolve_strategy_parameter_value(strategy_id, "mtf_filter_bar", self.mtf_filter_bar.get())
             ).strip()
@@ -9772,7 +9796,11 @@ class UiStrategySessionsMixin:
             parameter_rows.append(f"{self._entry_reference_ema_caption(strategy_id)}：{entry_reference_label}")
         if self._strategy_uses_big_ema(strategy_id):
             parameter_rows.append(f"EMA大周期：{self._snapshot_int(snapshot, 'big_ema_period') or '-'}")
-        if strategy_uses_parameter(strategy_id, "mtf_filter_bar"):
+        if strategy_id == STRATEGY_XZZB_WEEKLY_B_ID:
+            parameter_rows.append(
+                f"XZZB已收盘同色过滤：{self._snapshot_text(snapshot, 'mtf_filter_bar', '1D')}"
+            )
+        elif strategy_uses_parameter(strategy_id, "mtf_filter_bar"):
             parameter_rows.append(
                 "高周期过滤："
                 f"{self._snapshot_text(snapshot, 'mtf_filter_bar')} "

@@ -7,7 +7,7 @@
   "profiles": [
     {
       "profile_id": "xiaoyu_sar_xau",
-      "profile_name": "小雨SAR | XAU | 4H E ATR10",
+      "profile_name": "小雨SAR | XAU | 4H E ATR20",
       "strategy_id": "sar_ef",
       "symbol": "XAU-USDT-SWAP",
       "api_name": "",
@@ -29,7 +29,7 @@
         "inst_id": "XAU-USDT-SWAP",
         "bar": "4H",
         "ema_period": 50,
-        "atr_period": 10,
+        "atr_period": 20,
         "atr_stop_multiplier": "0",
         "atr_take_multiplier": "0",
         "order_size": "0",
@@ -161,7 +161,7 @@
       ],
       "notes": "SAR 翻转退出；开仓时按成交价和ATR固定3倍ATR止损；止损后只有新的反向SAR信号才重新开仓。EMA50或高周期SAR过滤新开仓。ATR按原规则用于参考定仓，参考风险金100U；导入后默认使用模拟环境。",
       "created_at": "2026-12-20T07:24:41Z",
-      "source_report": "reports/sar_reversal_research/ef_2026.csv; reports/sar_reversal_research/tradfi_ef.csv"
+      "source_report": "reports/sar_atr3x_stop_compare_20261220/report.html"
     },
     {
       "profile_id": "xiaoyu_sar_soxl",
@@ -639,7 +639,7 @@
     },
     {
       "profile_id": "xiaoyu_sar_eth",
-      "profile_name": "小雨SAR | ETH | 1H E ATR20",
+      "profile_name": "小雨SAR | ETH | 1H E ATR15",
       "strategy_id": "sar_ef",
       "symbol": "ETH-USDT-SWAP",
       "api_name": "",
@@ -661,7 +661,7 @@
         "inst_id": "ETH-USDT-SWAP",
         "bar": "1H",
         "ema_period": 50,
-        "atr_period": 20,
+        "atr_period": 15,
         "atr_stop_multiplier": "0",
         "atr_take_multiplier": "0",
         "order_size": "0",
@@ -793,11 +793,11 @@
       ],
       "notes": "SAR 翻转退出；开仓时按成交价和ATR固定3倍ATR止损；止损后只有新的反向SAR信号才重新开仓。EMA50或高周期SAR过滤新开仓。ATR按原规则用于参考定仓，参考风险金100U；导入后默认使用模拟环境。",
       "created_at": "2026-12-20T07:24:41Z",
-      "source_report": "reports/sar_reversal_research/ef_2026.csv; reports/sar_reversal_research/tradfi_ef.csv"
+      "source_report": "reports/sar_atr3x_stop_compare_20261220/report.html"
     },
     {
       "profile_id": "xiaoyu_sar_sol",
-      "profile_name": "小雨SAR | SOL | 4H F ATR10",
+      "profile_name": "小雨SAR | SOL | 4H F ATR15",
       "strategy_id": "sar_ef",
       "symbol": "SOL-USDT-SWAP",
       "api_name": "",
@@ -819,7 +819,7 @@
         "inst_id": "SOL-USDT-SWAP",
         "bar": "4H",
         "ema_period": 50,
-        "atr_period": 10,
+        "atr_period": 15,
         "atr_stop_multiplier": "0",
         "atr_take_multiplier": "0",
         "order_size": "0",
@@ -951,7 +951,7 @@
       ],
       "notes": "SAR 翻转退出；开仓时按成交价和ATR固定3倍ATR止损；止损后只有新的反向SAR信号才重新开仓。EMA50或高周期SAR过滤新开仓。ATR按原规则用于参考定仓，参考风险金100U；导入后默认使用模拟环境。",
       "created_at": "2026-12-20T07:24:41Z",
-      "source_report": "reports/sar_reversal_research/ef_2026.csv; reports/sar_reversal_research/tradfi_ef.csv"
+      "source_report": "reports/sar_atr3x_stop_compare_20261220/report.html"
     },
     {
       "profile_id": "xiaoyu_sar_doge",

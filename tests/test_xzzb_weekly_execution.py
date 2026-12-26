@@ -89,6 +89,7 @@ class FakeClient:
 class FakeEngine:
     def __init__(self, client):
         self._client = client
+        self.requested_bars = []
         self._stop_event = StopAfterWait()
         self.logs = []
         self.manual = SimpleNamespace(management_mode="auto")
@@ -100,6 +101,7 @@ class FakeEngine:
         return instrument.ct_val
 
     def _get_candles_with_retry(self, inst_id, bar, limit):
+        self.requested_bars.append(bar)
         step = bar_step_ms(bar)
         now = int(time.time() * 1000)
         count = 300
@@ -137,6 +139,7 @@ class TestXzzbWeeklyLiveExecution(unittest.TestCase):
         )
         self.config = SimpleNamespace(
             inst_id="BTC-USDT-SWAP", bar="1D", atr_period=10,
+            mtf_filter_bar=None,
             risk_amount=D("100"), entry_side_mode="follow_signal", position_mode="net",
             environment="demo", poll_seconds=0,
             tp_sl_trigger_type="mark", trade_mode="cross",
@@ -150,8 +153,13 @@ class TestXzzbWeeklyLiveExecution(unittest.TestCase):
             engine.manual = manual
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory) / "state"
-            if state:
-                live.write_state(base, state)
+            if state is None:
+                state = {
+                    "bar": self.config.bar,
+                    "atr_period": self.config.atr_period,
+                    "startup_entry_skip_pending": False,
+                }
+            live.write_state(base, state)
             with patch.object(live, "state_path", return_value=base), \
                  patch("okx_quant.strategies.xzzb_weekly.aligned_targets", return_value=[target]), \
                  patch("okx_quant.indicators.atr", return_value=[D("1")] * 300):
@@ -163,6 +171,11 @@ class TestXzzbWeeklyLiveExecution(unittest.TestCase):
         engine = FakeEngine(client)
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory) / "state"
+            live.write_state(base, {
+                "bar": self.config.bar,
+                "atr_period": self.config.atr_period,
+                "startup_entry_skip_pending": False,
+            })
             with patch.object(live, "state_path", return_value=base), \
                  patch("okx_quant.strategies.xzzb_weekly.aligned_targets", return_value=[1]), \
                  patch("okx_quant.indicators.atr", return_value=[D("1")] * 300):
@@ -202,6 +215,80 @@ class TestXzzbWeeklyLiveExecution(unittest.TestCase):
                 self.assertEqual(state["owned"]["atr_at_entry"], "1")
                 self.assertEqual(state["owned"]["stop_price"], str(expected_stop))
 
+    def test_intraday_live_execution_uses_closed_daily_confirmation(self):
+        for bar, period in (("1H", 20), ("4H", 14)):
+            with self.subTest(bar=bar):
+                client = FakeClient()
+                engine = FakeEngine(client)
+                config = SimpleNamespace(**vars(self.config))
+                config.bar = bar
+                config.atr_period = period
+                config.mtf_filter_bar = "1D"
+                with tempfile.TemporaryDirectory() as directory:
+                    base = Path(directory) / "state"
+                    with patch.object(live, "state_path", return_value=base), patch(
+                        "okx_quant.strategies.xzzb_weekly.aligned_targets", return_value=[0]
+                    ) as aligned, patch("okx_quant.indicators.atr", return_value=[D("1")] * 300):
+                        live.run(engine, self.credentials, config, self.signal_instrument, self.instrument)
+                    self.assertEqual(engine.requested_bars, [bar, "1D"])
+                    self.assertEqual(aligned.call_args.kwargs["higher_bar"], "1D")
+                    self.assertEqual(live.read_state(base)["confirmation_bar"], "1D")
+
+    def test_first_startup_opportunity_is_skipped_until_a_fresh_alignment(self):
+        client = FakeClient()
+        engine = FakeEngine(client)
+        config = SimpleNamespace(**vars(self.config))
+        config.bar = "1H"
+        config.atr_period = 20
+        config.mtf_filter_bar = "1D"
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory) / "state"
+            with patch.object(live, "state_path", return_value=base), patch(
+                "okx_quant.strategies.xzzb_weekly.aligned_targets", return_value=[1]
+            ), patch("okx_quant.indicators.atr", return_value=[D("1")] * 300):
+                live.run(engine, self.credentials, config, self.signal_instrument, self.instrument)
+            state = live.read_state(base)
+        self.assertEqual(client.calls, [])
+        self.assertFalse(state["startup_entry_skip_pending"])
+        self.assertEqual(state["startup_entry_blocked_side"], "long")
+
+        blocked_client = FakeClient()
+        _engine, blocked = self._run_once(
+            blocked_client,
+            state={
+                "bar": "1H", "confirmation_bar": "1D", "atr_period": 20,
+                "startup_entry_skip_pending": False, "startup_entry_blocked_side": "long",
+                "last_ts": 0,
+            },
+            target=1,
+        )
+        self.assertEqual(blocked_client.calls, [])
+        self.assertEqual(blocked["startup_entry_blocked_side"], "long")
+
+        neutral_client = FakeClient()
+        _engine, neutral = self._run_once(
+            neutral_client,
+            state={
+                "bar": "1H", "confirmation_bar": "1D", "atr_period": 20,
+                "startup_entry_skip_pending": False, "startup_entry_blocked_side": "long",
+                "last_ts": 0,
+            },
+            target=0,
+        )
+        self.assertEqual(neutral_client.calls, [])
+        self.assertNotIn("startup_entry_blocked_side", neutral)
+
+        next_client = FakeClient()
+        self._run_once(
+            next_client,
+            state={
+                "bar": "1H", "confirmation_bar": "1D", "atr_period": 20,
+                "startup_entry_skip_pending": False, "last_ts": 0,
+            },
+            target=1,
+        )
+        self.assertEqual(len(next_client.calls), 1)
+
     def test_triggered_atr_stop_blocks_same_direction_until_opposite_signal(self):
         client = FakeClient()
         stop_id = "xzzbsl000000001"
@@ -238,7 +325,10 @@ class TestXzzbWeeklyLiveExecution(unittest.TestCase):
             manual=SimpleNamespace(management_mode="manual"),
         )
         self.assertEqual(client.calls, [])
-        self.assertEqual(state, {"version": 1, "bar": "1D", "atr_period": 10})
+        self.assertEqual(state, {
+            "version": 1, "bar": "1D", "confirmation_bar": "1W", "atr_period": 10,
+            "startup_entry_skip_pending": True,
+        })
         self.assertTrue(any("人工管理状态" in message for message in engine.logs))
 
     def test_unowned_external_position_fails_closed(self):

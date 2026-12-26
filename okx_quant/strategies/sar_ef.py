@@ -50,12 +50,12 @@ class Plan:
 
 
 PRESETS = {
-    "XAU": Plan("XAU", "4H", "E", 10),
+    "XAU": Plan("XAU", "4H", "E", 20),
     "SOXL": Plan("SOXL", "1H", "E", 20),
     "NVDA": Plan("NVDA", "1H", "F", 20),
     "BTC": Plan("BTC", "4H", "E", 20),
-    "ETH": Plan("ETH", "1H", "E", 20),
-    "SOL": Plan("SOL", "4H", "F", 10),
+    "ETH": Plan("ETH", "1H", "E", 15),
+    "SOL": Plan("SOL", "4H", "F", 15),
     "DOGE": Plan("DOGE", "4H", "F", 20),
     "BNB": Plan("BNB", "1H", "F", 20),
 }

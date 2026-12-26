@@ -19,12 +19,12 @@ class SarParameterBundleTest(TestCase):
         self.assertEqual(imported.package_name, "小雨SAR")
         self.assertEqual(len(imported.items), 8)
         expected = {
-            "XAU": ("4H", "E", 10),
+            "XAU": ("4H", "E", 20),
             "SOXL": ("1H", "E", 20),
             "NVDA": ("1H", "F", 20),
             "BTC": ("4H", "E", 20),
-            "ETH": ("1H", "E", 20),
-            "SOL": ("4H", "F", 10),
+            "ETH": ("1H", "E", 15),
+            "SOL": ("4H", "F", 15),
             "DOGE": ("4H", "F", 20),
             "BNB": ("1H", "F", 20),
         }

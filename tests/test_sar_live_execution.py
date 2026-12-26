@@ -76,6 +76,31 @@ class SarLiveExecutionTest(unittest.TestCase):
         self.assertTrue(any("SAR 持仓模式已按 OKX 账户自动匹配：long_short" in message for message in messages))
         engine._get_positions_with_retry.assert_called()
 
+    def test_first_fresh_entry_after_startup_is_skipped_and_persisted(self):
+        client = SimpleNamespace(
+            _get_account_config_cached=Mock(return_value=SimpleNamespace(position_mode="net_mode")),
+            get_pending_orders=Mock(return_value=[]),
+        )
+        engine = self.make_engine(client)
+        engine._stop_event = StopAfterWait()
+        messages = []
+        engine._logger = messages.append
+        engine._place_entry_order = Mock()
+        from okx_quant import sar_live_state
+
+        with tempfile.TemporaryDirectory() as directory:
+            state_file = Path(directory) / "sar.json"
+            with patch.object(sar_live_state, "state_path", return_value=state_file), \
+                 patch("okx_quant.strategies.sar_ef.decisions", return_value=[(54, 1, D("10"))]), \
+                 patch("okx_quant.engine.time.time", return_value=(55 * HOUR + 1_000) / 1000):
+                engine._run_sar_ef_locked_strategy(CREDS, config(), INSTRUMENT, INSTRUMENT)
+
+            state = sar_live_state.read_state(state_file)
+
+        engine._place_entry_order.assert_not_called()
+        self.assertTrue(state["startup_entry_skip_done"])
+        self.assertTrue(any("首次有效开仓机会按启动规则跳过" in message for message in messages))
+
     def test_sar_exit_order_is_submitted_reduce_only(self):
         submitted = []
 
@@ -187,6 +212,11 @@ class SarLiveExecutionTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             state_file = Path(directory) / "sar.json"
+            sar_live_state.write_state(state_file, {
+                "signature": ["1H", "E", 10, "100", "cross", "net"],
+                "last": 53 * HOUR,
+                "startup_entry_skip_done": True,
+            })
             with patch.object(sar_live_state, "state_path", return_value=state_file), \
                  patch("okx_quant.strategies.sar_ef.decisions",
                        return_value=[(54, 1, D("10"))]), \

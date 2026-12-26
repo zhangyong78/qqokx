@@ -1967,10 +1967,14 @@ def _strategy_template_record_from_payload(payload: object) -> StrategyTemplateR
     strategy_id = str(payload.get("strategy_id") or config.strategy_id).strip()
     if not strategy_id:
         return None
-    if strategy_id == STRATEGY_XZZB_WEEKLY_B_ID and (
-        config.bar not in ("4H", "1D") or config.mtf_filter_bar not in (None, "", "1W")
-    ):
-        raise ValueError("这组小雨 XZZB 参数仅支持回测，请在回测窗口导入。")
+    if strategy_id == STRATEGY_XZZB_WEEKLY_B_ID:
+        from okx_quant.strategies.xzzb_weekly import backtest_confirmation_bar
+        if config.bar not in ("1H", "4H", "1D"):
+            raise ValueError("小雨 XZZB 实盘仅支持 1小时、4小时、日线信号周期。")
+        try:
+            backtest_confirmation_bar(config.bar, config.mtf_filter_bar)
+        except ValueError as exc:
+            raise ValueError(f"小雨 XZZB 实盘过滤周期无效：{exc}") from exc
     strategy_name = str(payload.get("strategy_name") or "").strip()
     api_name = str(payload.get("api_name") or "").strip()
     direction_label = str(payload.get("direction_label") or "").strip()
