@@ -42,8 +42,11 @@ class ShapeSignalMessageTests(unittest.TestCase):
         window = KlineAnalysisWindow()
         try:
             window._load_secondary_data = Mock()
-            dvol_index = window._symbol_tab_bar.count() - 2
-            self.assertEqual(window._symbol_tab_bar.tabText(dvol_index), 'BTC-DVOL')
+            dvol_index = next(
+                index for index in range(window._symbol_tab_bar.count())
+                if window._symbol_tab_bar.tabData(index) == '__DVOL_BTC__'
+            )
+            self.assertEqual(window._symbol_tab_bar.tabText(dvol_index), '')
             window._symbol_tab_bar.setCurrentIndex(dvol_index)
             self.assertEqual(window._symbol_combo.currentText(), 'BTC-USDT-SWAP')
             self.assertEqual(window._secondary_chart_kind(), 'volatility')

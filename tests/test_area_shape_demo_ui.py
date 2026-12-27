@@ -198,6 +198,7 @@ class AreaShapeDemoUiTests(QtWidgetTestCase):
             title="测试区域线", allow_draw_clicks=False,
         )
         self.window._native_chart_view.setParent(self.window)
+        self.window._workspace_lines_check.setChecked(True)
 
         self.window._apply_area_shape_prices(plan, Decimal("90"), Decimal("110"))
 

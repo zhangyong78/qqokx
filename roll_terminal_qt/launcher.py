@@ -715,8 +715,12 @@ class LauncherWindow(QMainWindow):
         if page_key == "account":
             page = AccountPositionsHomeWidget(self)
             page.chase_context_provider = self._account_order_chase_context
-            page.orderbook_requested.connect(self.open_orderbook_for_instrument)
-            page.orderbook_position_requested.connect(self.open_orderbook_for_position)
+            orderbook_requested = getattr(page, "orderbook_requested", None)
+            if orderbook_requested is not None and callable(getattr(orderbook_requested, "connect", None)):
+                orderbook_requested.connect(self.open_orderbook_for_instrument)
+            orderbook_position_requested = getattr(page, "orderbook_position_requested", None)
+            if orderbook_position_requested is not None and callable(getattr(orderbook_position_requested, "connect", None)):
+                orderbook_position_requested.connect(self.open_orderbook_for_position)
             set_workspace_managed = getattr(page, "set_workspace_managed", None)
             if callable(set_workspace_managed):
                 set_workspace_managed(True)

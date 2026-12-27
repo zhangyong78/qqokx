@@ -15,9 +15,10 @@ from okx_quant.strategies.xzzb_weekly import WEEK
 
 
 class FakeClient:
-    def __init__(self, side=1, *, timeout_first=False):
+    def __init__(self, side=1, *, timeout_first=False, inst_id="BTC-USDT-SWAP"):
         self.side = side
         self.timeout_first = timeout_first
+        self.inst_id = inst_id
         self.calls = []
         self.statuses = {}
         self.position = None
@@ -37,7 +38,7 @@ class FakeClient:
         complete_types.update({"conditional", "oco", "trigger", "move_order_stop"})
         return [
             SimpleNamespace(
-                inst_id="BTC-USDT-SWAP", algo_client_order_id=algo_id, client_order_id=None,
+                inst_id=self.inst_id, algo_client_order_id=algo_id, client_order_id=None,
             )
             for algo_id, raw in self.stop_orders.items()
             if raw.get("state") == "live"
@@ -81,13 +82,13 @@ class FakeClient:
                 qty = min(abs(current), size)
             remaining = abs(current) - qty
             self.position = None if remaining == 0 else SimpleNamespace(
-                inst_id="BTC-USDT-SWAP", position=(remaining if current > 0 else -remaining),
+                inst_id=kwargs["inst_id"], position=(remaining if current > 0 else -remaining),
                 pos_side="net", avg_price=D("100"), raw={"posId": "p1", "cTime": "1000"},
             )
         else:
             combined = current + signed_order_size
             self.position = None if combined == 0 else SimpleNamespace(
-                inst_id="BTC-USDT-SWAP", position=combined,
+                inst_id=kwargs["inst_id"], position=combined,
                 pos_side="net", avg_price=D("100"), raw={"posId": "p1", "cTime": "1000"},
             )
             qty = size
@@ -339,6 +340,129 @@ class TestXzzbWeeklyLiveExecution(unittest.TestCase):
         self.assertNotIn("owned", after)
         self.assertEqual(after["blocked_after_stop_side"], "long")
         self.assertEqual(client.calls, [])
+
+    def test_flat_exchange_archives_stale_local_position_without_sending_close(self):
+        client = FakeClient()
+        engine, state = self._run_once(client, state={
+            "bar": "1D", "confirmation_bar": "1W", "atr_period": 10,
+            "startup_entry_skip_pending": False,
+            "owned": {"side": "long", "qty": "1", "price": "100", "atr_at_entry": "1"},
+        }, target=1)
+
+        self.assertEqual(client.calls, [])
+        self.assertNotIn("owned", state)
+        self.assertEqual(state["last_flat_reconcile"]["recorded_qty"], "1")
+        self.assertEqual(state["startup_entry_blocked_side"], "long")
+        self.assertTrue(any("交易所净持仓为空" in message for message in engine.logs))
+
+    def test_local_simulation_reconciles_stale_position_then_opens_fresh_bnb_trade(self):
+        """Exercise the S313 recovery path end to end against an isolated fake exchange."""
+        client = FakeClient(inst_id="BNB-USDT-SWAP")
+        engine = FakeEngine(client)
+        instrument = SimpleNamespace(
+            inst_id="BNB-USDT-SWAP", inst_type="SWAP", settle_ccy="USDT",
+            ct_val_ccy="BNB", ct_val=D("0.01"), ct_mult=D("1"),
+            lot_size=D("1"), min_size=D("1"), tick_size=D("0.01"),
+        )
+        config = SimpleNamespace(
+            inst_id="BNB-USDT-SWAP", bar="1H", atr_period=10, mtf_filter_bar="1D",
+            risk_amount=D("100"), entry_side_mode="follow_signal", position_mode="net",
+            environment="demo", poll_seconds=0, tp_sl_trigger_type="mark", trade_mode="cross",
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory) / "isolated_xzzb_state"
+            live.write_state(base, {
+                "bar": "1H", "confirmation_bar": "1D", "atr_period": 10,
+                "startup_entry_skip_pending": False,
+                "owned": {"side": "long", "qty": "1", "price": "600", "atr_at_entry": "1"},
+            })
+
+            def run_cycle(target):
+                engine._stop_event = StopAfterWait()
+                with patch.object(live, "state_path", return_value=base), \
+                     patch("okx_quant.live_instrument_lock.state_dir_path", return_value=Path(directory)), \
+                     patch("okx_quant.strategies.xzzb_weekly.aligned_targets", return_value=[target]), \
+                     patch("okx_quant.indicators.atr", return_value=[D("1")] * 300):
+                    live.run(engine, self.credentials, config, instrument, instrument)
+                return live.read_state(base)
+
+            # The exchange is flat. The stale local ownership is archived; the old
+            # same-direction signal is blocked, and no close/open order is sent.
+            state = run_cycle(1)
+            self.assertNotIn("owned", state)
+            self.assertEqual(state["startup_entry_blocked_side"], "long")
+            self.assertEqual(client.calls, [])
+
+            # Force the simulator to process the next closed bar. A neutral signal
+            # clears the stale-signal block, then a new long signal can enter.
+            state.pop("last_ts", None)
+            live.write_state(base, state)
+            state = run_cycle(0)
+            self.assertNotIn("startup_entry_blocked_side", state)
+            self.assertEqual(client.calls, [])
+
+            state.pop("last_ts", None)
+            live.write_state(base, state)
+            state = run_cycle(1)
+            self.assertEqual(len(client.calls), 1)
+            self.assertEqual(client.calls[0]["inst_id"], "BNB-USDT-SWAP")
+            self.assertEqual(state["owned"]["side"], "long")
+            self.assertEqual(len(client.stop_orders), 1)
+            stop = next(iter(client.stop_orders.values()))
+            self.assertEqual(D(stop["sz"]), D(state["owned"]["qty"]))
+            self.assertEqual(D(stop["slTriggerPx"]), D("97"))
+            self.assertTrue(stop["reduceOnly"])
+            self.assertTrue(any("已收盘1D同色过滤" in message for message in engine.logs))
+
+    def test_bnb_historical_position_is_not_adopted_when_exchange_still_has_position(self):
+        client = FakeClient(inst_id="BNB-USDT-SWAP")
+        client.position = SimpleNamespace(
+            inst_id="BNB-USDT-SWAP", position=D("1"), pos_side="net",
+            avg_price=D("600"), raw={"posId": "old-bnb", "cTime": "1000"},
+        )
+        engine = FakeEngine(client)
+        instrument = SimpleNamespace(
+            inst_id="BNB-USDT-SWAP", inst_type="SWAP", settle_ccy="USDT",
+            ct_val_ccy="BNB", ct_val=D("0.01"), ct_mult=D("1"),
+            lot_size=D("1"), min_size=D("1"), tick_size=D("0.01"),
+        )
+        config = SimpleNamespace(
+            inst_id="BNB-USDT-SWAP", bar="1H", atr_period=10, mtf_filter_bar="1D",
+            risk_amount=D("100"), entry_side_mode="follow_signal", position_mode="net",
+            environment="demo", poll_seconds=0, tp_sl_trigger_type="mark", trade_mode="cross",
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory) / "bnb_xzzb_state"
+            old_state = {
+                "bar": "1H", "confirmation_bar": "1D", "atr_period": 10,
+                "startup_entry_skip_pending": False,
+                "owned": {"side": "long", "qty": "1", "price": "600", "atr_at_entry": "1"},
+            }
+            live.write_state(base, old_state)
+            with patch.object(live, "state_path", return_value=base), \
+                 patch("okx_quant.live_instrument_lock.state_dir_path", return_value=Path(directory)):
+                with self.assertRaisesRegex(RuntimeError, "BNB XZZB 历史持仓不再自动恢复"):
+                    live.run(engine, self.credentials, config, instrument, instrument)
+
+            self.assertEqual(client.calls, [])
+            self.assertEqual(live.read_state(base)["owned"], old_state["owned"])
+            self.assertTrue(any("请人工核查后再启动" in message for message in engine.logs))
+
+    def test_flat_exchange_keeps_state_when_strategy_stop_is_still_live(self):
+        client = FakeClient()
+        stop_id = "9b182c653bfd49BC" + "a1b2c3xzzd4e5f67"
+        client.stop_orders[stop_id] = {"state": "live", "sz": "1"}
+
+        with self.assertRaisesRegex(RuntimeError, "本策略止损单仍显示生效"):
+            self._run_once(client, state={
+                "bar": "1D", "confirmation_bar": "1W", "atr_period": 10,
+                "startup_entry_skip_pending": False,
+                "owned": {
+                    "side": "long", "qty": "1", "price": "100", "atr_at_entry": "1",
+                    "stop_algo_cl_ord_id": stop_id,
+                },
+            }, target=1)
 
     def test_reversal_closes_reduce_only_before_opening_opposite_side(self):
         client = FakeClient()

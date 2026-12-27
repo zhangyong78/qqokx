@@ -62,8 +62,11 @@ class WorkspaceShellQtTests(QtWidgetTestCase):
                 "page:account",
                 "page:roll",
                 "page:daily-report",
+                "page:orderbook",
                 "tool:smart-order",
+                "option:option-chain",
                 "option:option-strategy",
+                "option:option-pair-close",
                 "option:deribit-volatility",
                 "option:option-roll",
                 "tool:ai-snapshot",
@@ -80,6 +83,7 @@ class WorkspaceShellQtTests(QtWidgetTestCase):
                 "settings:logs",
                 "settings:version",
                 "settings:history-sync",
+                "settings:debt-reminder",
             },
         )
 

@@ -32,8 +32,10 @@ class RollTerminalLauncherTests(unittest.TestCase):
                 "line-trading",
                 "auto-channel",
                 "deribit-volatility",
+                "option-chain",
                 "option-strategy",
                 "option-roll",
+                "option-pair-close",
             ),
         )
 

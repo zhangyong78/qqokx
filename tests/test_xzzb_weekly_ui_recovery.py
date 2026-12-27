@@ -3,10 +3,27 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from okx_quant.engine_strategy_router import EngineStrategyRouter
+from okx_quant.strategy_catalog import STRATEGY_XZZB_WEEKLY_B_ID, get_strategy_definition
 from okx_quant.ui_strategy_sessions import UiStrategySessionsMixin
 
 
 class TestXzzbWeeklyUiRecovery(unittest.TestCase):
+    def test_xzzb_session_name_matches_resolved_confirmation_period(self) -> None:
+        definition = get_strategy_definition(STRATEGY_XZZB_WEEKLY_B_ID)
+        self.assertEqual(definition.name, "XZZB B 多周期过滤")
+        self.assertEqual(
+            UiStrategySessionsMixin._strategy_session_display_name(
+                definition, SimpleNamespace(bar="1H", mtf_filter_bar=None),
+            ),
+            "XZZB B 日线过滤",
+        )
+        self.assertEqual(
+            UiStrategySessionsMixin._strategy_session_display_name(
+                definition, SimpleNamespace(bar="1D", mtf_filter_bar=None),
+            ),
+            "XZZB B 周线过滤",
+        )
+
     def test_durable_stop_cleanup_keeps_original_trading_environment(self) -> None:
         for strategy_id in ("xzzb_weekly_b", "sar_ef"):
             with self.subTest(strategy_id=strategy_id):
@@ -136,7 +153,6 @@ class TestXzzbWeeklyUiRecovery(unittest.TestCase):
         app._load_recoverable_live_positions.assert_not_called()
         session.engine._monitor_exchange_dynamic_stop = MagicMock()
         session.engine._monitor_exchange_dynamic_stop.assert_not_called()
-
 
 if __name__ == "__main__":
     unittest.main()

@@ -2676,7 +2676,7 @@ class AccountPositionsHomeQtHelpersTest(TestCase):
         AccountPositionsHomeWidget._restart_live_feeds_for_manual_refresh(app)
 
         app._stop_private_threads.assert_called_once_with(wait_ms=0)
-        app._start_private_threads.assert_called_once_with(force_restart=False, start_history=False)
+        app._start_private_threads.assert_called_once_with(force_restart=False, start_history=True)
 
     def test_refresh_view_uses_lightweight_manual_refresh_path(self) -> None:
         app = SimpleNamespace(

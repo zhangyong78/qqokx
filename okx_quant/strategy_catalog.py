@@ -127,9 +127,9 @@ class StrategyDefinition:
 ALL_STRATEGY_DEFINITIONS: tuple[StrategyDefinition, ...] = (
     StrategyDefinition(
         strategy_id=STRATEGY_XZZB_WEEKLY_B_ID,
-        name="XZZB B 周线过滤",
-        summary="周线与交易周期 XZZB 同向持仓，失配平仓。",
-        rule_description="已收盘周线与交易周期颜色一致时持仓，失配平仓，双反转先平后开。无独立止盈止损。",
+        name="XZZB B 多周期过滤",
+        summary="按交易周期选择已收盘的日线或周线进行 XZZB 同向过滤。",
+        rule_description="1小时/4小时默认用已收盘日线过滤，日线默认用已收盘周线过滤；颜色失配平仓，双反转先平后开。",
         parameter_hint="参考风险金除以上一根已确认 ATR 定基础币数量，风险金不限制实际亏损。",
         default_signal_label="双向", allowed_signal_labels=("双向",),
         supports_trade=True, supports_signal_only=False, supports_backtest=True,

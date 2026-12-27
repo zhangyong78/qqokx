@@ -77,7 +77,9 @@ class AreaShapeKlineUiTests(QtWidgetTestCase):
         self.assertEqual(new_plan.config.risk_amount, Decimal("33"))
 
     def _render_real_chart(self) -> None:
+        self.window._load_data = lambda: None
         self.window._render_to_chart = KlineAnalysisWindow._render_to_chart.__get__(self.window)
+        self.window._workspace_lines_check.setChecked(True)
         self.window.resize(1400, 850)
         self.window.show()
         self._app.processEvents()

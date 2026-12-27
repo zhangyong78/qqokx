@@ -53,6 +53,7 @@ def test_launcher_does_not_quit_while_history_thread_is_alive():
     manager._threads[('test', 'demo')] = worker
     app = MagicMock()
     host = SimpleNamespace(_shutdown_started_at=None,
+        _debt_reminder_monitor=SimpleNamespace(stop=MagicMock(), is_running=lambda: False),
         _shape_signal_monitor=SimpleNamespace(stop=MagicMock(), is_running=lambda: False),
         _area_shape_monitor=SimpleNamespace(stop=MagicMock(), is_running=lambda: False),
         _area_shape_execution_monitor=SimpleNamespace(stop=MagicMock(), is_running=lambda: False),

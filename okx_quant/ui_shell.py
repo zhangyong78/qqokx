@@ -3713,6 +3713,8 @@ class QuantApp(UiPositionsMixin, UiProtectionMixin, UiBacktestEntryMixin, UiStra
         )
 
         self._strategy_name_to_id = {item.name: item.strategy_id for item in STRATEGY_DEFINITIONS}
+        self._strategy_name_to_id.setdefault("XZZB B 周线过滤", STRATEGY_XZZB_WEEKLY_B_ID)
+        self._strategy_name_to_id.setdefault("XZZB B 日线过滤", STRATEGY_XZZB_WEEKLY_B_ID)
         self.strategy_name = StringVar(value=STRATEGY_DEFINITIONS[0].name)
 
         self.api_key = StringVar()

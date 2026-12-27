@@ -12,7 +12,13 @@ def _candle(open_: float, high: float, low: float, close: float, ts: int = 0):
 
 
 def _refs():
-    return [_candle(100, 100 + value, 100, 100 + value * 0.9) for value in range(3, 13)]
+    # A descending pre-pattern move gives the long reversal fixture the
+    # preceding swing now required by the chart marker filter. Keep the same
+    # 3..12 ranges so the rank-boundary assertions remain meaningful.
+    return [
+        _candle(120 - value * 0.9 + 0.1, 100 + value, 100, 120 - value * 0.9)
+        for value in range(3, 13)
+    ]
 
 
 def _signal(index: int, candle_count: int):
@@ -23,6 +29,9 @@ def _signal(index: int, candle_count: int):
 
 
 def _build(sample, monkeypatch, *, index: int, candle_count: int):
+    # These cases isolate amplitude ranking and confirmation behavior. Swing
+    # qualification has separate coverage and is outside this fixture's scope.
+    monkeypatch.setattr(signals, "_has_preceding_swing", lambda *args, **kwargs: True)
     monkeypatch.setattr(
         signals, "build_signal_replay_dataset",
         lambda *args, **kwargs: SimpleNamespace(signals=[_signal(index, candle_count)]),
@@ -87,7 +96,7 @@ def test_range_rank_uses_conservative_ties_and_requires_ten_prior_candles():
 
 
 def test_candidate_is_not_suppressed_when_amplitude_ranks_below_top_four(monkeypatch):
-    refs = [_candle(100, 110, 100, 101) for _ in range(10)]
+    refs = [_candle(111 - index, 110, 100, 110 - index) for index in range(10)]
     candidate = _candle(100, 109, 100, 108.9)
     markers = _build([*refs, candidate], monkeypatch, index=10, candle_count=1)
     inside_markers = [item for item in markers if item["pattern_id"] == "inside_bar"]
@@ -108,8 +117,9 @@ def test_unconfirmed_reference_or_pattern_member_rejects_previously_valid_signal
     unconfirmed_reference[0] = _candle(100, 103, 100, 102.9)
     unconfirmed_reference[0].confirmed = False
     with_unconfirmed_reference = _build(unconfirmed_reference, monkeypatch, index=11, candle_count=2)
-    assert len(with_unconfirmed_reference) == 1
-    assert with_unconfirmed_reference[0]["core_range_rank"] is None
+    inside_markers = [item for item in with_unconfirmed_reference if item["pattern_id"] == "inside_bar"]
+    assert len(inside_markers) == 1
+    assert inside_markers[0]["core_range_rank"] is None
 
     unconfirmed_member = [*sample]
     unconfirmed_member[10] = _candle(100, 109.5, 100, 109.4)

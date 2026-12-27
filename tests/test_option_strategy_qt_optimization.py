@@ -487,8 +487,8 @@ class OptionStrategyOptimizationTest(QtWidgetTestCase):
         self.window._refresh_chart_display()
         summary = self.window._payoff_summary_label.text()
         self.assertIn("图示标的价格范围", summary)
-        self.assertIn("范围内最高盈亏 0.06 BTC", summary)
-        self.assertIn("范围内最低盈亏 -0.03 BTC", summary)
+        self.assertIn("范围内最高盈亏 5400 USDT", summary)
+        self.assertIn("范围内最低盈亏 -2100 USDT", summary)
         self.assertIn("未含手续费", summary)
         self.assertNotIn("最大收益", summary)
 
@@ -533,7 +533,7 @@ class OptionStrategyOptimizationTest(QtWidgetTestCase):
         worker.wait(1000)
         self._app.processEvents()
         self.workers.remove(worker)
-        QTest.qWait(120)
+        self.window._retry_close_after_workers()
         self.assertFalse(self.window._close_retry_timer.isActive())
 
     def test_closed_window_can_reopen_and_rejects_pre_close_results(self):
@@ -785,7 +785,7 @@ class OptionChainWindowRefreshTimeTest(QtWidgetTestCase):
             finally:
                 self.dispose_widget(window)
 
-    def test_selected_expiry_is_bold_and_expiry_column_is_toggleable(self):
+    def test_selected_expiry_is_bold_and_expiry_column_stays_visible(self):
         with (
             patch("roll_terminal_qt.option_chain_window._shared_client", return_value=MagicMock()),
             patch("roll_terminal_qt.option_chain_window.QTimer.singleShot"),
@@ -804,10 +804,7 @@ class OptionChainWindowRefreshTimeTest(QtWidgetTestCase):
                 )
                 self.assertIn("font-weight: 700", selected_button.styleSheet())
 
-                action = window._column_actions["expiry"]
-                action.setChecked(False)
-                self.assertTrue(window._table.isColumnHidden(expiry_column))
-                action.setChecked(True)
+                self.assertNotIn("expiry", window._column_actions)
                 self.assertFalse(window._table.isColumnHidden(expiry_column))
             finally:
                 self.dispose_widget(window)
@@ -821,8 +818,12 @@ class OptionChainWindowRefreshTimeTest(QtWidgetTestCase):
             window = OptionChainWindow(profile_name="159")
             try:
                 window._on_snapshot(window._request_id, chain_snapshot())
-                window._table.selectRow(0)
-                selected_row = window._rows[0][1]
+                data_row = next(
+                    index for index, chain_index in enumerate(window._display_row_to_chain_index)
+                    if chain_index is not None
+                )
+                window._table.selectRow(data_row)
+                selected_row = window._rows[window._display_row_to_chain_index[data_row]][1]
 
                 window._open_linked_chart()
                 dialog_type.assert_called_once()

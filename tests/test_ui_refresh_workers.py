@@ -93,6 +93,7 @@ class RefreshWorkersTest(TestCase):
             engine=SimpleNamespace(is_running=True), status="运行中", runtime_status="运行中", ended_reason=""
         )
         app = SimpleNamespace(sessions={"s": session}, root=MagicMock(), status_text=MagicMock())
+        app._retry_pending_strategy_recovery = MagicMock()
         for method in (
             "_refresh_session_live_pnl_cache", "_update_session_runtime_heartbeat_state", "_upsert_session_row",
             "_sync_strategy_history_from_session", "_refresh_trader_desk_runtime", "_refresh_running_session_summary",

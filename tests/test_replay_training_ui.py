@@ -15,7 +15,11 @@ from okx_quant.replay_training_dialogs import DEFAULT_SETTINGS
 class ReplayWindowTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
-        self.root = tk.Tk()
+        try:
+            self.root = tk.Tk()
+        except tk.TclError as exc:
+            self.temp.cleanup()
+            self.skipTest(f"Tk runtime unavailable in this Python installation: {exc}")
         self.root.geometry('1440x1000+40+40')
         self.w = ReplayTrainingWindow(self.root,Path(self.temp.name))
         self.w.bars = [Bar(1_700_002_800_000+i*HOUR,100,102,98,100,10) for i in range(400)]

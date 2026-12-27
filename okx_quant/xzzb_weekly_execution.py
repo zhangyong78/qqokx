@@ -313,19 +313,69 @@ def _reconcile(engine, credentials, config, instrument, base, state):
         if pending:
             write_state(base, state)
         return None
-    if not positions and owned.get("stop_algo_cl_ord_id"):
-        stop_id = str(owned["stop_algo_cl_ord_id"])
-        raw = engine._client.get_order_algo(
-            credentials, environment=config.environment, inst_id=instrument.inst_id,
-            algo_cl_ord_id=stop_id,
+    if not positions:
+        stop_id = str(owned.get("stop_algo_cl_ord_id") or "").strip()
+        stop_state = ""
+        stop_filled = Decimal(0)
+        if stop_id:
+            raw = engine._client.get_order_algo(
+                credentials, environment=config.environment, inst_id=instrument.inst_id,
+                algo_cl_ord_id=stop_id,
+            )
+            stop_state = str((raw or {}).get("state") or "").lower()
+            stop_filled = _algo_filled_size(raw)
+            if stop_state == "effective" and stop_filled == Decimal(owned["qty"]):
+                _record_triggered_stop(engine, base, state, owned, raw)
+                return None
+            if stop_state == "live":
+                raise RuntimeError(
+                    f"XZZB B 交易所净持仓为空，但本策略止损单仍显示生效 | "
+                    f"止损委托={stop_id} | 状态={stop_state} | 本地记录数量={owned['qty']}"
+                )
+            if stop_state not in {"effective", "canceled", "order_failed", "partially_failed"}:
+                raise RuntimeError(
+                    f"XZZB B 交易所净持仓为空，但本策略止损状态无法确认 | "
+                    f"止损委托={stop_id} | 状态={stop_state or '未知'}"
+                )
+            if stop_state == "effective" and stop_filled > Decimal(owned["qty"]):
+                raise RuntimeError("XZZB B 止损实际成交数量超过本地记录，需人工核对")
+
+        pending_errors: list[str] = []
+        pending_complete: set[str] = set()
+        pending_orders = engine._client.get_pending_orders(
+            credentials, environment=config.environment, inst_types=(instrument.inst_type,),
+            limit=100, include_algo=False, inst_id=instrument.inst_id,
+            complete_types=pending_complete, errors=pending_errors,
         )
-        if str((raw or {}).get("state") or "").lower() == "effective":
-            if _algo_filled_size(raw) != Decimal(owned["qty"]):
-                raise RuntimeError("XZZB B 止损成交数量与本策略份额不符，需人工核对")
-            _record_triggered_stop(engine, base, state, owned, raw)
-            return None
+        if pending_errors or instrument.inst_type not in pending_complete or pending_orders:
+            raise RuntimeError(
+                "XZZB B 交易所净持仓为空，但普通委托未能完整核验或仍有挂单；保留本地记录并暂停"
+            )
+
+        state["last_flat_reconcile"] = {
+            "side": owned["side"],
+            "recorded_qty": str(owned["qty"]),
+            "stop_algo_cl_ord_id": stop_id,
+            "stop_state": stop_state or "none",
+            "stop_filled_size": str(stop_filled),
+            "observed_at": str(int(time.time() * 1000)),
+        }
+        state.pop("owned", None)
+        state["startup_entry_skip_pending"] = True
+        if stop_state == "effective":
+            state["blocked_after_stop_side"] = owned["side"]
+        write_state(base, state)
+        engine._logger(
+            f"XZZB B 已核实交易所净持仓为空，归档无对应仓位的本地记录 | "
+            f"原方向={owned['side']} | 原记录数量={owned['qty']} | 止损状态={stop_state or '无'} | "
+            "未发送平仓单；首次新信号按启动规则跳过"
+        )
+        return None
     if len(positions) != 1:
-        raise RuntimeError("XZZB B 本策略持仓与交易所合计持仓不一致，需人工核对")
+        raise RuntimeError(
+            f"XZZB B 本地记录为{owned['side']} {owned['qty']}，但交易所返回 "
+            f"{len(positions)} 条该合约非零合计持仓；需人工核对"
+        )
     position = positions[0]
     actual_side = "long" if position.position > 0 else "short"
     if actual_side != owned["side"]:
@@ -405,6 +455,15 @@ def run(engine, credentials, config, signal_instrument, instrument):
     base = state_path(account_uid, config.environment, instrument.inst_id)
     with execution_lock(base):
         state = read_state(base)
+        if base_ccy == "BNB" and state.get("owned") and not state.get("pending"):
+            existing_positions = _position(engine, credentials, config, instrument)
+            if existing_positions:
+                reason = (
+                    "BNB XZZB 历史持仓不再自动恢复；交易所当前仍有持仓，"
+                    "策略未接管、未下单，请人工核查后再启动"
+                )
+                engine._logger(reason)
+                raise RuntimeError(reason)
         if "startup_entry_skip_pending" not in state:
             state["startup_entry_skip_pending"] = bool(
                 state.get("last_ts") is None and not state.get("owned") and not state.get("pending")

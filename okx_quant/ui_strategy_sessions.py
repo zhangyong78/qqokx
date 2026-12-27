@@ -4678,19 +4678,20 @@ class UiStrategySessionsMixin:
                     self._focus_session_row(duplicate_session.session_id)
                 raise ValueError(self._format_duplicate_launch_block_message(duplicate_session, imported=False))
         session_id = self._next_session_id()
+        session_strategy_name = self._strategy_session_display_name(definition, config)
         session_symbol = self._format_strategy_symbol_display(config.inst_id, config.trade_inst_id)
         session_started_at = datetime.now()
         session_log_path = strategy_session_log_file_path(
             started_at=session_started_at,
             session_id=session_id,
-            strategy_name=definition.name,
+            strategy_name=session_strategy_name,
             symbol=session_symbol,
             api_name=api_name,
         ).resolve()
         session_notifier = self._build_session_notifier(config, session_id, api_name)
         engine = self._create_session_engine(
             strategy_id=definition.strategy_id,
-            strategy_name=definition.name,
+            strategy_name=session_strategy_name,
             session_id=session_id,
             symbol=session_symbol,
             api_name=api_name,
@@ -4704,7 +4705,7 @@ class UiStrategySessionsMixin:
             session_id=session_id,
             api_name=api_name,
             strategy_id=definition.strategy_id,
-            strategy_name=definition.name,
+            strategy_name=session_strategy_name,
             symbol=session_symbol,
             direction_label=direction_label,
             run_mode_label=run_mode_label,
@@ -4722,7 +4723,7 @@ class UiStrategySessionsMixin:
             strategy_group_id=build_strategy_group_id(
                 api_name=api_name,
                 strategy_id=definition.strategy_id,
-                strategy_name=definition.name,
+                strategy_name=session_strategy_name,
                 symbol=session_symbol,
                 direction_label=direction_label,
                 run_mode_label=run_mode_label,
@@ -4753,6 +4754,16 @@ class UiStrategySessionsMixin:
         else:
             self._log_session_message(session, "已提交启动请求。")
         return session_id
+
+    @staticmethod
+    def _strategy_session_display_name(definition: StrategyDefinition, config: StrategyConfig) -> str:
+        if getattr(definition, "strategy_id", "") != STRATEGY_XZZB_WEEKLY_B_ID:
+            return definition.name
+        from okx_quant.strategies.xzzb_weekly import backtest_confirmation_bar
+
+        confirmation_bar = backtest_confirmation_bar(config.bar, config.mtf_filter_bar)
+        label = "日线" if confirmation_bar == "1D" else "周线"
+        return f"XZZB B {label}过滤"
 
     def start(self) -> None:
         try:
@@ -10408,12 +10419,13 @@ class UiStrategySessionsMixin:
                 definition = get_strategy_definition(record.strategy_id)
             except Exception:
                 continue
+            session_strategy_name = UiStrategySessionsMixin._strategy_session_display_name(definition, config)
             notifier = self._build_notifier(config, record.api_name)
             session_notifier = self._build_session_notifier(config, record.session_id, record.api_name)
             session_symbol = record.symbol or self._format_strategy_symbol_display(config.inst_id, config.trade_inst_id)
             engine = self._create_session_engine(
                 strategy_id=record.strategy_id,
-                strategy_name=record.strategy_name or definition.name,
+                strategy_name=session_strategy_name,
                 session_id=record.session_id,
                 symbol=session_symbol,
                 api_name=record.api_name,
@@ -10443,7 +10455,7 @@ class UiStrategySessionsMixin:
                 session_id=record.session_id,
                 api_name=record.api_name,
                 strategy_id=record.strategy_id,
-                strategy_name=record.strategy_name or definition.name,
+                strategy_name=session_strategy_name,
                 symbol=session_symbol,
                 direction_label=record.direction_label or definition.default_signal_label,
                 run_mode_label=record.run_mode_label or _reverse_lookup_label(RUN_MODE_OPTIONS, config.run_mode, ""),
@@ -10469,7 +10481,7 @@ class UiStrategySessionsMixin:
                     else build_strategy_group_id(
                         api_name=record.api_name,
                         strategy_id=record.strategy_id,
-                        strategy_name=record.strategy_name or definition.name,
+                        strategy_name=session_strategy_name,
                         symbol=session_symbol,
                         direction_label=record.direction_label or definition.default_signal_label,
                         run_mode_label=record.run_mode_label or _reverse_lookup_label(RUN_MODE_OPTIONS, config.run_mode, ""),
@@ -11059,6 +11071,8 @@ class UiStrategySessionsMixin:
             return False
         if auto and UiStrategySessionsMixin._durable_recovery_needs_manual_check(session):
             return False
+        if session.engine.is_running:
+            return True
         record = self._recoverable_strategy_sessions.get(session_id)
         auto_restore_probe: dict[str, object] | None = None
         if auto:
@@ -11075,8 +11089,6 @@ class UiStrategySessionsMixin:
             if not auto:
                 self._enqueue_log(f"{session.log_prefix} 当前会话不支持恢复接管。")
             return False
-        if session.engine.is_running:
-            return True
         credentials = (
             auto_restore_probe.get("credentials")
             if auto_restore_probe is not None and auto_restore_probe.get("credentials") is not None

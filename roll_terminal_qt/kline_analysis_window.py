@@ -12481,10 +12481,16 @@ class KlineAnalysisWindow(QMainWindow):
         )
 
     def _primary_average_kline_enabled(self) -> bool:
-        return self._chart_display_options["primary"]["average"]
+        return bool(
+            self._chart_display_options["primary"]["average"]
+            or self._primary_average_secondary_normal_enabled()
+        )
 
     def _secondary_average_kline_enabled(self, target: str = "secondary") -> bool:
-        return self._chart_display_options[target]["average"]
+        return bool(
+            self._chart_display_options[target]["average"]
+            and not (target == "secondary" and self._primary_average_secondary_normal_enabled())
+        )
 
     def _advanced_indicators_enabled(self, target: str) -> bool:
         options = self._chart_display_options[target]
@@ -13122,6 +13128,10 @@ class KlineAnalysisWindow(QMainWindow):
 
     @Slot(bool)
     def _on_secondary_average_kline_toggled(self, enabled: bool) -> None:
+        if enabled and self._primary_average_secondary_normal_check.isChecked():
+            self._primary_average_secondary_normal_check.blockSignals(True)
+            self._primary_average_secondary_normal_check.setChecked(False)
+            self._primary_average_secondary_normal_check.blockSignals(False)
         self._set_chart_display_option("average", enabled)
 
     @Slot(bool)
@@ -15042,6 +15052,10 @@ class KlineAnalysisWindow(QMainWindow):
         )
 
     def _current_primary_request_key(self) -> tuple[Any, ...]:
+        primary_average = (
+            self._primary_average_kline_enabled()
+            or self._primary_average_secondary_normal_enabled()
+        )
         if self._all_charts_volatility_enabled():
             return (
                 "primary",
@@ -15049,7 +15063,7 @@ class KlineAnalysisWindow(QMainWindow):
                 self._current_volatility_currency(),
                 self._period_combo.currentText().strip().upper(),
                 max(50, self._limit_spin.value()),
-                self._primary_average_kline_enabled(),
+                primary_average,
             )
         return (
             "primary",
@@ -15057,7 +15071,7 @@ class KlineAnalysisWindow(QMainWindow):
             self._period_combo.currentText().strip().upper(),
             max(50, self._limit_spin.value()),
             bool(self._prefer_local_checkbox.isChecked()),
-            self._primary_average_kline_enabled(),
+            primary_average,
             bool(getattr(self, "_auto_channel_check", None) and self._auto_channel_check.isChecked()),
             bool(getattr(self, "_auto_box_check", None) and self._auto_box_check.isChecked()),
             bool(getattr(self, "_history_box_check", None) and self._history_box_check.isChecked()),
@@ -15088,7 +15102,8 @@ class KlineAnalysisWindow(QMainWindow):
             secondary_period,
             requested_limit,
             bool(self._prefer_local_checkbox.isChecked()),
-            self._secondary_average_kline_enabled(),
+            self._secondary_average_kline_enabled()
+            and not self._primary_average_secondary_normal_enabled(),
             self._chart_display_options["secondary"]["reverse"],
         )
 
