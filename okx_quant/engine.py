@@ -3547,7 +3547,16 @@ class StrategyEngine:
         signature = [config.bar, config.sar_version, config.atr_period, str(config.risk_amount),
                      config.trade_mode, config.position_mode]
         if state and state.get("signature") != signature:
-            raise RuntimeError("SAR 参数与持仓记录不一致，请核对原策略")
+            if state.get("position") or state.get("pending") or state.get("exit_required"):
+                raise RuntimeError("SAR 参数与持仓记录不一致，请核对原策略")
+            previous_signature = state.get("signature")
+            state["signature"] = signature
+            state["startup_entry_skip_done"] = False
+            state.pop("waiting_for_flat_entry", None)
+            self._logger(
+                f"SAR 参数已更新 | 旧参数={previous_signature} | 新参数={signature} | "
+                "本地无持仓或待确认委托，保留时间游标并重新跳过启动后的首个开仓机会"
+            )
         state.setdefault("signature", signature)
         state.setdefault("startup_entry_skip_done", False)
         def save():

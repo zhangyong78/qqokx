@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from decimal import Decimal
 import time
+from types import SimpleNamespace
 
 from okx_quant.app_paths import state_dir_path
 from okx_quant.candle_cache import merge_candles
@@ -110,18 +111,107 @@ def _history_through_cursor(engine, inst_id, bar, rows, cursor_close_ts):
     raise RuntimeError(f"XZZB B {bar} 历史补查超过安全页数，禁止跳过信号")
 
 
-def _confirm_order(engine, credentials, config, inst_id, client_id):
+def _confirm_order_status_from_item(item):
+    raw = dict(getattr(item, "raw", {}) or {})
+    raw.setdefault("uTime", str(getattr(item, "update_time", "") or ""))
+    return SimpleNamespace(
+        state=str(getattr(item, "state", "") or ""),
+        filled_size=getattr(item, "filled_size", None),
+        avg_price=getattr(item, "avg_price", None),
+        ord_id=str(getattr(item, "order_id", "") or ""),
+        raw=raw,
+    )
+
+
+def _lookup_missing_order_status(engine, credentials, config, inst_id, client_id):
+    inst_type = "SWAP" if inst_id.upper().endswith("-SWAP") else "FUTURES"
+    pending_lookup = getattr(engine._client, "get_pending_orders", None)
+    if callable(pending_lookup):
+        pending = pending_lookup(
+            credentials,
+            environment=config.environment,
+            inst_types=(inst_type,),
+            limit=100,
+            include_algo=False,
+            inst_id=inst_id,
+        )
+        match = next((item for item in pending
+                      if str(getattr(item, "inst_id", "")).upper() == inst_id.upper()
+                      and str(getattr(item, "client_order_id", "")) == client_id), None)
+        if match is not None:
+            order_id = str(getattr(match, "order_id", "") or "").strip()
+            if order_id:
+                try:
+                    return engine._get_order_with_retry(
+                        credentials, config, inst_id=inst_id, ord_id=order_id,
+                    )
+                except Exception:
+                    pass
+            return _confirm_order_status_from_item(match)
+
+    history_lookup = getattr(engine._client, "get_order_history", None)
+    if callable(history_lookup):
+        history = history_lookup(
+            credentials,
+            environment=config.environment,
+            inst_types=(inst_type,),
+            limit=100,
+            include_algo=False,
+        )
+        match = next((item for item in history
+                      if str(getattr(item, "inst_id", "")).upper() == inst_id.upper()
+                      and str(getattr(item, "client_order_id", "")) == client_id), None)
+        if match is not None:
+            return _confirm_order_status_from_item(match)
+    return None
+
+
+def _confirm_order(engine, credentials, config, inst_id, client_id, order_id=None):
     """Require a terminal exchange order with actual fills. Never estimate a fill."""
-    for _ in range(30):
+    for attempt in range(30):
         try:
-            status = engine._get_order_with_retry(credentials, config, inst_id=inst_id, cl_ord_id=client_id)
-        except Exception:
+            if str(order_id or "").strip():
+                status = engine._get_order_with_retry(
+                    credentials, config, inst_id=inst_id,
+                    ord_id=str(order_id).strip(), cl_ord_id=None,
+                )
+            else:
+                status = engine._get_order_with_retry(
+                    credentials, config, inst_id=inst_id, cl_ord_id=client_id,
+                )
+        except Exception as exc:
             # A missing order response is inconclusive: a market order may already
-            # have filled. Keep the durable intent and try again after the pause.
-            if engine._stop_event.wait(1):
-                break
-            continue
-        if status.state.lower() in {"filled", "canceled", "order_failed"}:
+            # have filled. Reconcile exact client-order identity against terminal
+            # order history periodically before deciding it remains unknown.
+            message = str(exc).lower()
+            missing = any(token in message for token in (
+                "查询订单不存在", "订单不存在", "未返回订单状态", "order does not exist",
+                "order not found", "order doesn't exist",
+            ))
+            if missing:
+                try:
+                    status = _lookup_missing_order_status(
+                        engine, credentials, config, inst_id, client_id,
+                    )
+                except Exception as lookup_exc:
+                    raise RuntimeError(
+                        f"XZZB B 按客户端订单号查询不到委托，且当前/历史委托核验失败；"
+                        f"保留待确认意图，禁止重复下单 | {lookup_exc}"
+                    ) from exc
+                if status is None:
+                    raise RuntimeError(
+                        "XZZB B 按客户端订单号查询不到委托，当前委托和历史委托均无匹配记录；"
+                        "保留待确认意图，禁止重复下单，需人工核查"
+                    ) from exc
+            else:
+                status = None
+            if status is None:
+                if engine._stop_event.wait(1):
+                    break
+                continue
+        if not order_id and str(getattr(status, "ord_id", "") or "").strip():
+            order_id = str(status.ord_id).strip()
+        if status.state.lower() in {"filled", "canceled", "order_failed", "mmp_canceled"}:
             qty = status.filled_size or Decimal(0)
             if qty > 0 and (status.avg_price is None or status.avg_price <= 0):
                 raise RuntimeError("XZZB B 成交均价未确认，保留意图等待核查")
@@ -291,7 +381,10 @@ def _atr_at_fill(rows, bar, period, fill_time):
 def _reconcile(engine, credentials, config, instrument, base, state):
     pending = state.get("pending")
     if pending:
-        qty, price, fill_time = _confirm_order(engine, credentials, config, instrument.inst_id, pending["client_id"])
+        qty, price, fill_time = _confirm_order(
+            engine, credentials, config, instrument.inst_id,
+            pending["client_id"], pending.get("ord_id"),
+        )
         if pending["kind"] == "entry" and qty > 0:
             state["owned"] = {
                 "side": pending["side"], "qty": str(qty), "price": str(price),
@@ -624,11 +717,15 @@ def run(engine, credentials, config, signal_instrument, instrument):
                             cid = engine._next_client_order_id(role="exit")
                             state["pending"] = {"kind": "exit", "client_id": cid}
                             write_state(base, state)
-                            engine._client.place_simple_order(
+                            result = engine._client.place_simple_order(
                                 credentials, config, inst_id=instrument.inst_id, side=close_side,
                                 size=Decimal(latest_owned["qty"]), ord_type="market", pos_side=None,
                                 cl_ord_id=cid, reduce_only=True, instrument=instrument,
                             )
+                            order_id = str(getattr(result, "ord_id", "") or "").strip()
+                            if order_id:
+                                state["pending"]["ord_id"] = order_id
+                                write_state(base, state)
                             owned = _reconcile(engine, credentials, config, instrument, base, state)
                         else:
                             owned = None
@@ -667,12 +764,16 @@ def run(engine, credentials, config, signal_instrument, instrument):
                                 "atr_at_entry": str(distance),
                             }
                             write_state(base, state)
-                            engine._client.place_simple_order(
+                            result = engine._client.place_simple_order(
                                 credentials, config, inst_id=instrument.inst_id,
                                 side="buy" if side == "long" else "sell", size=size,
                                 ord_type="market", pos_side=None, cl_ord_id=cid,
                                 reduce_only=False, instrument=instrument,
                             )
+                            order_id = str(getattr(result, "ord_id", "") or "").strip()
+                            if order_id:
+                                state["pending"]["ord_id"] = order_id
+                                write_state(base, state)
                             owned = _reconcile(engine, credentials, config, instrument, base, state)
                             if not owned:
                                 raise RuntimeError("XZZB B 开仓没有确认成交")

@@ -77,6 +77,56 @@ class SarLiveExecutionTest(unittest.TestCase):
         self.assertTrue(any("SAR 持仓模式已按 OKX 账户自动匹配：long_short" in message for message in messages))
         engine._get_positions_with_retry.assert_called()
 
+    def test_flat_sar_state_can_adopt_new_parameters_and_skip_first_entry(self):
+        client = SimpleNamespace(
+            get_account_config=Mock(return_value=SimpleNamespace(position_mode="net_mode", raw={"uid": "mock-account"})),
+            get_pending_orders=Mock(return_value=[]),
+        )
+        engine = self.make_engine(client)
+        engine._stop_event = StopAfterWait()
+        messages = []
+        engine._logger = messages.append
+        from okx_quant import sar_live_state
+
+        with tempfile.TemporaryDirectory() as directory:
+            state_file = Path(directory) / "sar.json"
+            sar_live_state.write_state(state_file, {
+                "signature": ["1H", "E", 14, "100", "cross", "net"],
+                "last": 53 * HOUR,
+                "startup_entry_skip_done": True,
+            })
+            with patch("okx_quant.live_instrument_lock.state_dir_path", return_value=Path(directory)), \
+                 patch.object(sar_live_state, "state_path", return_value=state_file), \
+                 patch("okx_quant.strategies.sar_ef.decisions", return_value=[]):
+                engine._run_sar_ef_local_strategy(CREDS, config(), INSTRUMENT, INSTRUMENT)
+            state = sar_live_state.read_state(state_file)
+
+        self.assertEqual(state["signature"], ["1H", "E", 10, "100", "cross", "net"])
+        self.assertFalse(state["startup_entry_skip_done"])
+        self.assertGreaterEqual(state["last"], 53 * HOUR)
+        self.assertTrue(any("本地无持仓或待确认委托" in message for message in messages))
+
+    def test_sar_parameter_change_still_blocks_when_old_order_is_pending(self):
+        client = SimpleNamespace(
+            get_account_config=Mock(return_value=SimpleNamespace(position_mode="net_mode", raw={"uid": "mock-account"})),
+            get_pending_orders=Mock(return_value=[]),
+        )
+        engine = self.make_engine(client)
+        from okx_quant import sar_live_state
+
+        with tempfile.TemporaryDirectory() as directory:
+            state_file = Path(directory) / "sar.json"
+            old_state = {
+                "signature": ["1H", "E", 14, "100", "cross", "net"],
+                "pending": {"id": "pending-order", "role": "entry"},
+            }
+            sar_live_state.write_state(state_file, old_state)
+            with patch("okx_quant.live_instrument_lock.state_dir_path", return_value=Path(directory)), \
+                 patch.object(sar_live_state, "state_path", return_value=state_file):
+                with self.assertRaisesRegex(RuntimeError, "SAR 参数与持仓记录不一致"):
+                    engine._run_sar_ef_local_strategy(CREDS, config(), INSTRUMENT, INSTRUMENT)
+            self.assertEqual(sar_live_state.read_state(state_file), old_state)
+
     def test_first_fresh_entry_after_startup_is_skipped_and_persisted(self):
         client = SimpleNamespace(
             get_account_config=Mock(return_value=SimpleNamespace(position_mode="net_mode", raw={"uid": "mock-account"})),

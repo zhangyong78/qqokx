@@ -21,6 +21,8 @@ class FakeClient:
         self.inst_id = inst_id
         self.calls = []
         self.statuses = {}
+        self.statuses_by_ord_id = {}
+        self.order_status_queries = []
         self.position = None
         self.stop_orders = {}
 
@@ -92,11 +94,14 @@ class FakeClient:
                 pos_side="net", avg_price=D("100"), raw={"posId": "p1", "cTime": "1000"},
             )
             qty = size
-        self.statuses[cid] = SimpleNamespace(
+        status = SimpleNamespace(
             state="filled", filled_size=qty, avg_price=D("100"),
             raw={"fillTime": "1000"},
         )
-        return SimpleNamespace(ord_id="o1")
+        self.statuses[cid] = status
+        order_id = f"o{len(self.calls)}"
+        self.statuses_by_ord_id[order_id] = status
+        return SimpleNamespace(ord_id=order_id)
 
 
 class FakeEngine:
@@ -123,7 +128,10 @@ class FakeEngine:
         first = now - count * step
         return [Candle(first + i * step, D(100), D(105), D(95), D(100), D(1), True) for i in range(count)]
 
-    def _get_order_with_retry(self, credentials, config, *, inst_id, cl_ord_id):
+    def _get_order_with_retry(self, credentials, config, *, inst_id, ord_id=None, cl_ord_id=None):
+        self._client.order_status_queries.append({"inst_id": inst_id, "ord_id": ord_id, "cl_ord_id": cl_ord_id})
+        if ord_id:
+            return self._client.statuses_by_ord_id[ord_id]
         return self._client.statuses[cl_ord_id]
 
     def _logger(self, message):
@@ -180,6 +188,50 @@ class TestXzzbWeeklyLiveExecution(unittest.TestCase):
             self.assertEqual(live.read_state(base)["last_ts"], 123)
             self.assertEqual(calls, 2)
             self.assertEqual(list(Path(directory).glob("*.tmp")), [])
+
+    def test_unknown_current_order_is_reconciled_from_exact_terminal_history_match(self):
+        historical = SimpleNamespace(
+            inst_id=self.instrument.inst_id,
+            client_order_id="client-1",
+            state="filled",
+            filled_size=D("2"),
+            avg_price=D("123.4"),
+            update_time=123456,
+            raw={"ordId": "exchange-order-1"},
+        )
+        client = SimpleNamespace(get_order_history=Mock(return_value=[historical]))
+        engine = FakeEngine(client)
+        engine._get_order_with_retry = Mock(side_effect=RuntimeError("查询订单不存在"))
+
+        qty, price, fill_time = live._confirm_order(
+            engine, self.credentials, self.config, self.instrument.inst_id, "client-1",
+        )
+
+        self.assertEqual((qty, price, fill_time), (D("2"), D("123.4"), "123456"))
+        client.get_order_history.assert_called_once_with(
+            self.credentials,
+            environment=self.config.environment,
+            inst_types=("SWAP",),
+            limit=100,
+            include_algo=False,
+        )
+
+    def test_missing_order_is_checked_once_against_pending_and_history_then_preserved(self):
+        client = SimpleNamespace(
+            get_pending_orders=Mock(return_value=[]),
+            get_order_history=Mock(return_value=[]),
+        )
+        engine = FakeEngine(client)
+        engine._get_order_with_retry = Mock(side_effect=RuntimeError("查询订单不存在"))
+
+        with self.assertRaisesRegex(RuntimeError, "当前委托和历史委托均无匹配记录"):
+            live._confirm_order(
+                engine, self.credentials, self.config, self.instrument.inst_id, "client-missing",
+            )
+
+        engine._get_order_with_retry.assert_called_once()
+        client.get_pending_orders.assert_called_once()
+        client.get_order_history.assert_called_once()
 
     def _run_once(self, client, state=None, target=1, manual=None):
         engine = FakeEngine(client)
@@ -240,6 +292,9 @@ class TestXzzbWeeklyLiveExecution(unittest.TestCase):
             with self.subTest(target=target):
                 client = FakeClient()
                 engine, state = self._run_once(client, target=target)
+                self.assertEqual(len(client.order_status_queries), 1)
+                self.assertEqual(client.order_status_queries[0]["ord_id"], "o1")
+                self.assertIsNone(client.order_status_queries[0]["cl_ord_id"])
                 self.assertEqual(len(client.stop_orders), 1)
                 raw = next(iter(client.stop_orders.values()))
                 self.assertEqual(raw["side"], expected_side)
