@@ -174,6 +174,16 @@ class EmailNotifierTest(TestCase):
         self.assertIn("触发标的：BTC-USDT-SWAP", body)
         self.assertIn("参考价：95000", body)
 
+    def test_send_signal_email_names_the_actual_sar_filter(self) -> None:
+        notifier = self._make_notifier()
+        config = replace(_make_strategy_config(), strategy_id="sar_ef", sar_version="F", mtf_filter_bar="4H")
+        notifier.send_signal(
+            strategy_name="SAR 趋势反手 E/F", config=config, signal="long",
+            trigger_symbol="BTC-USDT-SWAP", entry_reference="95000", reason="SAR 翻转",
+        )
+        _subject, body = notifier.notify_async.call_args.args
+        self.assertIn("开仓过滤：高周期SAR方向过滤（1H→4H）", body)
+
     def test_send_signal_keeps_tick_sized_entry_reference_text(self) -> None:
         notifier = self._make_notifier()
 

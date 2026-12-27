@@ -8464,8 +8464,9 @@ class StrategyEngine:
             message = (
                 f"{message} | 趋势均线={config.trend_ema_label()} | 挂单参考线={config.entry_reference_line_label()}"
             )
-        if config.uses_daily_filter():
-            message = f"{message} | {config.daily_filter_summary()}"
+        filter_summary = config.strategy_filter_summary()
+        if filter_summary != "开仓过滤：无额外过滤":
+            message = f"{message} | {filter_summary}"
         if config.uses_runtime_gate():
             message = f"{message} | {config.runtime_gate_summary()}"
         self._logger(message)

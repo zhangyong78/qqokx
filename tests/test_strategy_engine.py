@@ -1,5 +1,6 @@
 import http.client
 import os
+from dataclasses import replace
 from decimal import Decimal
 from unittest import TestCase
 from unittest.mock import patch
@@ -183,6 +184,18 @@ class StrategyEngineTest(TestCase):
         self.assertEqual(len(messages), 1)
         self.assertIn("日线过滤", messages[0])
         self.assertIn("北京时间8点", messages[0])
+
+    def test_sar_filter_summary_distinguishes_ema_and_higher_timeframe(self) -> None:
+        config = StrategyConfig(
+            inst_id="BTC-USDT-SWAP", bar="1H", ema_period=50, atr_period=20,
+            atr_stop_multiplier=Decimal("3"), atr_take_multiplier=Decimal("0"),
+            order_size=Decimal("1"), trade_mode="cross", signal_mode="both",
+            position_mode="net", environment="demo", tp_sl_trigger_type="mark",
+            strategy_id="sar_ef", sar_version="E",
+        )
+        self.assertIn("EMA50均线方向", config.strategy_filter_summary())
+        higher_config = replace(config, sar_version="F", mtf_filter_bar="4H")
+        self.assertIn("1H→4H", higher_config.strategy_filter_summary())
 
     def test_ema55_slope_same_bar_reentry_block_defaults_enabled(self) -> None:
         field = StrategyConfig.__dataclass_fields__["ema55_slope_same_bar_reentry_block"]

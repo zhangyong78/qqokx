@@ -2334,10 +2334,10 @@ class StrategyBundleImportDialog(simpledialog.Dialog):
     def _bundle_item_preview_text(index: int, item: StrategyTemplateBundleItem) -> str:
         record = item.record
         strategy_name = record.strategy_name or record.strategy_id
-        daily_summary = record.config.daily_filter_summary()
+        filter_summary = record.config.strategy_filter_summary()
         return (
             f"{index}. {strategy_name} | {record.symbol} | {record.direction_label or '-'} | "
-            f"API={record.api_name or '-'} | {daily_summary}"
+            f"API={record.api_name or '-'} | {filter_summary}"
         )
 
     @staticmethod
@@ -2942,8 +2942,10 @@ def _infer_session_runtime_status(message: str, current_status: str = "") -> str
         or "启动追当前信号，本次接管当前波段" in text
     ):
         return "开仓监控中"
-    if "已提交启动请求" in text:
-        return "启动中"
+    if "启动策略 |" in text or "XZZB B 启动 |" in text:
+        return "等待信号"
+    # The UI writes this request log after starting the worker thread. It must
+    # not overwrite a more specific state already emitted by that thread.
     if (
         "当前无信号" in text
         or "当前无开多信号" in text

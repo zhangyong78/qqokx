@@ -8767,7 +8767,10 @@ class UiStrategySessionsMixin:
                     session=session.session_id or "-",
                     api=session.api_name or "-",
                     account_equity=self._session_account_total_equity_text(session),
-                    strategy=session.strategy_name or "-",
+                    strategy=(
+                        f"{session.strategy_name} | {session.config.strategy_filter_summary()}"
+                        if session.strategy_name else session.config.strategy_filter_summary()
+                    ),
                     symbol=session.symbol or "-",
                     market_price=(
                         self._session_runtime_market_price_text(session)

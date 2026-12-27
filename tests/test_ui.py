@@ -1931,6 +1931,11 @@ HTTP 502: <!DOCTYPE html>
         self.assertEqual(_infer_session_runtime_status("当前无开空信号 | EMA55 斜率未转空"), "等待信号")
         self.assertEqual(_infer_session_runtime_status("当前无开多信号 | EMA55 斜率未转多"), "等待信号")
 
+    def test_start_request_log_does_not_override_worker_status(self) -> None:
+        self.assertEqual(_infer_session_runtime_status("已提交启动请求。", "等待信号"), "等待信号")
+        self.assertEqual(_infer_session_runtime_status("启动策略 | 信号标的=BTC-USDT-SWAP"), "等待信号")
+        self.assertEqual(_infer_session_runtime_status("XZZB B 启动 | 信号周期=1H"), "等待信号")
+
     def test_infer_session_runtime_status_maps_trader_virtual_stop_messages_to_position_monitoring(self) -> None:
         self.assertEqual(_infer_session_runtime_status("交易员虚拟止损监控启动 | 标的=ETH-USDT-SWAP"), "持仓监控中")
         self.assertEqual(_infer_session_runtime_status("交易员虚拟止损已触发（不平仓） | 当前价=2300"), "持仓监控中")

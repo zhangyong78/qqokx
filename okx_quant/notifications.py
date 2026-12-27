@@ -175,6 +175,7 @@ class EmailNotifier:
                 f"信号标的：{config.inst_id}",
                 f"下单标的：{config.trade_inst_id or config.inst_id}",
                 f"K线周期：{config.bar}",
+                config.strategy_filter_summary(),
             ]
         )
         return lines

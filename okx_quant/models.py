@@ -524,6 +524,14 @@ class StrategyConfig:
         return bool(self.daily_filter_enabled and self.daily_filter_mode != "disabled")
 
     def daily_filter_summary(self) -> str:
+        if self.strategy_id == "xzzb_weekly_b":
+            from okx_quant.strategies.xzzb_weekly import backtest_confirmation_bar
+
+            try:
+                confirmation_bar = backtest_confirmation_bar(self.bar, self.mtf_filter_bar)
+            except ValueError:
+                return "XZZB 高周期确认：参数无效"
+            return f"XZZB 已收盘{confirmation_bar}同色过滤"
         if not self.uses_daily_filter():
             return "日线过滤：关闭"
         boundary_labels = {
@@ -545,6 +553,19 @@ class StrategyConfig:
             f"日线过滤：{boundary_label} {str(self.daily_filter_ma_type or 'ema').upper()}"
             f"{max(int(self.daily_filter_period), 1)} close-vs-MA | {scope_label}"
         )
+
+    def strategy_filter_summary(self) -> str:
+        """Describe the configured strategy entry filter using its real timeframe/type."""
+        if str(self.strategy_id or "").strip().lower() == "sar_ef":
+            if str(self.sar_version or "E").strip().upper() == "E":
+                return "开仓过滤：EMA50均线方向（收盘价在均线上方做多、下方做空）"
+            higher = self.resolved_mtf_filter_bar()
+            return f"开仓过滤：高周期SAR方向过滤（{self.bar}→{higher}）"
+        if self.uses_daily_filter():
+            return self.daily_filter_summary()
+        if self.uses_runtime_gate():
+            return self.runtime_gate_summary()
+        return "开仓过滤：无额外过滤"
 
     def resolved_runtime_gate_inst_id(self) -> str:
         return (self.runtime_gate_inst_id or self.inst_id).strip()

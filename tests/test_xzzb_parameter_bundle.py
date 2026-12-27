@@ -47,6 +47,7 @@ class XzzbParameterBundleTest(TestCase):
                 self.assertEqual(profile.strategy_id, "xzzb_weekly_b")
                 self.assertEqual((config.bar, config.atr_period), expected[symbol])
                 self.assertEqual(config.mtf_filter_bar, "1D")
+                self.assertEqual(config.daily_filter_summary(), "XZZB 已收盘1D同色过滤")
                 self.assertEqual(config.signal_mode, "both")
                 self.assertEqual(config.position_mode, "net")
                 self.assertEqual(config.environment, "demo")
