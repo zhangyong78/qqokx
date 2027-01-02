@@ -1347,6 +1347,17 @@ def _normalize_rr_management_mode(value: object) -> str:
     return "fixed_tp"
 
 
+def _rr_trigger_limit_price(trigger_price: Decimal, side: str, tick_size: Decimal, entered: object = None) -> Decimal:
+    parsed = _parse_rr_optional_decimal(entered)
+    if parsed is not None and parsed > 0:
+        return snap_to_increment(parsed, tick_size, "nearest")
+    tick = tick_size if tick_size > 0 else Decimal("0.1")
+    # OKX trigger order validation requires buy trigger > orderPx and sell
+    # trigger < orderPx. The default limit is therefore one tick more favorable.
+    raw = trigger_price - tick if side == "long" else trigger_price + tick
+    return snap_to_increment(raw, tick, "nearest")
+
+
 def _rr_management_trigger_r(value: object) -> Decimal | None:
     mode = _normalize_rr_management_mode(value)
     if mode == "trail_after_1r":
@@ -1802,6 +1813,7 @@ class RRCardDialog(QDialog):
         self._entry_execution_mode_combo.addItem("限价", "limit")
         self._entry_execution_mode_combo.addItem("市价", "market")
         self._entry_execution_mode_combo.addItem("最优盘口限价（单次）", "chase_best_quote")
+        self._entry_execution_mode_combo.addItem("计划委托（触发后 FOK 限价）", "trigger")
         self._entry_execution_mode_combo.setToolTip("提交时读取一次最优盘口并按限价提交，不会持续追价。")
         self._management_hint = QLabel("")
         self._management_hint.setWordWrap(True)
@@ -1811,6 +1823,9 @@ class RRCardDialog(QDialog):
         )
         self._risk_edit = QLineEdit(str(item.get("risk_amount", "100") or "100"))
         self._entry_edit = QLineEdit(_format_rr_table_price(item.get("price_entry", ""), price_increment))
+        self._trigger_limit_edit = QLineEdit(_format_rr_table_price(item.get("trigger_limit_price", ""), price_increment))
+        self._trigger_limit_auto_value = ""
+        self._trigger_limit_edit.setPlaceholderText("默认触发价向有利方向偏移 1 tick")
         self._stop_edit = QLineEdit(_format_rr_table_price(item.get("price_stop", ""), price_increment))
         self._r_edit = RMultipleSpinBox()
         self._r_edit.setValue(float(str(item.get("r_multiple", "2") or "2")))
@@ -1864,6 +1879,7 @@ class RRCardDialog(QDialog):
         parameter_layout.addRow("入场方式", self._entry_execution_mode_combo)
         parameter_layout.addRow("风险金(U)", self._risk_edit)
         parameter_layout.addRow("入场价", self._entry_edit)
+        parameter_layout.addRow("触发后委托价", self._trigger_limit_edit)
         parameter_layout.addRow("止损价", self._stop_edit)
         parameter_layout.addRow("R 倍数", self._r_edit)
         parameter_layout.addRow("杠杆", self._leverage_edit)
@@ -1920,7 +1936,7 @@ class RRCardDialog(QDialog):
         buttons.rejected.connect(self.reject)
         root.addWidget(buttons)
 
-        for widget in (self._side_combo, self._management_mode_combo, self._entry_execution_mode_combo, self._risk_edit, self._entry_edit, self._stop_edit, self._r_edit, self._leverage_edit):
+        for widget in (self._side_combo, self._management_mode_combo, self._entry_execution_mode_combo, self._risk_edit, self._entry_edit, self._trigger_limit_edit, self._stop_edit, self._r_edit, self._leverage_edit):
             if isinstance(widget, QComboBox):
                 widget.currentIndexChanged.connect(self._refresh_summary)
             elif isinstance(widget, QDoubleSpinBox):
@@ -1929,7 +1945,37 @@ class RRCardDialog(QDialog):
                 widget.textChanged.connect(self._refresh_summary)
         self._fee_offset_check.toggled.connect(self._refresh_summary)
         self._locked_check.toggled.connect(self._refresh_summary)
+        self._entry_execution_mode_combo.currentIndexChanged.connect(self._sync_trigger_limit_visibility)
+        self._side_combo.currentIndexChanged.connect(self._sync_trigger_limit_visibility)
+        self._entry_edit.textChanged.connect(self._sync_trigger_limit_visibility)
+        self._trigger_limit_edit.textChanged.connect(self._mark_trigger_limit_manual)
+        self._sync_trigger_limit_visibility()
         self._refresh_summary()
+
+    def _sync_trigger_limit_visibility(self) -> None:
+        active = self._entry_execution_mode_combo.currentData() == "trigger"
+        self._trigger_limit_edit.setVisible(active)
+        label = self._trigger_limit_edit.parentWidget().layout().labelForField(self._trigger_limit_edit)
+        if label is not None:
+            label.setVisible(active)
+        current = self._trigger_limit_edit.text().strip()
+        if active and (not current or current == self._trigger_limit_auto_value):
+            try:
+                entry = Decimal(self._entry_edit.text().strip())
+                side = str(self._side_combo.currentData() or "long")
+                value = _format_rr_table_price(
+                    _rr_trigger_limit_price(entry, side, self._price_increment), self._price_increment
+                )
+                self._trigger_limit_edit.blockSignals(True)
+                self._trigger_limit_edit.setText(value)
+                self._trigger_limit_edit.blockSignals(False)
+                self._trigger_limit_auto_value = value
+            except Exception:
+                pass
+
+    def _mark_trigger_limit_manual(self, value: str) -> None:
+        if value.strip() != self._trigger_limit_auto_value:
+            self._trigger_limit_auto_value = ""
 
     def _bind_current_api(self) -> None:
         profile = self._active_profile
@@ -1990,12 +2036,28 @@ class RRCardDialog(QDialog):
                 instrument=self._instrument,
                 price_increment=self._price_increment,
             )
+            position_text = str(snapshot["card_position_text"])
+            actual_risk_text = str(snapshot["card_actual_risk_text"])
+            if self._entry_execution_mode_combo.currentData() == "trigger":
+                limit_price = _rr_trigger_limit_price(
+                    entry_price, side, self._price_increment, self._trigger_limit_edit.text().strip()
+                )
+                trigger_plan = build_rr_trade_plan(
+                    plan_id="rr-preview", profile_name="preview", environment="demo",
+                    instrument=self._instrument, direction=side, entry_execution_mode="trigger",
+                    management_mode=management_mode, trigger_price_type="last", risk_amount=risk_amount,
+                    entry_price=entry_price, trigger_limit_price=limit_price,
+                    stop_loss_price=stop_price, direct_take_profit_r=r_multiple,
+                    round_trip_fee_rate=Decimal("0"),
+                )
+                position_text = _rr_plan_position_text(trigger_plan)
+                actual_risk_text = format_decimal(trigger_plan.sizing.actual_risk_amount)
             self._summary_label.setText(
                 "\n".join(
                     [
                         f"自动止盈：{_format_rr_table_price(take_profit, self._price_increment)}",
-                        f"币数量：{snapshot['card_position_text']}",
-                        f"实际风险(U)：{snapshot['card_actual_risk_text']}",
+                        f"币数量：{position_text}",
+                        f"实际风险(U)：{actual_risk_text}",
                         f"盈亏比：{snapshot['card_rr_text']}",
                         f"管理方式：{_rr_management_mode_text(management_mode)}",
                         f"手续费偏移：{'开启' if self._fee_offset_check.isChecked() else '关闭'}",
@@ -2027,6 +2089,7 @@ class RRCardDialog(QDialog):
             "r_multiple": decimal_to_text(_normalize_rr_multiple_step(r_multiple)),
             "management_mode": management_mode,
             "entry_execution_mode": str(self._entry_execution_mode_combo.currentData() or "limit"),
+            "trigger_limit_price": self._trigger_limit_edit.text().strip(),
             "direct_take_profit_r": decimal_to_text(_normalize_rr_multiple_step(r_multiple)),
             "risk_amount": self._risk_edit.text().strip() or "100",
             "leverage": self._leverage_edit.text().strip() or "1",
@@ -3296,6 +3359,24 @@ class KlineChartPayload:
     alert_snapshot: KlineAlertSnapshot | None = None
 
 
+def _average_kline_overlay_data(
+    payload: KlineChartPayload,
+    *,
+    venue_label: str,
+) -> tuple[list[float], list[bool]]:
+    candles = payload.raw_candles
+    if not candles:
+        return [], []
+    if not payload.stats.get("average_kline", False):
+        if venue_label.strip().upper() == "DERIBIT":
+            candles = _to_average_volatility_candles(candles)
+        else:
+            candles = _to_average_price_candles(candles)
+    values = [float(candle.close) for candle in candles]
+    rising = [candle.close >= candle.open for candle in candles]
+    return values, rising
+
+
 @dataclass(frozen=True)
 class KlineAlertSnapshot:
     workspace_entry: dict[str, object]
@@ -4318,6 +4399,8 @@ if QChartView is not None:
             self._axis_y: QValueAxis | QLogValueAxis | None = None
             self._candles: list[dict[str, Any]] = []
             self._overlay_values: list[list[float]] = []
+            self._average_kline_values: list[float] = []
+            self._average_kline_rising: list[bool] = []
             self._trend_indicators: list[dict[str, Any]] = []
             self._display_times_ms: list[int] = []
             self._display_step_ms = 60_000
@@ -4565,6 +4648,11 @@ if QChartView is not None:
             self._latest_price = value if value is not None and math.isfinite(value) and value > 0 else None
             self.viewport().update()
 
+        def set_average_kline_line(self, values: list[float], rising: list[bool]) -> None:
+            self._average_kline_values = list(values)
+            self._average_kline_rising = list(rising)
+            self.viewport().update()
+
         def set_preview_line(self, preview_line: dict[str, object] | None) -> None:
             self._preview_line = dict(preview_line) if isinstance(preview_line, dict) else None
             self.viewport().update()
@@ -4669,6 +4757,8 @@ if QChartView is not None:
             venue_label: str = "OKX",
             indicator_series: list[dict[str, Any]] | None = None,
             atr_values: list[float | None] | None = None,
+            average_kline_values: list[float] | None = None,
+            average_kline_rising: list[bool] | None = None,
             show_atr: bool = False,
             chart_note_lines: list[str] | None = None,
             workspace_lines: list[dict[str, object]] | None = None,
@@ -4727,6 +4817,8 @@ if QChartView is not None:
                 else (float(candles[-1]["close"]) if candles else None)
             )
             self._indicator_series = list(indicator_series or [])
+            self._average_kline_values = list(average_kline_values or [])
+            self._average_kline_rising = list(average_kline_rising or [])
             self._atr_values = list(atr_values or [])
             self._show_atr = bool(show_atr and self._atr_values)
             self._chart_note_lines = [str(item).strip() for item in (chart_note_lines or []) if str(item).strip()]
@@ -4861,6 +4953,8 @@ if QChartView is not None:
             self._trend_indicators = []
             self._display_times_ms = []
             self._indicator_series = []
+            self._average_kline_values = []
+            self._average_kline_rising = []
             self._chart_note_lines = []
             self._workspace_lines = []
             self._workspace_rr_items = []
@@ -5269,6 +5363,7 @@ if QChartView is not None:
                     return
                 painter = QPainter(self.viewport())
                 painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                self._draw_average_kline_line(painter, plot_area)
                 self._draw_volume_profiles(painter, plot_area)
                 self._draw_anchored_vwap(painter, plot_area)
                 self._draw_latest_price_indicator(painter, plot_area)
@@ -5563,6 +5658,8 @@ if QChartView is not None:
 
         def _draw_latest_price_indicator(self, painter: QPainter, plot_area: QRectF) -> None:
             """Draw a small right-axis price tag without adding a chart series."""
+            if len(self._average_kline_values) == len(self._candles):
+                return
             price = self._latest_price
             if price is None or self._axis_y is None or not math.isfinite(price) or price <= 0:
                 return
@@ -5592,6 +5689,60 @@ if QChartView is not None:
             painter.drawRoundedRect(QRectF(left, top, right - left, height), 4.0, 4.0)
             painter.setPen(color)
             painter.drawText(QRectF(left + padding_x, top, width - padding_x * 2.0, height), Qt.AlignmentFlag.AlignCenter, text)
+
+        def _draw_average_kline_line(self, painter: QPainter, plot_area: QRectF) -> None:
+            values = self._average_kline_values
+            rising = self._average_kline_rising
+            if len(values) != len(self._candles) or len(rising) != len(values) or len(values) < 2:
+                return
+            start_index, end_index = self._visible_index_range()
+            start_index = max(0, start_index - 1)
+            end_index = min(len(values) - 1, end_index + 1)
+            if end_index <= start_index:
+                return
+            painter.save()
+            painter.setClipRect(plot_area)
+            path = QPainterPath()
+            path.moveTo(self._x_for_index(start_index, plot_area), self._y_for_value(values[start_index], plot_area))
+            for index in range(start_index + 1, end_index + 1):
+                path.lineTo(self._x_for_index(index, plot_area), self._y_for_value(values[index], plot_area))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(QColor(self._chart_theme["background"]), 6.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            painter.drawPath(path)
+            for index in range(start_index + 1, end_index + 1):
+                color = self._chart_theme["up"] if rising[index] else self._chart_theme["down"]
+                painter.setPen(QPen(QColor(color), 2.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                painter.drawLine(
+                    QPointF(self._x_for_index(index - 1, plot_area), self._y_for_value(values[index - 1], plot_area)),
+                    QPointF(self._x_for_index(index, plot_area), self._y_for_value(values[index], plot_area)),
+                )
+            painter.restore()
+
+            latest = values[-1]
+            color = QColor(self._chart_theme["up"] if rising[-1] else self._chart_theme["down"])
+            text = f"平均K线 {self._format_hover_value(latest)}"
+            font = painter.font()
+            font.setPointSize(8)
+            font.setBold(True)
+            painter.setFont(font)
+            metrics = painter.fontMetrics()
+            padding_x, padding_y = 7.0, 3.0
+            width = float(metrics.horizontalAdvance(text)) + padding_x * 2.0
+            height = float(metrics.height()) + padding_y * 2.0
+            viewport = self.viewport().rect()
+            right = min(float(viewport.right()) - 3.0, float(plot_area.right()) + width + 5.0)
+            left = max(float(plot_area.right()) + 2.0, right - width)
+            y = self._y_for_value(latest, plot_area)
+            top = _clamp(y - height / 2.0, float(plot_area.top()) + 2.0, float(plot_area.bottom()) - height - 2.0)
+            painter.setPen(QPen(color, 1.0))
+            painter.setBrush(QColor(self._chart_theme["background"]))
+            painter.drawRoundedRect(QRectF(left, top, right - left, height), 4.0, 4.0)
+            painter.setPen(color)
+            painter.drawText(
+                QRectF(left + padding_x, top, width - padding_x * 2.0, height),
+                Qt.AlignmentFlag.AlignCenter,
+                text,
+            )
 
         def _draw_visible_extrema(self, painter: QPainter, plot_area: QRectF) -> None:
             """Mark the highest high and lowest low among currently visible candles."""
@@ -8905,6 +9056,7 @@ class KlineAnalysisWindow(QMainWindow):
         self._chart_display_options = {
             target: {
                 "average": False,
+                "average_kline_line": False,
                 "reverse": False,
                 "log_scale": False,
                 "ema15": True,
@@ -9907,6 +10059,7 @@ class KlineAnalysisWindow(QMainWindow):
             if not isinstance(saved, dict):
                 saved = {}
             options["average"] = bool(saved.get("average", legacy_options.get("average", False) or (target == "primary" and legacy_options.get("primary_average_secondary_normal", False))))
+            options["average_kline_line"] = bool(saved.get("average_kline_line", False))
             options["reverse"] = bool(saved.get("reverse", legacy_options.get("reverse", False)))
             options["log_scale"] = bool(saved.get("log_scale", False))
             for key, fallback in (("ema15", True), ("sma50", True), ("ema21_55", False), ("ema114", False), ("ema233", False), ("ema_custom_master", True)):
@@ -10482,6 +10635,15 @@ class KlineAnalysisWindow(QMainWindow):
         self._secondary_average_kline_check = QCheckBox("平均K线")
         self._secondary_average_kline_check.setToolTip("对选中图表使用平均K线；开启全部K线窗口联动时同步到各图。")
         self._secondary_average_kline_check.toggled.connect(self._on_secondary_average_kline_toggled)
+        self._average_kline_line_check = QCheckBox("平均K线线")
+        self._average_kline_line_check.setEnabled(self._use_native_chart)
+        self._average_kline_line_check.setToolTip(
+            "逐根连接平均K线收盘价，按对应平均K线的涨跌着色。可与行者指标同时显示。"
+            if self._use_native_chart else "平均K线线需要本地 K 线图表。"
+        )
+        self._average_kline_line_check.toggled.connect(
+            lambda enabled: self._set_chart_display_option("average_kline_line", enabled)
+        )
 
         self._primary_average_secondary_normal_check = QCheckBox("主均副普")
         self._primary_average_secondary_normal_check.setToolTip(
@@ -10536,6 +10698,7 @@ class KlineAnalysisWindow(QMainWindow):
         kline_display_layout.addWidget(QLabel("显示"))
         for display_widget in (
             self._secondary_average_kline_check,
+            self._average_kline_line_check,
             self._reverse_kline_check,
             self._log_scale_check,
             self._trading_day_separators_check,
@@ -11394,6 +11557,9 @@ class KlineAnalysisWindow(QMainWindow):
         self._rr_management_mode_combo.addItem("1:2 到保本", "trail_after_2r")
         self._rr_management_mode_combo.addItem("1:3 到保本", "trail_after_3r")
         self._rr_entry_edit = QLineEdit()
+        self._rr_trigger_limit_edit = QLineEdit()
+        self._rr_trigger_limit_auto_value = ""
+        self._rr_trigger_limit_edit.setPlaceholderText("默认按OKX规则向有利方向偏移 1 tick")
         self._rr_stop_edit = QLineEdit()
         self._rr_r_edit = RMultipleSpinBox()
         self._rr_bar_edit = QLineEdit("0")
@@ -11403,7 +11569,8 @@ class KlineAnalysisWindow(QMainWindow):
         self._rr_execution_mode_combo.addItem("限价", "limit")
         self._rr_execution_mode_combo.addItem("市价", "market")
         self._rr_execution_mode_combo.addItem("最优盘口限价（单次）", "chase_best_quote")
-        self._rr_execution_mode_combo.setToolTip("提交时读取一次最优盘口并按限价提交，不会持续追价。")
+        self._rr_execution_mode_combo.addItem("计划委托（触发后 FOK 限价）", "trigger")
+        self._rr_execution_mode_combo.setToolTip("按 RR 入场价触发后提交 FOK 限价单；若不能一次全部成交，该子单会撤销。")
         self._rr_management_mode_combo.setToolTip("监控观察到所选 R 档后先移至保本；之后每跨整数 R 锁入前一整数 R，RR 目标止盈保留。")
         self._rr_preview = QLabel("止盈会按入场、止损和 R 倍数自动计算。")
         self._rr_preview.setObjectName("Subtle")
@@ -11411,10 +11578,18 @@ class KlineAnalysisWindow(QMainWindow):
         rr_form_layout.addRow("方向", self._rr_side_combo)
         rr_form_layout.addRow("管理方式", self._rr_management_mode_combo)
         rr_form_layout.addRow("入场价", self._rr_entry_edit)
+        rr_form_layout.addRow("触发后委托价", self._rr_trigger_limit_edit)
         rr_form_layout.addRow("止损价", self._rr_stop_edit)
         rr_form_layout.addRow("R 倍数", self._rr_r_edit)
         rr_form_layout.addRow("K线序号", self._rr_bar_edit)
         rr_form_layout.addRow("入场方式", self._rr_execution_mode_combo)
+        self._rr_execution_mode_combo.currentIndexChanged.connect(self._sync_rr_trigger_limit_visibility)
+        self._rr_execution_mode_combo.currentIndexChanged.connect(self._refresh_rr_trigger_preview)
+        self._rr_trigger_limit_edit.textChanged.connect(self._refresh_rr_trigger_preview)
+        self._rr_trigger_limit_edit.textChanged.connect(self._mark_rr_trigger_limit_manual)
+        self._rr_entry_edit.textChanged.connect(self._sync_rr_trigger_limit_visibility)
+        self._rr_side_combo.currentIndexChanged.connect(self._sync_rr_trigger_limit_visibility)
+        self._sync_rr_trigger_limit_visibility()
         rr_form_layout.addRow(self._rr_fee_offset_check)
         rr_form_layout.addRow(self._rr_locked_check)
         rr_form_layout.addRow(self._rr_preview)
@@ -12950,6 +13125,7 @@ class KlineAnalysisWindow(QMainWindow):
         options = self._chart_display_options[self._active_chart_target]
         for widget, key in (
             (self._secondary_average_kline_check, "average"),
+            (self._average_kline_line_check, "average_kline_line"),
             (self._reverse_kline_check, "reverse"),
             (self._log_scale_check, "log_scale"),
             (self._ema9, "ema15"),
@@ -16020,6 +16196,12 @@ class KlineAnalysisWindow(QMainWindow):
             # Reuse the existing candle stream for the right-axis latest-price
             # marker; no extra ticker request or high-frequency timer is added.
             if isinstance(self._native_chart_view, InteractiveKlineChartView):
+                if self._chart_display_options["primary"].get("average_kline_line", False):
+                    average_values, average_rising = _average_kline_overlay_data(
+                        payload,
+                        venue_label=self._kline_venue_label(self._period_combo.currentText()),
+                    )
+                    self._native_chart_view.set_average_kline_line(average_values, average_rising)
                 if self._atr10_check.isChecked() and self._advanced_indicators_enabled("primary"):
                     self._native_chart_view._atr_values = _atr_chart_values(display_payload.candles, 10)
                 self._native_chart_view.set_latest_price(float(candle_values["close"]))
@@ -17015,6 +17197,8 @@ class KlineAnalysisWindow(QMainWindow):
         atr_values = _atr_chart_values(candles, 10) if show_atr else []
         overlay_values: list[list[float]] = []
         indicator_series: list[dict[str, Any]] = []
+        average_kline_values: list[float] = []
+        average_kline_rising: list[bool] = []
         workspace_lines: list[dict[str, object]] = []
         workspace_rr_items: list[dict[str, object]] = []
         trend_indicators = payload.trend_indicator if _supports_trend_indicator(period) and not bare_k else []
@@ -17230,6 +17414,19 @@ class KlineAnalysisWindow(QMainWindow):
             chart.addSeries(line_series)
             overlay_values.append(values)
             indicator_series.append({"label": label, "color": color, "values": values})
+
+        if pane_options.get("average_kline_line", False) and source_payload is not None:
+            average_kline_values, average_kline_rising = _average_kline_overlay_data(
+                logical_payload,
+                venue_label=venue_label,
+            )
+            if len(average_kline_values) == len(display_times_ms):
+                overlay_values.append(average_kline_values)
+                min_price = min(min_price, min(average_kline_values))
+                max_price = max(max_price, max(average_kline_values))
+            else:
+                average_kline_values = []
+                average_kline_rising = []
 
         for marker in history_trade_markers:
             try:
@@ -17524,6 +17721,8 @@ class KlineAnalysisWindow(QMainWindow):
                 venue_label=venue_label,
                 indicator_series=indicator_series,
                 atr_values=atr_values,
+                average_kline_values=average_kline_values,
+                average_kline_rising=average_kline_rising,
                 show_atr=show_atr,
                 chart_note_lines=chart_note_lines,
                 trend_indicators=trend_indicators,
@@ -20394,6 +20593,7 @@ class KlineAnalysisWindow(QMainWindow):
             max(0, self._rr_management_mode_combo.findData(_normalize_rr_management_mode(item.get("management_mode"))))
         )
         self._rr_entry_edit.setText(_format_rr_table_price(item.get("price_entry", ""), price_increment))
+        self._rr_trigger_limit_edit.setText(_format_rr_table_price(item.get("trigger_limit_price", ""), price_increment))
         self._rr_stop_edit.setText(_format_rr_table_price(item.get("price_stop", ""), price_increment))
         self._rr_r_edit.setValue(float(str(item.get("r_multiple", "") or "2")))
         self._rr_risk_edit.setText(str(item.get("risk_amount", "100") or "100"))
@@ -20405,6 +20605,7 @@ class KlineAnalysisWindow(QMainWindow):
         self._rr_locked_check.setChecked(bool(item.get("locked", False)))
         price_tp_text = _format_rr_table_price(item.get("price_tp", ""), price_increment) or "-"
         self._rr_preview.setText(f"自动止盈：{price_tp_text}")
+        self._refresh_rr_trigger_preview()
         self._refresh_rr_tracking_summary(item)
         self._refresh_plan_execution_context()
 
@@ -20441,18 +20642,27 @@ class KlineAnalysisWindow(QMainWindow):
         round_trip_fee_rate = Decimal("0")
         if _rr_fee_offset_enabled(payload.get("fee_offset_enabled", True)):
             round_trip_fee_rate = _dynamic_two_taker_fee_offset_live(entry_price, enabled=True) / entry_price
+        execution_mode = str(self._rr_execution_mode_combo.currentData() or "limit")
+        trigger_limit = None
+        if execution_mode == "trigger":
+            tick = getattr(instrument, "tick_size", None) or Decimal("0.1")
+            trigger_limit = _rr_trigger_limit_price(
+                entry_price, "short" if str(payload.get("side", "") or "").lower() == "short" else "long",
+                tick, self._rr_trigger_limit_edit.text().strip() or payload.get("trigger_limit_price"),
+            )
         plan = build_rr_trade_plan(
             plan_id=f"{profile_name}:{str(getattr(instrument, 'inst_id', '') or '')}:{trade_ref or rr_id}",
             profile_name=profile_name,
             environment=environment,
             instrument=instrument,
             direction="short" if str(payload.get("side", "") or "").lower() == "short" else "long",
-            entry_execution_mode=str(self._rr_execution_mode_combo.currentData() or "limit"),
+            entry_execution_mode=execution_mode,
             management_mode=_normalize_rr_management_mode(payload.get("management_mode")),
             trigger_price_type="last",
             risk_amount=risk_amount,
             entry_price=entry_price,
             stop_loss_price=stop_price,
+            trigger_limit_price=trigger_limit,
             direct_take_profit_r=r_multiple,
             round_trip_fee_rate=round_trip_fee_rate,
             notification_events=normalize_plan_notification_events(
@@ -20462,6 +20672,47 @@ class KlineAnalysisWindow(QMainWindow):
             api_key_fingerprint=str(payload.get("api_key_fingerprint", "") or ""),
         )
         return replace(plan, take_profit_price=take_profit)
+
+    def _sync_rr_trigger_limit_visibility(self) -> None:
+        active = self._rr_execution_mode_combo.currentData() == "trigger"
+        self._rr_trigger_limit_edit.setVisible(active)
+        form = self._rr_trigger_limit_edit.parentWidget().layout()
+        label = form.labelForField(self._rr_trigger_limit_edit) if isinstance(form, QFormLayout) else None
+        if label is not None:
+            label.setVisible(active)
+        current = self._rr_trigger_limit_edit.text().strip()
+        if active and (not current or current == self._rr_trigger_limit_auto_value):
+            try:
+                entry = Decimal(self._rr_entry_edit.text().strip())
+                instrument = self._instrument_for_symbol()
+                tick = getattr(instrument, "tick_size", None) or Decimal("0.1")
+                side = str(self._rr_side_combo.currentData() or "long")
+                value = _rr_trigger_limit_price(entry, side, tick)
+                formatted = _format_rr_table_price(value, tick)
+                self._rr_trigger_limit_edit.blockSignals(True)
+                self._rr_trigger_limit_edit.setText(formatted)
+                self._rr_trigger_limit_edit.blockSignals(False)
+                self._rr_trigger_limit_auto_value = formatted
+            except Exception:
+                pass
+
+    def _mark_rr_trigger_limit_manual(self, value: str) -> None:
+        if value.strip() != self._rr_trigger_limit_auto_value:
+            self._rr_trigger_limit_auto_value = ""
+
+    def _refresh_rr_trigger_preview(self) -> None:
+        if self._rr_execution_mode_combo.currentData() != "trigger":
+            return
+        base = self._rr_preview.text().split("｜计划委托", 1)[0]
+        try:
+            entry = Decimal(self._rr_entry_edit.text().strip())
+            stop = Decimal(self._rr_stop_edit.text().strip())
+            side = str(self._rr_side_combo.currentData() or "long")
+            tick = self._current_rr_price_increment(self._selected_rr_payload()) if self._selected_rr_index >= 0 else Decimal("0.1")
+            limit = _rr_trigger_limit_price(entry, side, tick, self._rr_trigger_limit_edit.text().strip())
+            self._rr_preview.setText(f"{base}｜计划委托：触发 {format_decimal(entry)}，触发后限价 {format_decimal(limit)}，止损 {format_decimal(stop)}")
+        except Exception:
+            self._rr_preview.setText(f"{base}｜计划委托：触发价和触发后委托价待校验")
 
     def _build_line_trade_plan_from_event(self, event: dict[str, object]):
         if str(event.get("kind", "") or "") != "line_alert":
@@ -20930,18 +21181,25 @@ class KlineAnalysisWindow(QMainWindow):
             existing = self._find_rr_trade_ledger_entry(plan.plan_id)
             if existing is not None and existing.status not in {"cancelled", "manual_review"}:
                 raise RuntimeError(f"该 RR 已有交易记录，当前状态：{existing.status}。")
+            entry_text = (
+                f"触发价：{format_decimal(plan.entry_price)}｜触发后限价：{format_decimal(plan.trigger_limit_price)}"
+                if plan.entry_execution_mode == "trigger"
+                else f"入场：{format_decimal(plan.entry_price)}｜方式：{plan.entry_execution_mode}"
+            )
             confirmed = QMessageBox.question(
                 self,
                 "提交 RR 订单",
                 (
                     f"账户：{plan.profile_name}（{'实盘' if plan.environment == 'live' else '模拟盘'}）\n"
                     f"合约：{plan.inst_id}｜方向：{'多头' if plan.direction == 'long' else '空头'}\n"
-                    f"入场：{format_decimal(plan.entry_price)}｜方式：{plan.entry_execution_mode}\n"
+                    f"{entry_text}\n"
                     f"数量：{_rr_plan_position_text(plan)}\n"
                     f"风险金：目标 {format_decimal(plan.risk_amount)} U，预计实际 {format_decimal(plan.sizing.actual_risk_amount)} U\n"
                     f"止损：{format_decimal(plan.stop_loss_price)}｜止盈：{format_decimal(plan.take_profit_price)}\n"
                     f"2倍手续费偏移：{'开启' if plan.round_trip_fee_rate > 0 else '关闭'}\n\n"
-                    "确认后会立即向交易所提交入场委托。"
+                    "确认后会立即向交易所提交入场委托。计划委托由 OKX 原生触发单等待触发，随后提交 FOK 限价单；若不能一次全部成交，子单会撤销。OKX 要求触发后限价按方向与触发价保持至少一个 tick 的价差。"
+                    if plan.entry_execution_mode == "trigger"
+                    else "确认后会立即向交易所提交入场委托。"
                 ),
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No,
@@ -21410,6 +21668,7 @@ class KlineAnalysisWindow(QMainWindow):
             max(0, self._rr_management_mode_combo.findData(_normalize_rr_management_mode(payload.get("management_mode"))))
         )
         self._rr_entry_edit.setText(str(payload.get("price_entry", "") or ""))
+        self._rr_trigger_limit_edit.setText(str(payload.get("trigger_limit_price", "") or ""))
         self._rr_stop_edit.setText(str(payload.get("price_stop", "") or ""))
         self._rr_r_edit.setValue(float(str(payload.get("r_multiple", "") or "2")))
         self._rr_fee_offset_check.setChecked(_rr_fee_offset_enabled(payload.get("fee_offset_enabled", True)))
@@ -21417,6 +21676,7 @@ class KlineAnalysisWindow(QMainWindow):
         self._rr_execution_mode_combo.setCurrentIndex(
             max(0, self._rr_execution_mode_combo.findData(str(payload.get("entry_execution_mode", "limit") or "limit")))
         )
+        self._sync_rr_trigger_limit_visibility()
         self._save_rr_item(extra_payload=payload)
 
     def _set_draw_tool(self, tool: str) -> None:

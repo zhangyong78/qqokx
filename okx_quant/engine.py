@@ -3488,8 +3488,12 @@ class StrategyEngine:
 
     def _run_sar_ef_signal_only(self, config, instrument):
         last = None
+        started = False
         while not self._stop_event.is_set():
             rows, events = self._sar_ef_snapshot(config)
+            if not started:
+                self._log_strategy_start(config, instrument, instrument)
+                started = True
             if events and events[-1][0] != last:
                 ts, side, qty = events[-1]
                 last = ts
@@ -3503,9 +3507,15 @@ class StrategyEngine:
     def _run_sar_ef_local_strategy(self, credentials, config, signal_instrument, trade_instrument):
         from okx_quant.sar_live_state import exclusive_session, state_path
         try:
-            account_config = self._client.get_account_config(credentials, environment=config.environment)
+            account_config = self._retry_policy.call_okx_read_with_retry(
+                f"SAR 读取OKX账户配置 {config.inst_id}",
+                lambda: self._client.get_account_config(credentials, environment=config.environment),
+            )
         except Exception as exc:
-            raise RuntimeError("SAR 实盘读取 OKX 账户配置失败，拒绝启动") from exc
+            detail = str(exc).strip() or exc.__class__.__name__
+            raise RuntimeError(
+                f"SAR 实盘读取 OKX 账户配置失败，拒绝启动 | {detail}"
+            ) from exc
         with exclusive_session(state_path(credentials, config)):
             self._run_sar_ef_locked_strategy(credentials, config, signal_instrument, trade_instrument, account_config)
 
@@ -3536,12 +3546,11 @@ class StrategyEngine:
         if config.position_mode != account_position_mode:
             previous_signature = [config.bar, config.sar_version, config.atr_period, str(config.risk_amount),
                                   config.trade_mode, config.position_mode]
-            if state.get("position") or state.get("pending"):
+            if state.get("position") or state.get("pending") or state.get("exit_required"):
                 raise RuntimeError("SAR 现有持仓或委托记录的持仓模式与 OKX 账户不一致，请核对后恢复")
-            if state.get("signature") not in (None, previous_signature):
-                raise RuntimeError("SAR 参数与持仓记录不一致，请核对原策略")
+            stored_signature = state.get("signature")
             config = replace(config, position_mode=account_position_mode)
-            if state.get("signature"):
+            if stored_signature == previous_signature:
                 state["signature"] = [*previous_signature[:-1], account_position_mode]
             self._logger(f"SAR 持仓模式已按 OKX 账户自动匹配：{account_position_mode}")
         signature = [config.bar, config.sar_version, config.atr_period, str(config.risk_amount),
@@ -3550,27 +3559,119 @@ class StrategyEngine:
             if state.get("position") or state.get("pending") or state.get("exit_required"):
                 raise RuntimeError("SAR 参数与持仓记录不一致，请核对原策略")
             previous_signature = state.get("signature")
+            if (isinstance(previous_signature, list) and previous_signature
+                    and previous_signature[0] != signature[0]):
+                # The durable decision cursor is expressed in the primary
+                # timeframe's candle grid. A cursor from another timeframe
+                # can be unreachable (for example 53H on a 4H grid).
+                state.pop("last", None)
             state["signature"] = signature
             state["startup_entry_skip_done"] = False
             state.pop("waiting_for_flat_entry", None)
+            cursor_note = "重置不兼容的主周期时间游标" if (
+                isinstance(previous_signature, list) and previous_signature
+                and previous_signature[0] != signature[0]
+            ) else "保留兼容的主周期时间游标"
             self._logger(
                 f"SAR 参数已更新 | 旧参数={previous_signature} | 新参数={signature} | "
-                "本地无持仓或待确认委托，保留时间游标并重新跳过启动后的首个开仓机会"
+                f"本地无持仓或待确认委托，{cursor_note}并重新跳过启动后的首个开仓机会"
             )
         state.setdefault("signature", signature)
         state.setdefault("startup_entry_skip_done", False)
         def save():
             write_state(path, state)
 
+        def remember_submitted_order(result) -> None:
+            pending = state.get("pending")
+            if not pending:
+                return
+            returned_client_id = str(getattr(result, "cl_ord_id", "") or "").strip()
+            if returned_client_id and returned_client_id != str(pending.get("id") or ""):
+                raise RuntimeError("SAR 下单返回的客户订单号与待确认记录不一致，保留原委托意图")
+            order_id = str(getattr(result, "ord_id", "") or "").strip()
+            if order_id:
+                pending["ord_id"] = order_id
+                save()
+
         def reconcile():
             pending = state.get("pending")
             if not pending:
                 return
-            order = self._client.get_order(credentials, config, inst_id=trade_instrument.inst_id,
-                                           cl_ord_id=pending["id"])
-            if order.state not in ("filled", "canceled", "mmp_canceled"):
+            order_id = str(pending.get("ord_id") or "").strip()
+            try:
+                if order_id:
+                    order = self._get_order_with_retry(
+                        credentials, config, inst_id=trade_instrument.inst_id, ord_id=order_id,
+                    )
+                else:
+                    order = self._get_order_with_retry(
+                        credentials, config, inst_id=trade_instrument.inst_id, cl_ord_id=pending["id"],
+                    )
+            except Exception as lookup_error:
+                detail = str(lookup_error).lower()
+                order_missing = any(token in detail for token in (
+                    "查询订单不存在", "订单不存在", "未返回订单状态", "order does not exist",
+                    "order not found", "order doesn't exist",
+                ))
+                history_lookup = getattr(self._client, "get_order_history", None)
+                order = None
+                if order_missing and callable(history_lookup):
+                    try:
+                        history = history_lookup(
+                            credentials,
+                            environment=config.environment,
+                            inst_types=(trade_instrument.inst_type,),
+                            limit=100,
+                            include_algo=False,
+                        )
+                        match = next((item for item in history
+                                      if str(getattr(item, "inst_id", "")).upper() == trade_instrument.inst_id.upper()
+                                      and str(getattr(item, "client_order_id", "")) == str(pending["id"])), None)
+                        if match is not None and str(getattr(match, "state", "")).lower() in {
+                            "filled", "canceled", "mmp_canceled", "order_failed",
+                        }:
+                            from types import SimpleNamespace
+                            raw = dict(getattr(match, "raw", {}) or {})
+                            raw.setdefault("uTime", str(getattr(match, "update_time", "") or ""))
+                            order = SimpleNamespace(
+                                ord_id=str(getattr(match, "order_id", "") or ""),
+                                state=match.state,
+                                filled_size=getattr(match, "filled_size", None),
+                                avg_price=getattr(match, "avg_price", None),
+                                raw=raw,
+                            )
+                    except Exception as history_error:
+                        lookup_error = history_error
+                if order is None:
+                    raise RuntimeError(
+                        "SAR 待确认委托状态仍无法确认，保留委托意图等待恢复"
+                        f" | clOrdId={pending.get('id', '-')}"
+                        f" | ordId={order_id or '-'}"
+                        f" | 查询错误={str(lookup_error).strip() or lookup_error.__class__.__name__}"
+                    ) from lookup_error
+                self._logger(
+                    f"SAR 委托状态已从精确匹配的历史记录恢复 | clOrdId={pending.get('id', '-')} "
+                    f"| ordId={order.ord_id or '-'} | 状态={order.state}"
+                )
+            if str(order.state or "").lower() not in ("filled", "canceled", "mmp_canceled", "order_failed"):
                 raise RuntimeError("SAR 订单尚未终结，请等待并核对订单")
-            size = order.filled_size or Decimal(0)
+            raw = getattr(order, "raw", None) or {}
+            returned_client_id = str(raw.get("clOrdId") or "").strip()
+            if returned_client_id and returned_client_id != str(pending.get("id") or ""):
+                raise RuntimeError("SAR 委托查询返回的 clOrdId 与待确认记录不一致，保留委托意图")
+            returned_order_id = str(getattr(order, "ord_id", "") or "").strip()
+            if order_id and returned_order_id and returned_order_id != order_id:
+                raise RuntimeError("SAR 委托查询返回的 ordId 与待确认记录不一致，保留委托意图")
+            try:
+                if order.filled_size is None:
+                    raise ValueError("filled_size is missing")
+                size = Decimal(str(order.filled_size))
+            except Exception as exc:
+                raise RuntimeError("SAR 委托成交数量缺失或无效，保留委托意图") from exc
+            if not size.is_finite() or size < 0:
+                raise RuntimeError("SAR 委托成交数量异常，保留委托意图")
+            if str(order.state or "").lower() == "filled" and size <= 0:
+                raise RuntimeError("SAR 已成交委托的成交数量无效，保留委托意图")
             if pending["role"] == "entry":
                 if size > 0:
                     if not order.avg_price:
@@ -3603,7 +3704,7 @@ class StrategyEngine:
                         pos_side=pending["pos_side"],
                         pos_id=str(order.raw.get("posId") or ""), atr_at_entry=str(atr_at_entry),
                         stop_price=str(atr_stop_price(order.avg_price, atr_at_entry, direction)),
-                        entry_bar_ts=int(pending.get("entry_bar_ts") or pending["ts"]))
+                        )
                 state["last"] = pending["signal"]
             else:
                 owned = state.get("position")
@@ -3618,16 +3719,27 @@ class StrategyEngine:
                 else:
                     state.pop("position")
                     state.pop("exit_required", None)
-                    state["last"] = pending["signal"]
+                    state["last"] = max(int(state.get("last") or pending["signal"]),
+                                        int(pending["signal"]))
+                    # A completed close ends the identity to which the ATR backfill cursors
+                    # belonged. Never carry those cursors into a later position after restart.
+                    state.pop("sar_atr_stop_cursor", None)
+                    state.pop("sar_atr_entry_minute_cursor", None)
+                    state.pop("sar_atr_entry_bar_checked", None)
             state.pop("pending")
             save()
 
-        def owned_position():
+        def owned_position(*, prefer_cache=True):
             owned = state.get("position")
-            positions = self._get_positions_with_retry(credentials, config, inst_type=trade_instrument.inst_type)
+            positions = self._get_positions_with_retry(
+                credentials, config, inst_type=trade_instrument.inst_type,
+                prefer_cache=prefer_cache,
+            )
             matching = [p for p in positions if p.inst_id == trade_instrument.inst_id and p.position != 0]
             if not owned:
                 return None
+            if prefer_cache and (len(matching) != 1 or abs(matching[0].position) < Decimal(owned["size"])):
+                return owned_position(prefer_cache=False)
             if len(matching) != 1 or abs(matching[0].position) < Decimal(owned["size"]):
                 raise RuntimeError("SAR 实际持仓与记录不一致")
             actual = matching[0]
@@ -3641,10 +3753,25 @@ class StrategyEngine:
                 side, "sell" if side == "buy" else "buy", owned["pos_side"],
                 Decimal(owned["size"]), Decimal(owned["price"]), owned["ts"])
 
+        def blocks_sar_entry(aggregate, trade_side):
+            if not aggregate:
+                return False
+            if len(aggregate) != 1 or aggregate[0].mgn_mode != config.trade_mode:
+                return True
+            actual = aggregate[0]
+            if config.position_mode == "long_short":
+                return actual.pos_side != resolve_open_pos_side(config, trade_side)
+            return actual.pos_side != "net" or (actual.position > 0) != (trade_side == "buy")
+
         def ensure_no_pending_orders():
-            orders = self._client.get_pending_orders(credentials, environment=config.environment,
-                inst_types=(trade_instrument.inst_type,), inst_id=trade_instrument.inst_id,
-                include_algo=True)
+            orders = self._retry_policy.call_okx_read_with_retry(
+                f"SAR 核验普通及算法委托 {trade_instrument.inst_id}",
+                lambda: self._client.get_pending_orders(
+                    credentials, environment=config.environment,
+                    inst_types=(trade_instrument.inst_type,), inst_id=trade_instrument.inst_id,
+                    include_algo=True, require_complete=True,
+                ),
+            )
             from okx_quant.client_order_id import (
                 is_session_order_id,
                 session_order_id_matches,
@@ -3670,18 +3797,25 @@ class StrategyEngine:
 
         def close_owned_position(position, signal_ts):
             from okx_quant.live_instrument_lock import SharedInstrumentBusy, exclusive_live_instrument_session
+            state["exit_required"] = int(signal_ts)
+            save()
             while not self._stop_event.is_set():
                 try:
                     with exclusive_live_instrument_session(account_uid, config.environment, trade_instrument.inst_id):
                         ensure_no_pending_orders()
-                        position = owned_position()
+                        position = owned_position(prefer_cache=False)
                         if position is None:
+                            state.pop("exit_required", None)
+                            save()
                             return None
                         cid = self._next_client_order_id(role="exit")
                         state["pending"] = dict(id=cid, role="exit", signal=signal_ts)
                         save()
-                        self._place_entry_order(credentials, config, trade_instrument, position.close_side,
-                            position.size, position.pos_side, cl_ord_id=cid, label="平仓报单")
+                        result = self._place_entry_order(
+                            credentials, config, trade_instrument, position.close_side,
+                            position.size, position.pos_side, cl_ord_id=cid, label="平仓报单",
+                        )
+                        remember_submitted_order(result)
                         reconcile()
                     break
                 except SharedInstrumentBusy:
@@ -3718,6 +3852,7 @@ class StrategyEngine:
             plan = Plan(config.inst_id, config.bar, config.sar_version, config.atr_period, config.risk_amount)
             series = state.setdefault("candles", {})
             data = {}
+            signal_available = True
             for bar in filter(None, (config.bar, plan.higher)):
                 stored = series.get(bar, [])
                 merged = {int(r[0]): Candle(int(r[0]), *map(Decimal, r[1:6]), bool(r[6])) for r in stored}
@@ -3736,32 +3871,63 @@ class StrategyEngine:
                     rows = sorted(merged.values(), key=lambda c: c.ts)
                     validate(rows, bar)
                 except Exception as exc:
-                    if bar != plan.higher:
-                        raise
-                    # 主周期仍可管理翻转退出；缺失或损坏的高周期只会禁用新开仓。
-                    rows = sorted(merged.values(), key=lambda c: c.ts)
-                    try:
-                        validate(rows, bar)
-                    except ValueError:
+                    if bar == config.bar:
+                        # Fixed ATR protection has its own trigger-price/history feed. Keep
+                        # monitoring an established position when the signal feed is down,
+                        # while disabling all signal-driven closes and entries this pass.
+                        signal_available = False
                         rows = []
-                    self._logger(f"SAR 高周期过滤行情暂不可用，保留主周期退出监控并暂停新开仓：{exc}")
+                        self._logger(
+                            f"SAR 主周期信号行情暂不可用，继续固定ATR止损监控并暂停信号交易：{exc}"
+                        )
+                    elif bar != plan.higher:
+                        raise
+                    else:
+                        # 主周期仍可管理翻转退出；缺失或损坏的高周期只会禁用新开仓。
+                        rows = sorted(merged.values(), key=lambda c: c.ts)
+                        try:
+                            validate(rows, bar)
+                        except ValueError:
+                            rows = []
+                        self._logger(f"SAR 高周期过滤行情暂不可用，保留主周期退出监控并暂停新开仓：{exc}")
                 data[bar] = rows
-                series[bar] = [[c.ts, str(c.open), str(c.high), str(c.low), str(c.close),
-                                str(c.volume), c.confirmed] for c in rows]
+                if bar != config.bar or signal_available:
+                    series[bar] = [[c.ts, str(c.open), str(c.high), str(c.low), str(c.close),
+                                    str(c.volume), c.confirmed] for c in rows]
             rows = data[config.bar]
-            events = [(rows[i].ts, side, qty) for i, side, qty in decisions(
-                plan, rows, data.get(plan.higher, []), allow_stale_higher=True)]
+            try:
+                events = ([(rows[i].ts, side, qty) for i, side, qty in decisions(
+                    plan, rows, data.get(plan.higher, []), allow_stale_higher=True)]
+                    if signal_available else [])
+            except Exception as exc:
+                signal_available = False
+                events = []
+                self._logger(f"SAR 主周期信号计算失败，继续固定ATR止损监控并暂停信号交易：{exc}")
             save()
             confirmed = [c for c in rows if c.confirmed]
-            if last is not None and not any(c.ts == last for c in confirmed):
-                raise RuntimeError("SAR 监控中断超过行情窗口，请核对持仓后恢复")
-            if last is None:
+            if signal_available and last is not None and not any(c.ts == last for c in confirmed):
+                if state.get("position"):
+                    signal_available = False
+                    events = []
+                    self._logger("SAR 主周期游标已超出行情窗口，暂停信号交易并继续固定ATR止损监控")
+                elif state.get("sar_atr_stop_cutoff_ms") is not None and confirmed:
+                    # After a stop close, the durable wall/candle cutoff can safely filter
+                    # stale signals while the primary cursor is re-anchored to this window.
+                    last = confirmed[0].ts - bar_step_ms(config.bar)
+                    state["last"] = last
+                    save()
+                else:
+                    raise RuntimeError("SAR 监控中断超过行情窗口，请核对持仓后恢复")
+            if signal_available and last is None:
                 last = confirmed[-2].ts
             position = owned_position()
-            waiting_entry = state.get("waiting_for_flat_entry")
+            waiting_entry = state.get("waiting_for_flat_entry") if signal_available else None
             if waiting_entry:
                 newer_events = [event for event in events if event[0] > int(waiting_entry["signal_ts"])]
-                if newer_events and (1 if newer_events[-1][1] > 0 else -1) != int(waiting_entry["side_sign"]):
+                if newer_events:
+                    # Any newer flip supersedes this delayed intent. Its
+                    # qty may be zero because the current filter rejected it;
+                    # the older intent must not bypass that newer decision.
                     state.pop("waiting_for_flat_entry", None)
                     save()
                     waiting_entry = None
@@ -3773,14 +3939,15 @@ class StrategyEngine:
                             aggregate = [
                                 item for item in self._get_positions_with_retry(
                                     credentials, config, inst_type=trade_instrument.inst_type,
+                                    prefer_cache=False,
                                 )
                                 if item.inst_id == trade_instrument.inst_id and item.position != 0
                             ]
                             side_sign = int(waiting_entry["side_sign"])
-                            if aggregate and (
-                                len(aggregate) != 1
-                                or (aggregate[0].position > 0) != (side_sign > 0)
-                            ):
+                            trade_side = resolve_entry_side(
+                                "long" if side_sign > 0 else "short", config.entry_side_mode,
+                            )
+                            if blocks_sar_entry(aggregate, trade_side):
                                 pass
                             else:
                                 from okx_quant.indicators import true_ranges
@@ -3788,9 +3955,6 @@ class StrategyEngine:
                                 volatility = ranges[0]
                                 for tr in ranges:
                                     volatility = (volatility * (config.atr_period - 1) + tr) / config.atr_period
-                                trade_side = resolve_entry_side(
-                                    "long" if side_sign > 0 else "short", config.entry_side_mode,
-                                )
                                 pos_side = resolve_open_pos_side(config, trade_side)
                                 self._estimate_trade_entry_price_with_retry(trade_instrument, trade_side)
                                 raw = config.risk_amount / (volatility * _instrument_price_delta_multiplier(trade_instrument))
@@ -3804,10 +3968,11 @@ class StrategyEngine:
                                     )
                                     state.pop("waiting_for_flat_entry", None)
                                     save()
-                                    self._place_entry_order(
+                                    result = self._place_entry_order(
                                         credentials, config, trade_instrument, trade_side, size, pos_side,
                                         cl_ord_id=cid,
                                     )
+                                    remember_submitted_order(result)
                                     reconcile()
                                     position = owned_position()
                                 else:
@@ -3834,46 +3999,76 @@ class StrategyEngine:
                     direction = 1 if position.side == "buy" else -1
                     position_state["atr_at_entry"] = str(atr_at_entry)
                     position_state["stop_price"] = str(atr_stop_price(position.entry_price, atr_at_entry, direction))
-                    position_state.setdefault("entry_bar_ts", int(signal_ts) + bar_step_ms(config.bar))
                     save()
                     self._logger("SAR 已从原开仓信号恢复ATR，并为现有持仓设置固定3倍ATR止损")
                 stop_price = Decimal(position_state["stop_price"])
                 cursor = state.get("sar_atr_stop_cursor")
-                entry_bar_ts = state.get("position", {}).get("entry_bar_ts")
-                if entry_bar_ts is None and state.get("last") is not None:
-                    entry_bar_ts = int(state["last"]) + bar_step_ms(config.bar)
-                    state["position"]["entry_bar_ts"] = entry_bar_ts
+                bar_ms = bar_step_ms(config.bar)
                 if cursor is None:
-                    # Start after the fill candle: its high/low may contain pre-fill prices.
-                    cursor = int(entry_bar_ts) - 1 if entry_bar_ts is not None else int(position.entry_ts)
+                    # Include the source bar containing the actual fill, regardless
+                    # of exchange-specific daily/weekly candle alignment.
+                    cursor = int(position.entry_ts) - bar_ms - 1
+                    state["sar_atr_stop_cursor"] = cursor
+                    save()
+                elif not state.get("sar_atr_entry_bar_checked") and int(cursor) >= int(position.entry_ts) - bar_ms:
+                    # Older versions could advance past the fill bar using an
+                    # epoch-aligned bucket; rescan conservatively until complete.
+                    cursor = int(position.entry_ts) - bar_ms - 1
                     state["sar_atr_stop_cursor"] = cursor
                     save()
                 try:
-                    current_rows = self._dynamic_stop_candle_page(
-                        trade_instrument.inst_id, config.tp_sl_trigger_type, config.bar, limit=3,
-                    )
-                    current_candle = next(
-                        (c for c in reversed(current_rows) if not c.confirmed), None,
-                    )
                     hit_candle = None
+                    hit_cutoff_ms = None
                     direction = 1 if position.side == "buy" else -1
-                    if current_candle is not None:
-                        try:
-                            current_price = self._get_trigger_price_with_retry(
-                                trade_instrument.inst_id, config.tp_sl_trigger_type,
-                                environment=config.environment,
+                    current_price = None
+                    try:
+                        # Tick monitoring is independent of candle availability.
+                        current_price = self._get_trigger_price_with_retry(
+                            trade_instrument.inst_id, config.tp_sl_trigger_type,
+                            environment=config.environment,
+                            max_cached_age_seconds=EXCHANGE_DYNAMIC_STOP_MAX_CACHED_TICKER_AGE_SECONDS,
+                        )
+                    except Exception as exc:
+                        self._logger(
+                            f"SAR ATR止损实时价格读取失败，将继续补查K线并重试 | {str(exc).strip() or exc.__class__.__name__}"
+                        )
+                    current_candle = None
+                    try:
+                        current_rows = self._dynamic_stop_candle_page(
+                            trade_instrument.inst_id, config.tp_sl_trigger_type, config.bar, limit=3,
+                        )
+                        current_candle = next(
+                            (c for c in reversed(current_rows) if not c.confirmed), None,
+                        )
+                    except Exception as exc:
+                        self._logger(
+                            f"SAR ATR止损当前K线读取失败，仍按实时价和历史K线检查 | {str(exc).strip() or exc.__class__.__name__}"
+                        )
+                    range_valid = (
+                        current_candle is not None
+                        and current_candle.ts > position.entry_ts
+                    )
+                    if range_valid or current_price is not None:
+                        high = current_candle.high if range_valid else current_price
+                        low = current_candle.low if range_valid else current_price
+                        if atr_stop_touched(
+                            stop_price, direction, high=high, low=low, current_price=current_price,
+                        ):
+                            live_touch = (
+                                current_price is not None
+                                and (current_price <= stop_price if direction > 0 else current_price >= stop_price)
                             )
-                            range_valid = current_candle.ts > position.entry_ts
-                            if atr_stop_touched(
-                                stop_price, direction,
-                                high=current_candle.high if range_valid else current_price,
-                                low=current_candle.low if range_valid else current_price,
-                                current_price=current_price,
-                            ):
-                                hit_candle = current_candle
-                        except Exception as exc:
-                            self._logger(
-                                f"SAR ATR止损实时价格读取失败，将继续补查K线并重试 | {str(exc).strip() or exc.__class__.__name__}"
+                            hit_cutoff_ms = (
+                                int(time.time() * 1000) if live_touch
+                                else current_candle.ts if current_candle is not None
+                                else int(time.time() * 1000)
+                            )
+                            fallback_price = current_price if current_price is not None else (
+                                low if direction > 0 else high
+                            )
+                            hit_candle = current_candle or Candle(
+                                int(position.entry_ts) - int(position.entry_ts) % bar_ms,
+                                fallback_price, fallback_price, fallback_price, fallback_price, Decimal(0), False,
                             )
                     if hit_candle is None:
                         try:
@@ -3884,11 +4079,16 @@ class StrategyEngine:
                                 cursor_ts=int(cursor),
                             )
                             for candle in emergency_rows:
-                                if entry_bar_ts is not None and candle.ts == int(entry_bar_ts):
+                                is_entry_candle = (
+                                    candle.ts <= int(position.entry_ts) < candle.ts + bar_ms
+                                )
+                                if candle.ts + bar_ms <= int(position.entry_ts):
+                                    continue
+                                if is_entry_candle:
                                     minute_cursor = state.get("sar_atr_entry_minute_cursor")
                                     if not state.get("sar_atr_entry_bar_checked"):
                                         try:
-                                            minute_hit, minute_cursor = self._scan_sar_entry_period_minutes(
+                                            minute_hit, minute_cursor, minute_hit_ts = self._scan_sar_entry_period_minutes(
                                                 inst_id=trade_instrument.inst_id,
                                                 trigger_type=config.tp_sl_trigger_type,
                                                 direction="long" if direction > 0 else "short",
@@ -3900,24 +4100,34 @@ class StrategyEngine:
                                             state["sar_atr_entry_minute_cursor"] = minute_cursor
                                             if minute_hit:
                                                 hit_candle = candle
+                                                hit_cutoff_ms = minute_hit_ts
                                                 break
-                                            if candle.confirmed and minute_cursor is not None and minute_cursor >= (
-                                                candle.ts + bar_step_ms(config.bar) - 60_000
+                                            first_full_minute_ts = (int(position.entry_ts) // 60_000 + 1) * 60_000
+                                            period_end_ts = candle.ts + bar_step_ms(config.bar)
+                                            if candle.confirmed and (
+                                                first_full_minute_ts >= period_end_ts
+                                                or (minute_cursor is not None and minute_cursor >= period_end_ts - 60_000)
                                             ):
                                                 state["sar_atr_entry_bar_checked"] = True
                                         except Exception as exc:
                                             self._logger(
                                                 f"SAR 入场周期ATR止损分钟补查失败，保留游标并重试 | {str(exc).strip() or exc.__class__.__name__}"
                                             )
-                                    if candle.confirmed:
+                                    if candle.confirmed and state.get("sar_atr_entry_bar_checked"):
                                         state["sar_atr_stop_cursor"] = candle.ts
+                                    elif not state.get("sar_atr_entry_bar_checked"):
+                                        # Do not let later strategy bars move the main
+                                        # cursor past an incomplete entry-period scan.
+                                        break
                                     continue
                                 if candle.confirmed and atr_stop_touched(
                                     stop_price, direction, high=candle.high, low=candle.low,
                                 ):
                                     hit_candle = candle
+                                    hit_cutoff_ms = candle.ts
                                     break
-                                if candle.confirmed:
+                                if (candle.confirmed
+                                        and candle.ts == int(state.get("sar_atr_stop_cursor", cursor)) + bar_ms):
                                     state["sar_atr_stop_cursor"] = candle.ts
                         except Exception as exc:
                             self._logger(
@@ -3929,9 +4139,20 @@ class StrategyEngine:
                             f"止损价={format_decimal(stop_price)} | "
                             f"方向={'多' if direction > 0 else '空'}"
                         )
-                        position = close_owned_position(position, hit_candle.ts - 1)
-                        state.pop("sar_atr_stop_cursor", None)
+                        # The cutoff is separate from the signal candle cursor: historical
+                        # wicks are known only to have happened after their open, while a
+                        # live tick is observed at wall-clock time.
+                        state["sar_atr_stop_cutoff_ms"] = int(
+                            hit_cutoff_ms if hit_cutoff_ms is not None else hit_candle.ts
+                        )
                         save()
+                        exit_signal_ts = int(state.get("last", last))
+                        state["exit_required"] = exit_signal_ts
+                        save()
+                        position = close_owned_position(position, exit_signal_ts)
+                        if position is None:
+                            state.pop("sar_atr_stop_cursor", None)
+                            save()
                         last = state.get("last", last)
                     else:
                         save()
@@ -3939,7 +4160,17 @@ class StrategyEngine:
                     self._logger(
                         f"SAR ATR止损行情检查失败，保留仓位并重试 | {str(exc).strip() or exc.__class__.__name__}"
                     )
-            for ts, side, qty in events:
+                    if state.get("exit_required"):
+                        raise
+                if state.get("exit_required"):
+                    # A partially filled stop exit remains authoritative. Do not
+                    # process SAR events or consider an opposite entry this pass.
+                    self._stop_event.wait(config.poll_seconds)
+                    continue
+            for ts, side, qty in events if signal_available else ():
+                stop_cutoff_ms = state.get("sar_atr_stop_cutoff_ms")
+                if stop_cutoff_ms is not None and ts + bar_step_ms(config.bar) <= int(stop_cutoff_ms):
+                    continue
                 if ts <= last:
                     continue
                 if position:
@@ -3947,7 +4178,7 @@ class StrategyEngine:
                     position = close_owned_position(position, ts)
                     if position:
                         self._logger("SAR 平仓部分成交，已保存剩余仓位；将在下一轮继续只减仓平仓")
-                        qty = Decimal(0)
+                        break
                 # 漏过的历史信号只用于退出，禁止追开旧信号。
                 if qty and ts == confirmed[-1].ts:
                     signal_close_ms = ts + bar_step_ms(config.bar)
@@ -3982,16 +4213,15 @@ class StrategyEngine:
                         try:
                             with exclusive_live_instrument_session(account_uid, config.environment, trade_instrument.inst_id):
                                 ensure_no_pending_orders()
+                                owned_position(prefer_cache=False)
                                 aggregate = [
                                     item for item in self._get_positions_with_retry(
                                         credentials, config, inst_type=trade_instrument.inst_type,
+                                        prefer_cache=False,
                                     )
                                     if item.inst_id == trade_instrument.inst_id and item.position != 0
                                 ]
-                                if aggregate and (
-                                    len(aggregate) != 1
-                                    or (aggregate[0].position > 0) != (trade_side == "buy")
-                                ):
+                                if blocks_sar_entry(aggregate, trade_side):
                                     state["waiting_for_flat_entry"] = {
                                         "side_sign": side,
                                         "signal_ts": ts,
@@ -4005,8 +4235,11 @@ class StrategyEngine:
                                                             entry_bar_ts=ts + bar_step_ms(config.bar),
                                                             atr=str(volatility))
                                     save()
-                                    self._place_entry_order(credentials, config, trade_instrument, trade_side, size, pos_side,
-                                                            cl_ord_id=cid)
+                                    result = self._place_entry_order(
+                                        credentials, config, trade_instrument, trade_side, size, pos_side,
+                                        cl_ord_id=cid,
+                                    )
+                                    remember_submitted_order(result)
                                     reconcile()
                                     position = owned_position()
                         except SharedInstrumentBusy:
@@ -4019,9 +4252,13 @@ class StrategyEngine:
                 last = ts
                 state["last"] = ts
                 save()
-            last = confirmed[-1].ts
-            state["last"] = last
-            save()
+            if signal_available and confirmed:
+                last = confirmed[-1].ts
+                state["last"] = last
+                cutoff_ms = state.get("sar_atr_stop_cutoff_ms")
+                if cutoff_ms is not None and last + bar_step_ms(config.bar) > int(cutoff_ms):
+                    state.pop("sar_atr_stop_cutoff_ms", None)
+                save()
             self._stop_event.wait(config.poll_seconds)
 
     def _run_xzzb_weekly_local_strategy(
@@ -5359,12 +5596,12 @@ class StrategyEngine:
         entry_ts: int,
         period_end_ts: int,
         last_candle_ts: int | None,
-    ) -> tuple[bool, int | None]:
+    ) -> tuple[bool, int | None, int | None]:
         """Backfill complete post-fill minutes inside the entry strategy candle."""
         first_full_minute_ts = (entry_ts // 60_000 + 1) * 60_000
         now_minute_ts = int(time.time() * 1000) // 60_000 * 60_000
         if first_full_minute_ts >= min(period_end_ts, now_minute_ts + 60_000):
-            return False, last_candle_ts
+            return False, last_candle_ts, None
         page = self._dynamic_stop_candle_page(inst_id, trigger_type, "1m", limit=300)
         latest_page = page
         collected = {candle.ts: candle for candle in page}
@@ -5386,18 +5623,18 @@ class StrategyEngine:
         )
         for candle in eligible:
             if candle.low <= stop_price if direction == "long" else candle.high >= stop_price:
-                return True, last_candle_ts
+                return True, last_candle_ts, candle.ts
         current_minute = next((c for c in reversed(latest_page) if not c.confirmed), None)
         if current_minute is not None and first_full_minute_ts <= current_minute.ts < period_end_ts:
             if current_minute.low <= stop_price if direction == "long" else current_minute.high >= stop_price:
-                return True, last_candle_ts
+                return True, last_candle_ts, current_minute.ts
         advanced = self._dynamic_stop_confirmed_minute_cursor(
             list(collected.values()),
             last_candle_ts=cursor,
             minimum_candle_ts=first_full_minute_ts,
             cutoff_ts=cutoff_ts,
         )
-        return False, advanced
+        return False, advanced, None
 
     @staticmethod
     def _dynamic_stop_confirmed_minute_cursor(
@@ -7083,8 +7320,13 @@ class StrategyEngine:
         config: StrategyConfig,
         *,
         inst_type: str | None = None,
+        prefer_cache: bool = True,
     ) -> list[OkxPosition]:
-        return self._retry_policy.get_positions(credentials, config, inst_type=inst_type)
+        if prefer_cache:
+            return self._retry_policy.get_positions(credentials, config, inst_type=inst_type)
+        return self._retry_policy.get_positions(
+            credentials, config, inst_type=inst_type, prefer_cache=False,
+        )
 
     def _get_positions_history_with_retry(
         self,

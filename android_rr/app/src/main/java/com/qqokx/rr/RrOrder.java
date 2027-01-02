@@ -45,14 +45,30 @@ final class RrOrder {
 
     static JSONObject payload(JSONObject preview, String clientId) throws JSONException {
         JSONObject order = new JSONObject();
-        for (String key : new String[]{"instId","tdMode","posSide","side","px","sz"}) order.put(key, preview.getString(key));
+        for (String key : new String[]{"instId","tdMode","posSide","side","sz"}) order.put(key, preview.getString(key));
         JSONObject exits = new JSONObject();
-        for (String prefix : new String[]{"sl","tp"}) {
-            exits.put(prefix + "TriggerPx", preview.getString(prefix + "TriggerPx"));
-            exits.put(prefix + "TriggerPxType", "last");
-            exits.put(prefix + "OrdPx", "-1");
+        exits.put("slTriggerPx", preview.getString("slTriggerPx"));
+        exits.put("slTriggerPxType", "last");
+        exits.put("slOrdPx", "-1");
+        String tp=optional(preview,"tpTriggerPx"),type=optional(preview,"ordType");
+        if (!tp.isEmpty()) {
+            exits.put("tpTriggerPx", preview.getString("tpTriggerPx"));
+            exits.put("tpTriggerPxType", "last");
+            exits.put("tpOrdPx", "-1");
         }
+        if ("trigger".equals(type)) {
+            order.put("ordType", "trigger").put("algoClOrdId", clientId)
+                .put("triggerPx", preview.getString("triggerPx")).put("triggerPxType", "last")
+                .put("orderPx", preview.getString("orderPx"));
+            if (!"-1".equals(preview.getString("orderPx"))) order.put("advanceOrdType", "fok");
+            return order.put("attachAlgoOrds", new JSONArray().put(exits));
+        }
+        order.put("px", preview.getString("px"));
         return order.put("ordType", "limit").put("clOrdId", clientId).put("attachAlgoOrds", new JSONArray().put(exits));
+    }
+
+    private static String optional(JSONObject object,String key) {
+        try { return object.getString(key); } catch (JSONException ignored) { return ""; }
     }
 
     private RrOrder() {}

@@ -135,3 +135,28 @@ class EngineRetryPolicyOrderWsTest(TestCase):
 
         self.assertEqual(status.state, "partially_filled")
         self.assertEqual(status.ord_id, "ord-3")
+
+    def test_account_instrument_preflight_passes_environment_and_identity(self) -> None:
+        captured: dict[str, object] = {}
+
+        class _Client:
+            @staticmethod
+            def has_account_instrument(credentials, *, environment: str, inst_type: str, inst_id: str) -> bool:  # noqa: ANN001,ARG004
+                captured.update(environment=environment, inst_type=inst_type, inst_id=inst_id)
+                return True
+
+        policy = EngineRetryPolicy(_EngineStub(_Client()))  # type: ignore[arg-type]
+
+        self.assertTrue(
+            policy.has_account_instrument(
+                self.credentials,
+                self.config,
+                inst_type="SWAP",
+                inst_id="SOXL-USDT-SWAP",
+            )
+        )
+        self.assertEqual(captured, {
+            "environment": "demo",
+            "inst_type": "SWAP",
+            "inst_id": "SOXL-USDT-SWAP",
+        })

@@ -4765,6 +4765,36 @@ class UiStrategySessionsMixin:
         label = "日线" if confirmation_bar == "1D" else "周线"
         return f"XZZB B {label}过滤"
 
+    @staticmethod
+    def _resolve_xzzb_launcher_timeframes(
+        symbol: str,
+        bar: str,
+        confirmation_bar: str | None,
+        *,
+        normalize_primary: bool = False,
+    ) -> tuple[str, str]:
+        """Resolve XZZB's live timeframe pair without inheriting generic MTF defaults."""
+        from okx_quant.strategies.xzzb_weekly import BEST_PRESETS, backtest_confirmation_bar
+
+        supported_bars = {"1H", "4H", "1D"}
+        normalized_bar = str(bar or "").strip()
+        if normalized_bar not in supported_bars:
+            if not normalize_primary:
+                raise ValueError("XZZB B 实盘周期仅支持 1H、4H、1D")
+            base_ccy = str(symbol or "").strip().upper().split("-")[0]
+            preset = BEST_PRESETS.get(base_ccy)
+            normalized_bar = preset[0] if preset and preset[0] in supported_bars else "1D"
+
+        default_confirmation = "1W" if normalized_bar == "1D" else "1D"
+        normalized_confirmation = str(confirmation_bar or "").strip()
+        if not normalized_confirmation:
+            normalized_confirmation = default_confirmation
+        try:
+            backtest_confirmation_bar(normalized_bar, normalized_confirmation)
+        except ValueError:
+            normalized_confirmation = default_confirmation
+        return normalized_bar, normalized_confirmation
+
     def start(self) -> None:
         try:
             definition = self._selected_strategy_definition()
@@ -5744,7 +5774,7 @@ class UiStrategySessionsMixin:
         bar_combo = getattr(self, "_bar_combo", None)
         if bar_combo is not None:
             if strategy_id == STRATEGY_XZZB_WEEKLY_B_ID:
-                bar_combo.configure(values=(*BAR_OPTIONS, "1D"))
+                bar_combo.configure(values=("1H", "4H", "1D"))
             else:
                 bar_combo.configure(values=BAR_OPTIONS)
         for widget in (self._sar_version_label, self._sar_version_combo):
@@ -5757,6 +5787,12 @@ class UiStrategySessionsMixin:
         if previous_strategy_id and previous_strategy_id != strategy_id:
             self._save_strategy_parameter_draft(previous_strategy_id)
         self._restore_strategy_parameter_draft(strategy_id)
+        if strategy_id == STRATEGY_XZZB_WEEKLY_B_ID:
+            normalized_bar, confirmation_bar = QuantApp._resolve_xzzb_launcher_timeframes(
+                self.symbol.get(), self.bar.get(), self.mtf_filter_bar.get(), normalize_primary=True,
+            )
+            self.bar.set(normalized_bar)
+            self.mtf_filter_bar.set(confirmation_bar)
         if (
             previous_strategy_id == STRATEGY_XZZB_WEEKLY_B_ID
             and strategy_id != STRATEGY_XZZB_WEEKLY_B_ID
@@ -6374,6 +6410,8 @@ class UiStrategySessionsMixin:
         if not supports_fixed_entry_side_mode(definition.strategy_id, run_mode, tp_sl_mode):
             entry_side_mode = "follow_signal"
         strategy_id = definition.strategy_id
+        bar_value = str(self._resolve_strategy_parameter_value(strategy_id, "bar", self.bar.get())).strip()
+        atr_period_value = self._parse_positive_int(self.atr_period.get(), "ATR 周期")
         effective_signal_mode = resolve_dynamic_signal_mode(
             strategy_id,
             normalize_signal_mode_value(self.signal_mode_label.get(), definition.default_signal_mode),
@@ -6406,9 +6444,11 @@ class UiStrategySessionsMixin:
                 self._entry_reference_ema_caption(strategy_id),
             )
         if strategy_id == STRATEGY_XZZB_WEEKLY_B_ID:
-            mtf_filter_bar = str(self.mtf_filter_bar.get() or "").strip() or (
-                "1W" if str(self.bar.get()).strip() == "1D" else "1D"
+            bar_value, mtf_filter_bar = QuantApp._resolve_xzzb_launcher_timeframes(
+                symbol, bar_value, self.mtf_filter_bar.get(), normalize_primary=False,
             )
+            if atr_period_value not in (10, 14, 15, 20):
+                raise ValueError("XZZB B 实盘 ATR 周期仅支持 10、14、15、20")
         elif strategy_uses_parameter(strategy_id, "mtf_filter_bar"):
             mtf_filter_bar = str(
                 self._resolve_strategy_parameter_value(strategy_id, "mtf_filter_bar", self.mtf_filter_bar.get())
@@ -6617,7 +6657,7 @@ class UiStrategySessionsMixin:
         )
         config = StrategyConfig(
             inst_id=symbol,
-            bar=str(self._resolve_strategy_parameter_value(strategy_id, "bar", self.bar.get())),
+            bar=bar_value,
             ema_type=str(
                 self._resolve_strategy_parameter_value(strategy_id, "ema_type", self.ema_type.get().strip().lower())
             ),
@@ -6649,6 +6689,7 @@ class UiStrategySessionsMixin:
                     self._parse_positive_int(self.big_ema_period.get(), "EMA大周期"),
                 )
             ),
+            mtf_filter_bar=mtf_filter_bar,
             entry_reference_ema_type=str(
                 self._resolve_strategy_parameter_value(
                     strategy_id,
@@ -6662,7 +6703,7 @@ class UiStrategySessionsMixin:
             reentry_confirmation_ma_type=reentry_confirmation_ma_type,
             reentry_confirmation_ma_period=reentry_confirmation_ma_period,
             sar_version=self.sar_version.get() if strategy_id == "sar_ef" else "E",
-            atr_period=self._parse_positive_int(self.atr_period.get(), "ATR 周期"),
+            atr_period=atr_period_value,
             atr_stop_multiplier=(
                 Decimal("0")
                 if strategy_id == STRATEGY_XZZB_WEEKLY_B_ID
@@ -6684,7 +6725,11 @@ class UiStrategySessionsMixin:
             order_size=order_size,
             trade_mode=TRADE_MODE_OPTIONS[self.trade_mode_label.get()],
             signal_mode=effective_signal_mode,
-            position_mode=POSITION_MODE_OPTIONS[self.position_mode_label.get()],
+            position_mode=(
+                "net"
+                if strategy_id == STRATEGY_XZZB_WEEKLY_B_ID
+                else POSITION_MODE_OPTIONS[self.position_mode_label.get()]
+            ),
             environment=ENV_OPTIONS[self.environment_label.get()],
             tp_sl_trigger_type=TRIGGER_TYPE_OPTIONS[self.trigger_type_label.get()],
             strategy_id=strategy_id,
@@ -10415,6 +10460,26 @@ class UiStrategySessionsMixin:
         for record in list(self._recoverable_strategy_sessions.values()):
             if record.session_id in self.sessions:
                 continue
+            history_record = getattr(self, "_strategy_history_by_id", {}).get(record.history_record_id)
+            history_ended_reason = str(
+                getattr(history_record, "ended_reason", "") or ""
+            ) if history_record is not None else ""
+            if UiStrategySessionsMixin._durable_stop_is_terminal_precondition(history_ended_reason):
+                self._remove_recoverable_strategy_session(record.session_id)
+                if history_record is not None:
+                    history_record.status = "已停止"
+                    history_record.stopped_at = history_record.stopped_at or record.updated_at or datetime.now()
+                    self._upsert_strategy_history_record(history_record)
+                continue
+            # Let the execution code recheck stops from older releases that could
+            # not verify orders or recover BNB ownership automatically.
+            recheck_legacy_orders = (
+                record.strategy_id == STRATEGY_XZZB_WEEKLY_B_ID
+                and history_ended_reason in {
+                    "XZZB B 无法确认标的无其他委托，禁止操作",
+                    "BNB XZZB 历史持仓不再自动恢复；交易所当前仍有持仓，策略未接管、未下单，请人工核查后再启动",
+                }
+            )
             config = _deserialize_strategy_config_snapshot(record.config_snapshot)
             if config is None:
                 continue
@@ -10437,19 +10502,16 @@ class UiStrategySessionsMixin:
                 direction_label=record.direction_label or definition.default_signal_label,
                 run_mode_label=record.run_mode_label or _reverse_lookup_label(RUN_MODE_OPTIONS, config.run_mode, ""),
             )
-            history_record = getattr(self, "_strategy_history_by_id", {}).get(record.history_record_id)
-            history_ended_reason = str(
-                getattr(history_record, "ended_reason", "") or ""
-            ) if history_record is not None else ""
             manual_check = (
-                UiStrategySessionsMixin._uses_durable_strategy_recovery(config)
+                not recheck_legacy_orders
+                and UiStrategySessionsMixin._uses_durable_strategy_recovery(config)
                 and UiStrategySessionsMixin._durable_stop_needs_manual_check(history_ended_reason)
             )
-            ended_reason = (
-                history_ended_reason
-                if manual_check
-                else "应用关闭后待恢复接管"
-            )
+            ended_reason = "应用关闭后待恢复接管"
+            if recheck_legacy_orders:
+                ended_reason = "升级后重新核验 XZZB 委托与持仓归属"
+            elif manual_check:
+                ended_reason = history_ended_reason
             auto_paused = bool(
                 history_record is not None
                 and "行情条件不满足" in history_ended_reason
@@ -10570,7 +10632,19 @@ class UiStrategySessionsMixin:
             "状态版本无效",
             "已有实盘策略运行",
             "已有 SAR 策略运行",
+            "Instrument ID、Instrument ID code 或 Spread ID 不存在",
+            "Instrument ID, Instrument ID code, or Spread ID doesn't exist",
+            "Instrument ID, Instrument ID code or Spread ID does not exist",
+            "未找到可交易标的",
+            "合约在当前环境不可用",
             "WinError 5",
+        ))
+
+    @staticmethod
+    def _durable_stop_is_terminal_precondition(reason: str) -> bool:
+        return any(marker in reason for marker in (
+            "XZZB B 需要交易所净持仓模式",
+            "XZZB B 实盘仅支持净持仓模式",
         ))
 
     @staticmethod
@@ -10587,6 +10661,16 @@ class UiStrategySessionsMixin:
         reason = getattr(session.engine, "last_run_error", "")
         if not isinstance(reason, str) or not reason:
             return False
+        if UiStrategySessionsMixin._durable_stop_is_terminal_precondition(reason):
+            session.status = "已停止"
+            session.runtime_status = "已停止"
+            session.stopped_at = session.stopped_at or datetime.now()
+            session.ended_reason = reason
+            self._remove_recoverable_strategy_session(session.session_id)
+            self._upsert_session_row(session)
+            self._sync_strategy_history_from_session(session)
+            self._log_session_message(session, f"策略已停止：{reason}。修改账户持仓模式后，请重新启动策略。")
+            return True
         session.status = "待恢复"
         session.runtime_status = (
             "待人工核对" if UiStrategySessionsMixin._durable_stop_needs_manual_check(reason) else "待恢复"

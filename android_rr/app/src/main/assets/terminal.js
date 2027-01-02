@@ -91,12 +91,12 @@
   let marketQuoteUsable = false;
   let chartOrders = [];
   let chartOrderRequest = null;
-  const chartDisplay = {orders:true,position:false,average:false,reverse:false,ema:true,xzzb:false,structure:false,visibleVp:false,fixedVp:false};
+  const chartDisplay = {orders:true,position:false,average:false,averageLine:false,reverse:false,ema:true,xzzb:false,xzzbMa:false,structure:false,structureLevels:false,visibleVp:false,fixedVp:false};
   try {Object.assign(chartDisplay,JSON.parse(localStorage.getItem('rrChartDisplay')||'{}'));} catch {}
   chartDisplay.orders=chartDisplay.orders!==false;
   chartDisplay.orderLabels=chartDisplay.orderLabels!==false;
   chartDisplay.position=chartDisplay.position===true;
-  for (const key of ['average','reverse','xzzb','structure','ema15ma50','visibleVp','fixedVp']) chartDisplay[key]=chartDisplay[key]===true;
+  for (const key of ['average','averageLine','reverse','xzzb','xzzbMa','structure','structureLevels','ema15ma50','visibleVp','fixedVp']) chartDisplay[key]=chartDisplay[key]===true;
   chartDisplay.ema=chartDisplay.ema!==false;
   const avwapPrefs = {enabled:false, showName:true, showValue:true, showReference:true, showFill:true};
   const avwapAnchors = {};
@@ -598,10 +598,12 @@
       $('foot'+key[0].toUpperCase()+key.slice(1)).textContent=display(val);
     }
     const valid = validPlan();
+    const triggerMode=$('rrOrderType').value==='trigger';
+    $('ticketTitle').textContent=triggerMode?'计划委托':'限价委托';$('entryLabel').textContent=triggerMode?'触发价格':'委托入场价';$('preview').textContent=$('chartSubmit').textContent=triggerMode?'预览计划委托':'预览限价单';$('triggerLimitField').hidden=!triggerMode;if(triggerMode&&plan&&document.activeElement!==$('triggerLimit'))$('triggerLimit').value=Number.isFinite(plan.triggerLimit)?plan.triggerLimit.toFixed(decimals()):'';
     $('preview').disabled=$('chartSubmit').disabled=!valid||busyPreview;
     $('createLong').disabled=$('createShort').disabled=!marketQuoteUsable||!data?.candles.length||!item()?.tradable||marketLoading;
     $('ticketSide').textContent=plan?(plan.side==='buy'?'买入开多':'卖出开空'):'RR 计划';
-    $('rrValue').textContent=plan?(valid?'预期收益 / 风险  '+(Math.abs(plan.target-plan.entry)/Math.abs(plan.entry-plan.stop)).toFixed(2)+' R':'请核对风险金额和三个价格的位置。'):'点击 RR 多或 RR 空生成计划。';
+    $('rrValue').textContent=plan?(valid?'预期收益 / 风险  '+(Math.abs(plan.target-plan.entry)/Math.abs(plan.entry-plan.stop)).toFixed(2)+' R'+(triggerMode?' · 触发限价，数量按较不利价格估算':''):'请核对风险金额和价格位置。'):'点击 RR 多或 RR 空生成计划。';
     let rrSummary=$('rrChartSummary');
     if(!rrSummary){rrSummary=make('p','','status');rrSummary.id='rrChartSummary';rrSummary.style.margin='8px 16px';$('footEntry').closest('.chart-foot').after(rrSummary);}
     if(valid){const risk=Number($('risk').value),ratio=Math.abs(plan.target-plan.entry)/Math.abs(plan.entry-plan.stop);rrSummary.textContent='盈亏比 '+ratio.toFixed(2)+' R · 预计盈利 ≈ '+(risk*ratio).toFixed(2)+' USDT · 预计亏损 ≈ '+risk.toFixed(2)+' USDT（按风险金额估算，未计手续费和滑点）';rrSummary.hidden=false;}else{rrSummary.hidden=true;rrSummary.textContent='';}
@@ -612,8 +614,10 @@
   }
   function currentChartPositions(){const cache=quickPositionCache.get(String(activeAccountRevision)+'/'+symbol);const rows=cache?cache.rows:positionSnapshot;return rows.filter(row=>row.instId===symbol&&Number(row.avgPx)>0&&Number(row.pos)!==0);}
   function validPlan() {
-    if (!plan || !data || !marketQuoteUsable || !item()?.tradable || !(+$('risk').value>0) || prices.some(k=>!Number.isFinite(plan[k])||plan[k]<=0)) return false;
-    return plan.side==='buy' ? plan.stop<plan.entry && plan.entry<plan.target : plan.target<plan.entry && plan.entry<plan.stop;
+    const trigger=$('rrOrderType').value==='trigger';
+    if (!plan || !data || !marketQuoteUsable || !item()?.tradable || !(+$('risk').value>0) || !Number.isFinite(plan.entry)||!Number.isFinite(plan.stop)||plan.entry<=0||plan.stop<=0||(!trigger&&(!Number.isFinite(plan.target)||plan.target<=0))||(trigger&&(!Number.isFinite(plan.triggerLimit)||plan.triggerLimit<=0))) return false;
+    if(trigger&&(plan.side==='buy'?plan.triggerLimit>=plan.entry:plan.triggerLimit<=plan.entry))return false;
+    return plan.side==='buy' ? plan.stop<plan.entry && (trigger||plan.entry<plan.target) : (trigger||plan.target<plan.entry) && plan.entry<plan.stop;
   }
   function stopHistory() {
     historyRequest?.abort();
@@ -839,10 +843,12 @@
     for(let i=bars.length-14;i<bars.length;i++){const b=bars[i], prev=bars[i-1].close;atr+=Math.max(b.high-b.low,Math.abs(b.high-prev),Math.abs(b.low-prev))/14;}
     const entry=snap(end.close), extreme=sign>0?Math.min(...tail.map(b=>b.low)):Math.max(...tail.map(b=>b.high));
     const stop=snap(extreme-sign*(atr*settings.atr+settings.offset));
-    plan={side,entry,stop,target:snap(entry+sign*Math.abs(entry-stop)*settings.rr),ratio:settings.rr};
+    plan={side,entry,triggerLimit:snap(entry+(side==='buy'?-1:1)*tick()),stop,target:snap(entry+sign*Math.abs(entry-stop)*settings.rr),ratio:settings.rr};
     $('risk').value=settings.risk;preview=null;renderPlan();
   }
   $('createLong').onclick=()=>createPlan('buy'); $('createShort').onclick=()=>createPlan('sell');
+  $('rrOrderType').onchange=()=>{preview=null;renderPlan();};
+  $('triggerLimit').onchange=()=>{if(!plan)return;const value=$('triggerLimit').valueAsNumber;plan.triggerLimit=Number.isFinite(value)&&value>0?snap(value):NaN;preview=null;renderPlan();};
   function adjust(key,raw) {
     if(!plan||!Number.isFinite(raw)||raw<=0)return;
     const sign=plan.side==='buy'?1:-1;
@@ -890,7 +896,7 @@
   };
   syncOrderLabelsButton();
   $('showPositionOverlay').checked=chartDisplay.position;
-  const displayInputs={average:'showAverageCandles',reverse:'showReverseCandles',ema:'showEmaLines',ema15ma50:'showEma15Ma50',xzzb:'showXzzb',structure:'showStructure'};
+  const displayInputs={average:'showAverageCandles',averageLine:'showAverageKlineLine',reverse:'showReverseCandles',ema:'showEmaLines',ema15ma50:'showEma15Ma50',xzzb:'showXzzb',xzzbMa:'showXzzbMa',structure:'showStructure',structureLevels:'showStructureLevels'};
   for(const [key,id] of Object.entries(displayInputs)){const input=$(id);input.checked=chartDisplay[key];input.onchange=()=>{chartDisplay[key]=input.checked;localStorage.setItem('rrChartDisplay',JSON.stringify(chartDisplay));RRChart.setDisplayOptions(chartDisplay);};}
   RRChart.setDisplayOptions(chartDisplay);
   const vpRangeKey=()=>`${symbol}|${tf}`;
@@ -1011,7 +1017,9 @@
   async function review() {
     if(!validPlan()||busyPreview)return;
     const revision = credentialsRevision;
-    const request={instId:symbol,side:plan.side,ordType:'limit',tdMode:$('mode').value,px:plan.entry.toFixed(decimals()),slTriggerPx:plan.stop.toFixed(decimals()),tpTriggerPx:plan.target.toFixed(decimals()),riskUsdt:$('risk').value,accountRevision:activeAccountRevision};
+    const triggerMode=$('rrOrderType').value==='trigger';
+    if(triggerMode&&!symbol.endsWith('-USDT-SWAP')){$('rrValue').textContent='计划委托的 RR 风险计算目前支持 USDT 线性永续';return;}
+    const request={instId:symbol,side:plan.side,ordType:triggerMode?'trigger':'limit',tdMode:$('mode').value,px:plan.entry.toFixed(decimals()),triggerPx:plan.entry.toFixed(decimals()),orderPx:(Number.isFinite(plan.triggerLimit)?plan.triggerLimit:plan.entry+(plan.side==='buy'?-1:1)*tick()).toFixed(decimals()),slTriggerPx:plan.stop.toFixed(decimals()),tpTriggerPx:Number.isFinite(plan.target)?plan.target.toFixed(decimals()):'',riskUsdt:$('risk').value,accountRevision:activeAccountRevision};
     busyPreview=true;preview=null;$('confirm').disabled=true;addReview([]);$('reviewStatus').textContent='读取账户模式和交易所合约规格…';$('review').showModal();renderPlan();
     try {
       if (!activeAccountName) throw new Error('请先选择 OKX 实盘账号');
@@ -1022,8 +1030,8 @@
       const result=await native('previewLimitOrder',request);
       if (revision !== credentialsRevision || !$('review').open) return;
       preview={...request,...result, riskUsdt:request.riskUsdt, requestedRiskUsdt:request.riskUsdt};
-      addReview([['实盘账号',result.accountName || activeAccountName],['合约',request.instId],['方向 / 模式',(request.side==='buy'?'买入开多':'卖出开空')+' / '+(request.tdMode==='cross'?'全仓':'逐仓')],['委托入场',request.px],['止损 / 止盈',request.slTriggerPx+' / '+request.tpTriggerPx],['委托数量',result.coinQty+' '+result.coinCcy+' ('+result.sz+' 张)'],['止损价差',result.riskDistance+' USDT'],['价差风险',result.riskUsdt+' USDT']]);
-      $('reviewStatus').textContent='固定止盈止损以最新价触发。价差风险未计手续费和滑点。'; $('confirm').disabled=false;
+      addReview([['实盘账号',result.accountName || activeAccountName],['合约',request.instId],['委托方式',triggerMode?'计划委托 · 最新价触发 · FOK限价':'普通限价'],['方向 / 模式',(request.side==='buy'?'买入开多':'卖出开空')+' / '+(request.tdMode==='cross'?'全仓':'逐仓')],[triggerMode?'触发价格':'委托入场',triggerMode?result.triggerPx:request.px],...(triggerMode?[['触发后 FOK 限价',result.orderPx]]:[]),['止损 / 止盈',request.slTriggerPx+' / '+(request.tpTriggerPx||'未设置')],['委托数量',result.coinQty+' '+result.coinCcy+' ('+result.sz+' 张)'],['止损价差',result.riskDistance+' USDT'],['价差风险',result.riskUsdt+' USDT']]);
+      $('reviewStatus').textContent=triggerMode?'止损在触发单中必设，止盈可选。风险按触发价和限价中更不利的价格估算。':'固定止盈止损以最新价触发。价差风险未计手续费和滑点。'; $('confirm').disabled=false;
     }catch(e){if (revision === credentialsRevision) $('reviewStatus').textContent=e.message;}
     finally{if (revision === credentialsRevision) {busyPreview=false;renderPlan();}}
   }
@@ -1210,9 +1218,9 @@
       last=row;
       let status=states[row.state]||row.state||'待查'; let detail=row.message||'';
       if(query && !['cancelled','canceled_by_user'].includes(row.state)){
-        const response=await native('queryOrder',{instId:row.instId,clOrdId:row.clOrdId});const remote=response.data?.[0];
+        const response='trigger'===row.ordType?await native('getTriggerOrderStatus',{instId:row.instId,algoClOrdId:row.clOrdId,accountRevision:activeAccountRevision}):await native('queryOrder',{instId:row.instId,clOrdId:row.clOrdId});const remote=response.order||response.data?.[0];
         if (revision !== credentialsRevision) return;
-        if(remote){status=states[remote.state]||remote.state;detail='累计成交 '+(remote.accFillSz||'0')+' 张';}
+        if(remote){status=states[remote.phase]||states[remote.state]||remote.phase||remote.state;detail='trigger'===row.ordType?'触发委托状态 '+status:('累计成交 '+(remote.accFillSz||'0')+' 张');}
       }
       const text=[row.instId,status,detail,row.clOrdId].filter(Boolean).join(' · ');
       $('lastOrder').textContent=text;

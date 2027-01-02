@@ -21,11 +21,16 @@ test('native trading transport pins official host and rejects redirects', () => 
 test('production order helper signs OKX prehash and builds fixed last-trigger exits', () => {
   assert.match(order, /timestamp\s*\+\s*method\s*\+\s*path\s*\+\s*body/);
   assert.match(order, /HmacSHA256/);
-  assert.match(order, /prefix\s*\+\s*"TriggerPxType"/);
-  assert.match(order, /prefix\s*\+\s*"OrdPx"/);
+  assert.match(order, /"triggerPxType",\s*"last"/);
+  assert.match(order, /"orderPx",\s*preview\.getString\("orderPx"\)/);
   assert.match(order, /"last"/);
   assert.match(order, /"-1"/);
   assert.match(order, /"ordType",\s*"limit"/);
+  assert.match(order, /"ordType",\s*"trigger"/);
+  assert.match(order, /"advanceOrdType",\s*"fok"/);
+  assert.match(client, /triggerCancelDraft/);
+  assert.match(client, /previewTriggerCancel/);
+  assert.match(client, /triggerOrderStatus/);
 });
 
 test('risk sizing uses decimal lot math and instrument limits', () => {

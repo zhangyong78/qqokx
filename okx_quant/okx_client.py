@@ -2173,6 +2173,50 @@ class OkxRestClient:
             raw=first,
         )
 
+    def demo_swap_spec(self, credentials, instrument: Instrument) -> Instrument:
+        from dataclasses import replace
+        rows = self._request(
+            "GET", "/api/v5/account/instruments",
+            params={"instType": "SWAP", "instId": instrument.inst_id},
+            auth=True, credentials=credentials, simulated=True,
+        )["data"]
+        matches = [row for row in rows if row.get("instId") == instrument.inst_id and row.get("state") == "live"]
+        if len(matches) != 1:
+            raise RuntimeError(f"模拟盘合约无法确认 {instrument.inst_id}")
+        row = matches[0]
+        tick, lot, minimum, value = (Decimal(row[key]) for key in ("tickSz", "lotSz", "minSz", "ctVal"))
+        if any(not n.is_finite() or n <= 0 for n in (tick, lot, minimum, value)):
+            raise RuntimeError("模拟盘合约精度或面值无效")
+        return replace(instrument, tick_size=tick, lot_size=lot, min_size=minimum, ct_val=value)
+
+    def has_account_instrument(
+        self,
+        credentials: Credentials,
+        *,
+        environment: str,
+        inst_type: str,
+        inst_id: str,
+    ) -> bool:
+        """Check that an instrument is available to this account/environment."""
+        normalized_id = inst_id.strip().upper()
+        payload = self._request(
+            "GET",
+            "/api/v5/account/instruments",
+            params={"instType": inst_type.strip().upper(), "instId": normalized_id},
+            auth=True,
+            credentials=credentials,
+            simulated=environment == "demo",
+        )
+        rows = payload.get("data")
+        if not isinstance(rows, list):
+            raise ValueError("账户可用合约响应缺少有效列表")
+        return any(
+            isinstance(row, dict)
+            and str(row.get("instId") or "").strip().upper() == normalized_id
+            and str(row.get("state") or "").strip().lower() == "live"
+            for row in rows
+        )
+
     def wait_private_order_update(
         self,
         credentials: Credentials,
@@ -3035,7 +3079,10 @@ class OkxRestClient:
         complete_types: set[str] | None = None,
         errors: list[tuple[str, str]] | None = None,
         inst_id: str | None = None,
+        require_complete: bool = False,
     ) -> list[OkxTradeOrderItem]:
+        if require_complete and (not inst_id or not inst_id.strip() or errors is not None):
+            raise ValueError("完整委托核验需要指定标的并直接传递查询异常")
         items: list[OkxTradeOrderItem] = []
         normalized_types = tuple(dict.fromkeys(inst_type.upper() for inst_type in inst_types))
         per_type_target = max(1, math.ceil(limit / max(len(normalized_types), 1)))
@@ -3062,6 +3109,8 @@ class OkxRestClient:
                     raise
                 errors.append((inst_type, str(exc)))
                 continue
+            if require_complete and len(rows) >= request_limit:
+                raise RuntimeError(f"{inst_id} 普通委托查询达到分页上限，需人工核查")
             if complete_types is not None and len(rows) < request_limit:
                 complete_types.add(inst_type)
             items.extend(parsed)
@@ -3072,6 +3121,7 @@ class OkxRestClient:
                     environment=environment,
                     limit=limit,
                     history=False,
+                    required_inst_id=inst_id if require_complete else None,
                 )
             )
         items.sort(key=lambda item: item.update_time or item.created_time or 0, reverse=True)
@@ -3079,7 +3129,7 @@ class OkxRestClient:
             complete_types.clear()
         if inst_id:
             items = [item for item in items if item.inst_id.upper() == inst_id.strip().upper()]
-        return items[:limit]
+        return items if require_complete else items[:limit]
 
     def get_order_history(
         self,
@@ -3139,6 +3189,7 @@ class OkxRestClient:
         history: bool,
         errors: list[tuple[str, str]] | None = None,
         complete_types: set[str] | None = None,
+        required_inst_id: str | None = None,
     ) -> list[OkxTradeOrderItem]:
         endpoint = "/api/v5/trade/orders-algo-history" if history else "/api/v5/trade/orders-algo-pending"
         ord_types = ("conditional", "oco", "trigger", "move_order_stop")
@@ -3149,6 +3200,8 @@ class OkxRestClient:
         for ord_type in ord_types:
             for state in states:
                 params = {"ordType": ord_type, "limit": str(request_limit)}
+                if required_inst_id:
+                    params["instId"] = required_inst_id.strip().upper()
                 if state:
                     params["state"] = state
                 try:
@@ -3165,9 +3218,13 @@ class OkxRestClient:
                         raise ValueError("算法委托响应缺少有效列表")
                     parsed_rows = [self._parse_trade_order_item(row, default_inst_type="", source_kind="algo") for row in rows]
                 except Exception as exc:
+                    if required_inst_id:
+                        raise
                     if errors is not None:
                         errors.append((ord_type, str(exc)))
                     continue
+                if required_inst_id and len(rows) >= request_limit:
+                    raise RuntimeError(f"{required_inst_id} {ord_type} 算法委托查询达到分页上限，需人工核查")
                 if complete_types is not None and not history and len(rows) < request_limit:
                     complete_types.add(ord_type)
                 for parsed in parsed_rows:
@@ -3445,6 +3502,7 @@ class OkxRestClient:
         include_take_profit: bool = True,
         stop_loss_algo_cl_ord_id: str | None = None,
         include_attached_protection: bool = True,
+        trigger_price: Decimal | None = None,
     ) -> OkxOrderResult:
         """POST /api/v5/trade/order-algo — ordType=trigger: when triggerPx is touched, place a limit at orderPx (entry)."""
         algo_cl_ord_id = algo_cl_ord_id or new_custom_order_id("trg")
@@ -3459,7 +3517,13 @@ class OkxRestClient:
             raise OkxApiError(f"{plan.inst_id} 缺少有效 tick，无法计算触发价与限价关系")
 
         entry = snap_to_increment(plan.entry_reference, tick, "nearest")
-        if plan.side == "buy":
+        if trigger_price is not None:
+            trigger_px = snap_to_increment(trigger_price, tick, "nearest")
+            if plan.side == "buy" and trigger_px <= entry:
+                raise OkxApiError("做多计划委托的触发价必须高于触发后委托价")
+            if plan.side == "sell" and trigger_px >= entry:
+                raise OkxApiError("做空计划委托的触发价必须低于触发后委托价")
+        elif plan.side == "buy":
             # OKX: buy stop — triggerPx must be strictly above orderPx (limit entry).
             trigger_px = snap_to_increment(entry + tick, tick, "up")
         elif plan.side == "sell":
@@ -3482,6 +3546,7 @@ class OkxRestClient:
             "triggerPx": format_decimal(trigger_px),
             "triggerPxType": config.tp_sl_trigger_type,
             "orderPx": format_decimal(entry),
+            "advanceOrdType": "fok",
             "tag": OKX_BROKER_TAG,
         }
         if include_attached_protection:
@@ -3956,6 +4021,7 @@ class OkxRestClient:
         algo_id: str | None = None,
         algo_cl_ord_id: str | None = None,
         req_id: str | None = None,
+        new_size: Decimal | None = None,
         new_take_profit_trigger_price: Decimal | None = None,
         new_take_profit_order_price: Decimal | None = None,
         new_take_profit_trigger_price_type: str | None = None,
@@ -3965,8 +4031,10 @@ class OkxRestClient:
     ) -> OkxOrderResult:
         if not algo_id and not algo_cl_ord_id:
             raise ValueError("algo_id or algo_cl_ord_id is required")
-        if new_take_profit_trigger_price is None and new_stop_loss_trigger_price is None:
-            raise ValueError("at least one new take-profit or stop-loss trigger price is required")
+        if all(value is None for value in (new_size, new_take_profit_trigger_price, new_stop_loss_trigger_price)):
+            raise ValueError("at least one new size, take-profit, or stop-loss value is required")
+        if new_size is not None and (not new_size.is_finite() or new_size <= 0):
+            raise ValueError("new algorithm order size must be finite and positive")
 
         body_item: dict[str, Any] = {"instId": inst_id}
         if algo_id:
@@ -3975,6 +4043,8 @@ class OkxRestClient:
             body_item["algoClOrdId"] = algo_cl_ord_id
         if req_id:
             body_item["reqId"] = req_id
+        if new_size is not None:
+            body_item["newSz"] = format_decimal(new_size)
         if new_take_profit_trigger_price is not None:
             body_item["newTpTriggerPx"] = format_decimal(new_take_profit_trigger_price)
             body_item["newTpOrdPx"] = (

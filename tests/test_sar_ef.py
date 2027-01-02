@@ -112,6 +112,60 @@ class SarTest(unittest.TestCase):
         self.assertEqual(trades[0].exit_price, D("106.00"))
         self.assertIsNone(terminal)
 
+    def test_atr_stop_gap_fills_at_open_and_intrabar_fills_at_stop(self):
+        instrument = Instrument(
+            "BTC-USDT-SWAP", "SWAP", D("0.1"), D("0.01"), D("0.01"), "live",
+            settle_ccy="USDT", ct_val=D("0.01"), ct_mult=D("1"), ct_val_ccy="BTC",
+        )
+        config = StrategyConfig(
+            inst_id=instrument.inst_id, bar="1H", ema_period=50, atr_period=10,
+            atr_stop_multiplier=D("0"), atr_take_multiplier=D("0"), order_size=D("0"),
+            trade_mode="cross", signal_mode="both", position_mode="net", environment="demo",
+            tp_sl_trigger_type="last", strategy_id="sar_ef", risk_amount=D("100"), sar_version="E",
+        )
+        cases = (
+            (1, True, D("60"), D("58")),
+            (1, False, D("100"), D("69")),
+            (-1, True, D("140"), D("142")),
+            (-1, False, D("100"), D("131")),
+        )
+        for side, gap, open_price, extreme in cases:
+            with self.subTest(side=side, gap=gap):
+                rows = [bar(i) for i in range(52)]
+                if side > 0:
+                    rows.append(Candle(52 * HOUR, open_price, D("101"), extreme, D("95"), D("10"), True))
+                else:
+                    rows.append(Candle(52 * HOUR, open_price, extreme, D("99"), D("105"), D("10"), True))
+                signal = [(50, side, D("10"))]
+                with patch("okx_quant.strategies.sar_ef.decisions", return_value=signal):
+                    paper = simulate(E, rows, [], 0)
+                paper_trade = paper["trades"][0]
+                expected_paper_raw = open_price if gap else paper_trade["stop"]
+                self.assertEqual(
+                    paper_trade["exit"], expected_paper_raw * (D("1") - side * D("0.0003")),
+                )
+
+                # The engine path uses its signal-time ATR (2 here), so its stop is 94/106.
+                engine_rows = [bar(i) for i in range(52)]
+                if side > 0:
+                    engine_rows.append(Candle(52 * HOUR, open_price, D("101"), extreme, D("95"), D("10"), True))
+                else:
+                    engine_rows.append(Candle(52 * HOUR, open_price, extreme, D("99"), D("105"), D("10"), True))
+                with patch("okx_quant.backtest.sar_ef.decisions", return_value=signal), \
+                        patch("okx_quant.backtest.determine_order_size", return_value=D("1")), \
+                        patch("okx_quant.backtest._apply_slippage_price", side_effect=lambda price, **kwargs: price):
+                    engine_trades, _ = _run_sar_ef_backtest(
+                        engine_rows, instrument, config, [], D("0"), D("0"),
+                    )
+                self.assertEqual(engine_trades[0].exit_reason, "atr_3x_stop")
+                self.assertEqual(engine_trades[0].exit_price, open_price if gap else D("100") - side * D("6"))
+
+        legacy_rows = [bar(i) for i in range(52)]
+        legacy_rows.append(Candle(52 * HOUR, D("60"), D("61"), D("59"), D("60"), D("10"), True))
+        with patch("okx_quant.strategies.sar_ef.decisions", return_value=[(50, 1, D("10"))]):
+            legacy = simulate(E, legacy_rows, [], 0, legacy=True)
+        self.assertEqual(legacy["trades"][0]["exit"], D("70"))
+
     def test_extreme_gap_and_wick_replay_for_both_versions(self):
         primary = extreme_market_rows()
         higher = []

@@ -102,6 +102,33 @@ class KlineRRTradeTest(TestCase):
 
         self.assertEqual(plan.entry_execution_mode, "chase_best_quote")
 
+    def test_trigger_plan_uses_more_adverse_trigger_or_limit_for_risk_and_rounds_down(self) -> None:
+        plan = build_rr_trade_plan(
+            plan_id="rr-trigger-size", profile_name="moni", environment="demo",
+            instrument=_sample_swap_instrument(), direction="long", entry_execution_mode="trigger",
+            management_mode="fixed_tp", trigger_price_type="last", risk_amount=Decimal("100"),
+            entry_price=Decimal("60000"), trigger_limit_price=Decimal("59900"),
+            stop_loss_price=Decimal("59000"), direct_take_profit_r=Decimal("2"),
+            round_trip_fee_rate=Decimal("0"),
+        )
+        self.assertEqual(plan.trigger_limit_price, Decimal("59900"))
+        self.assertEqual(plan.sizing.contract_size, Decimal("10"))
+        self.assertLessEqual(plan.sizing.actual_risk_amount, Decimal("100"))
+
+    def test_trigger_plan_rejects_invalid_okx_trigger_limit_relation_for_both_sides(self) -> None:
+        base = dict(
+            plan_id="rr-trigger-invalid", profile_name="moni", environment="demo",
+            instrument=_sample_swap_instrument(), entry_execution_mode="trigger",
+            management_mode="fixed_tp", trigger_price_type="last", risk_amount=Decimal("100"),
+            direct_take_profit_r=Decimal("2"), round_trip_fee_rate=Decimal("0"),
+        )
+        with self.assertRaisesRegex(ValueError, "below the trigger"):
+            build_rr_trade_plan(**base, direction="long", entry_price=Decimal("60000"),
+                trigger_limit_price=Decimal("60000"), stop_loss_price=Decimal("59000"))
+        with self.assertRaisesRegex(ValueError, "above the trigger"):
+            build_rr_trade_plan(**base, direction="short", entry_price=Decimal("60000"),
+                trigger_limit_price=Decimal("60000"), stop_loss_price=Decimal("61000"))
+
     def test_build_rr_trade_plan_supports_three_r_break_even_trigger(self) -> None:
         plan = build_rr_trade_plan(
             plan_id="rr-three-r",

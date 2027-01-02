@@ -857,6 +857,7 @@ class OkxClientOrderRequestTest(TestCase):
             algo_id="123",
             algo_cl_ord_id="algo-1",
             req_id="req-1",
+            new_size=Decimal("2"),
             new_stop_loss_trigger_price=Decimal("72000.5"),
             new_stop_loss_trigger_price_type="last",
         )
@@ -872,6 +873,7 @@ class OkxClientOrderRequestTest(TestCase):
                 "algoId": "123",
                 "algoClOrdId": "algo-1",
                 "reqId": "req-1",
+                "newSz": "2",
                 "newSlTriggerPx": "72000.5",
                 "newSlOrdPx": "-1",
                 "newSlTriggerPxType": "last",
@@ -1275,6 +1277,7 @@ class OkxClientOrderRequestTest(TestCase):
         self.assertEqual(body["orderPx"], "75000")
         self.assertEqual(body["triggerPx"], "75000.1")
         self.assertEqual(body["triggerPxType"], "mark")
+        self.assertEqual(body["advanceOrdType"], "fok")
         self.assertEqual(body["tag"], OKX_BROKER_TAG)
         self.assertEqual(len(body["attachAlgoOrds"]), 1)
         self.assertTrue(body["attachAlgoOrds"][0]["attachAlgoClOrdId"].startswith(CUSTOM_ORDER_ID_PREFIX))

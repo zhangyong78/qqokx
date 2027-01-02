@@ -89,6 +89,24 @@ class EngineRetryPolicy:
             lambda: self._engine._client.get_instrument(inst_id),
         )
 
+    def has_account_instrument(
+        self,
+        credentials: Credentials,
+        config: StrategyConfig,
+        *,
+        inst_type: str,
+        inst_id: str,
+    ) -> bool:
+        return self.call_okx_read_with_retry(
+            f"核验账户可用合约 {inst_id} {config.environment}",
+            lambda: self._engine._client.has_account_instrument(
+                credentials,
+                environment=config.environment,
+                inst_type=inst_type,
+                inst_id=inst_id,
+            ),
+        )
+
     def get_candles(self, inst_id: str, bar: str, *, limit: int) -> list:
         return self.call_okx_read_with_retry(
             f"读取K线 {inst_id} {bar}",
@@ -239,13 +257,16 @@ class EngineRetryPolicy:
         config: StrategyConfig,
         *,
         inst_type: str | None = None,
+        prefer_cache: bool = True,
     ) -> list[OkxPosition]:
+        cache_option = {} if prefer_cache else {"prefer_cache": False}
         return self.call_okx_read_with_retry(
             "读取持仓",
             lambda: self._engine._client.get_positions(
                 credentials,
                 environment=config.environment,
                 inst_type=inst_type,
+                **cache_option,
             ),
         )
 

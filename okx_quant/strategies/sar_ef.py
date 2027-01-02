@@ -28,6 +28,15 @@ def atr_stop_touched(stop_price: Decimal, direction: int, *, high: Decimal, low:
     return high >= stop_price or (current_price is not None and current_price >= stop_price)
 
 
+def atr_stop_fill_price(stop_price: Decimal, direction: int, *, open_price: Decimal) -> Decimal:
+    """Return the raw stop fill, accounting for a gap through the stop at open."""
+    if direction > 0 and open_price <= stop_price:
+        return open_price
+    if direction < 0 and open_price >= stop_price:
+        return open_price
+    return stop_price
+
+
 @dataclass(frozen=True)
 class Plan:
     symbol: str
@@ -196,7 +205,9 @@ def simulate(plan: Plan, rows: list[Candle], higher: list[Candle], start: int, *
         if holding:
             direction = holding["side"]
             if atr_stop_touched(holding["stop"], direction, high=candle.high, low=candle.low):
-                raw = holding["stop"]
+                raw = (holding["stop"] if legacy else atr_stop_fill_price(
+                    holding["stop"], direction, open_price=candle.open,
+                ))
                 price = raw * (1 - direction * slip)
                 exit_rate = taker if legacy or direction < 0 else Decimal("0.00028")
                 fees = holding["entry_fee"] + price * holding["qty"] * exit_rate

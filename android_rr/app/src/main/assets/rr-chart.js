@@ -36,7 +36,7 @@
   let emaCache = new Map();
   let crosshairPoint = null;
   let cursorInstrument = null;
-  let displayOptions = { average: false, reverse: false, xzzb: false, structure: false, ema15ma50:false };
+  let displayOptions = { average: false, averageLine: false, reverse: false, xzzb: false, xzzbMa:false, structure: false, structureLevels:false, ema15ma50:false };
   let vpOptions = { visible: false, fixed: false, rangeKey: '', range: null, selecting: false, onRange: null };
   let vpSelection = null;
   let vpCache = new Map();
@@ -445,10 +445,15 @@
     const allPlottedCandles = displayOptions.average ? heikinAshi(candles) : candles;
     emaCandlesSource = allPlottedCandles;
     const plottedCandles = allPlottedCandles.slice(viewStart, viewStart + visibleCount);
+    const structure = (displayOptions.structure || displayOptions.structureLevels) ? swingStructure(allPlottedCandles) : null;
     const reverseAnchor = Number(candles[0]?.close) || 0;
     const displayPrice = value => displayOptions.reverse && reverseAnchor > 0 && Number(value) > 0 ? reverseAnchor * reverseAnchor / Number(value) : Number(value);
     const values = [];
     for (const bar of plottedCandles) values.push(displayPrice(bar.low), displayPrice(bar.high));
+    if (displayOptions.structureLevels && structure) for (let i=viewStart;i<Math.min(allPlottedCandles.length,viewStart+visibleCandles.length);i++) {
+      if (structure.high[i] != null) values.push(displayPrice(structure.high[i]));
+      if (structure.low[i] != null) values.push(displayPrice(structure.low[i]));
+    }
     const avwapData = avwapOptions.enabled ? calculateAvwap() : null;
     reportAvwapStatus(avwapData?.status || '');
     if (avwapData) for (let i = viewStart; i < viewStart + visibleCandles.length; i++) {
@@ -576,6 +581,36 @@
       chart.appendChild(node('rect', { x: cx - candleWidth / 2, y: topBody, width: candleWidth, height: bodyHeight, rx: .7, fill: color, 'data-candle-ts': bar.ts }));
     }
 
+    if (displayOptions.averageLine && candles.length > 1) {
+      const averageLineCandles = heikinAshi(candles);
+      const first = Math.max(0, viewStart - 1);
+      const last = Math.min(averageLineCandles.length - 1, viewStart + visibleCandles.length);
+      const defs = node('defs');
+      const clipId = 'average-kline-line-clip';
+      const clip = node('clipPath', { id: clipId });
+      clip.appendChild(node('rect', { x: plot.x, y: plot.y, width: plot.w, height: plot.h }));
+      defs.appendChild(clip);
+      chart.appendChild(defs);
+      const group = node('g', { 'clip-path': `url(#${clipId})`, 'data-average-kline-line': '' });
+      const pointX = index => x(index - viewStart);
+      let outline = '';
+      for (let index = first; index <= last; index++) {
+        const px = pointX(index), py = y(Number(averageLineCandles[index].close));
+        outline += `${outline ? ' L' : 'M'}${px.toFixed(2)},${py.toFixed(2)}`;
+      }
+      group.appendChild(node('path', { d: outline, fill: 'none', stroke: colors.surface, 'stroke-width': 5.5, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'pointer-events': 'none' }));
+      for (let index = first + 1; index <= last; index++) {
+        const previous = averageLineCandles[index - 1], current = averageLineCandles[index];
+        group.appendChild(node('line', {
+          x1: pointX(index - 1), y1: y(Number(previous.close)),
+          x2: pointX(index), y2: y(Number(current.close)),
+          stroke: Number(current.close) >= Number(current.open) ? colors.up : colors.down,
+          'stroke-width': 2.4, 'stroke-linecap': 'round', 'pointer-events': 'none'
+        }));
+      }
+      chart.appendChild(group);
+    }
+
     const volumeValues = visibleCandles.map(bar => Math.max(0, Number(bar.volume ?? bar.vol) || 0));
     const maxVolume = Math.max(0, ...volumeValues);
     if (maxVolume > 0) {
@@ -590,12 +625,14 @@
       }
     }
 
-    if (displayOptions.xzzb) {
-      const specs=[[4,8,16,'#facc15'],[6,12,24,'#38bdf8'],[9,18,36,'#c084fc'],[13,26,52,'#fb923c']];
-      for(const [ep,p1,p2,color] of specs){const e=emaSeries(allPlottedCandles,ep),a=smaSeries(allPlottedCandles,p1),b=smaSeries(allPlottedCandles,p2);let path='';for(let i=viewStart;i<Math.min(allPlottedCandles.length,viewStart+visibleCount);i++){if(a[i]==null||b[i]==null)continue;const value=(e[i]+a[i]+b[i])/3;path+=`${path?' L':'M'}${x(i-viewStart).toFixed(2)},${y(value).toFixed(2)}`;}if(path)chart.appendChild(node('path',{d:path,fill:'none',stroke:color,'stroke-width':1.4,opacity:.9,'data-xzzb-var':ep}));}
+    if (displayOptions.xzzbMa) {
+      for(const item of xzzbMaSeries(allPlottedCandles)){let path='';for(let i=viewStart;i<Math.min(allPlottedCandles.length,viewStart+visibleCount);i++){const value=item.values[i];if(value==null)continue;path+=`${path?' L':'M'}${x(i-viewStart).toFixed(2)},${y(value).toFixed(2)}`;}if(path)chart.appendChild(node('path',{d:path,fill:'none',stroke:item.color,'stroke-width':1.4,opacity:.9,'data-xzzb-ma':item.period}));}
     }
     if (displayOptions.structure) {
-      const signals=structureSignals(allPlottedCandles);for(const s of signals){if(s.index<viewStart||s.index>=viewStart+visibleCount)continue;const cx=x(s.index-viewStart),cy=y(s.price);chart.appendChild(node('circle',{cx,cy,r:4,fill:s.up?'#facc15':'#22d3ee',stroke:'#101820','stroke-width':1}));addText(chart,cx,cy+(s.up?-8:15),s.up?'结构多':'结构空','middle',{fill:s.up?'#facc15':'#22d3ee','font-size':9,'font-weight':700});}
+      for(const s of structure?.signals||[]){if(s.index<viewStart||s.index>=viewStart+visibleCount)continue;const cx=x(s.index-viewStart),cy=y(s.price);chart.appendChild(node('circle',{cx,cy,r:4,fill:s.up?'#facc15':'#22d3ee',stroke:'#101820','stroke-width':1}));addText(chart,cx,cy+(s.up?-8:15),s.up?'结构多':'结构空','middle',{fill:s.up?'#facc15':'#22d3ee','font-size':9,'font-weight':700});}
+    }
+    if (displayOptions.structureLevels && structure) {
+      for(const [key,series,color] of [['high',structure.high,'#22d3ee'],['low',structure.low,'#fb7185']]){let path='',last=null;for(let i=viewStart;i<Math.min(allPlottedCandles.length,viewStart+visibleCount);i++){const value=series[i];if(value==null){last=null;continue;}const px=x(i-viewStart),py=y(value);if(last==null)path+=`M${px.toFixed(2)},${py.toFixed(2)}`;else path+=` L${px.toFixed(2)},${y(last).toFixed(2)} L${px.toFixed(2)},${py.toFixed(2)}`;last=value;}if(path)chart.appendChild(node('path',{d:path,fill:'none',stroke:color,'stroke-width':1.2,'stroke-dasharray':'3 3',opacity:.85,'data-structure-level':key}));}
     }
 
     const emaStyles = [
@@ -780,8 +817,10 @@
   }
   function emaSeries(rows,period){const alpha=2/(period+1),out=[];let v=null;for(const row of rows){const c=Number(row.close);v=v==null?c:v+(c-v)*alpha;out.push(v);}return out;}
   function smaSeries(rows,period){const out=[];for(let i=0;i<rows.length;i++){if(i+1<period){out.push(null);continue;}let sum=0;for(let j=i-period+1;j<=i;j++)sum+=Number(rows[j].close);out.push(sum/period);}return out;}
+  function partialSmaSeries(rows,period){const out=[];let sum=0;for(let i=0;i<rows.length;i++){sum+=Number(rows[i].close);if(i>=period)sum-=Number(rows[i-period].close);out.push(sum/Math.min(i+1,period));}return out;}
+  function xzzbMaSeries(rows){return [[4,8,16,'#facc15'],[6,12,24,'#38bdf8'],[9,18,36,'#c084fc'],[13,26,52,'#fb923c']].map(([period,p1,p2,color])=>{const e=emaSeries(rows,period),a=partialSmaSeries(rows,p1),b=partialSmaSeries(rows,p2);return {period,color,values:e.map((value,i)=>(value+a[i]+b[i])/3)};});}
   function xzzbValues(rows){const lows=[],highs=[],a1=[],b1=[];for(let i=0;i<rows.length;i++){let lo=Infinity,hi=-Infinity;for(let j=Math.max(0,i-29);j<=i;j++){lo=Math.min(lo,Number(rows[j].low));hi=Math.max(hi,Number(rows[j].high));}lows.push(lo);highs.push(hi);const span=hi-lo,c=Number(rows[i].close);a1.push(span>0?(c-lo)/span*10000:0);b1.push(span>0?(hi-c)/span*10000:0);}const ema=(values,p)=>{let v=null;return values.map(n=>(v=v==null?n:v+(n-v)*2/(p+1)));};const a=ema(a1,2),b=ema(b1,250),e50=emaSeries(rows,50);return {colors:rows.map((r,i)=>a[i]>=b[i]&&Number(r.close)>=e50[i])};}
-  function structureSignals(rows){const signals=[];let swingH=null,swingL=null,state=0;for(let i=4;i<rows.length;i++){const pi=i-2,w=rows.slice(i-4,i+1),ph=Number(rows[pi].high),pl=Number(rows[pi].low);if(w.filter(r=>Number(r.high)===ph).length===1&&w.every(r=>ph>=Number(r.high)))swingH=ph;if(w.filter(r=>Number(r.low)===pl).length===1&&w.every(r=>pl<=Number(r.low)))swingL=pl;const c=Number(rows[i].close),up=swingH!=null&&c>swingH,down=swingL!=null&&c<swingL;if(up!==down&&((up?1:-1)!==state)){state=up?1:-1;signals.push({index:i,price:up?Number(rows[i].low):Number(rows[i].high),up});}}return signals;}
+  function swingStructure(rows){const high=[],low=[],signals=[];let swingH=null,swingL=null,state=0;for(let i=0;i<rows.length;i++){if(i>=4){const pi=i-2,w=rows.slice(i-4,i+1),ph=Number(rows[pi].high),pl=Number(rows[pi].low);if(w.filter(r=>Number(r.high)===ph).length===1&&w.every(r=>ph>=Number(r.high)))swingH=ph;if(w.filter(r=>Number(r.low)===pl).length===1&&w.every(r=>pl<=Number(r.low)))swingL=pl;const c=Number(rows[i].close),up=swingH!=null&&c>swingH,down=swingL!=null&&c<swingL;if(up!==down&&((up?1:-1)!==state)){state=up?1:-1;signals.push({index:i,price:up?Number(rows[i].low):Number(rows[i].high),up});}}high.push(swingH);low.push(swingL);}return {high,low,signals};}
 
   function avwapBarAt(event) {
     if (!bounds) return null;

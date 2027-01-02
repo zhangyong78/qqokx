@@ -78,7 +78,10 @@
         if(!row.isAlgo){const exits=Array.isArray(row.attachAlgoOrds)?row.attachAlgoOrds:[];const parts=exits.flatMap(x=>[['止盈',x.tpTriggerPx,x.tpTriggerPxType],['止损',x.slTriggerPx,x.slTriggerPxType]].filter(([,px])=>Number(px)>0).map(([label,px,type])=>label+' '+fmt(px)+' ('+(type||'last')+')'));if(parts.length){const detail=document.createElement('div');detail.className='rr-order-stats';detail.textContent='附带止盈止损 · '+parts.join(' · ')+' · 入场成交后生效';card.append(detail);}}
         const actions=document.createElement('div');actions.className='rr-order-actions';
         const eligible=String(text(row,'instId','symbol')||'').endsWith('-USDT-SWAP')&&!!id&&['buy','sell'].includes(side)&&row.ordType==='limit';
-        if(row.isAlgo&&['conditional','oco'].includes(row.ordType)&&row.state==='live'&&String(row.instId||'').endsWith('-USDT-SWAP')){
+        if(row.isAlgo&&row.ordType==='trigger'&&row.state==='live'&&String(row.instId||'').endsWith('-USDT-SWAP')){
+          actions.innerHTML='<button type="button" class="danger" data-order-action="cancel-trigger" data-ord-id="'+esc(id)+'">撤销计划委托</button>';
+        }
+        else if(row.isAlgo&&['conditional','oco'].includes(row.ordType)&&row.state==='live'&&String(row.instId||'').endsWith('-USDT-SWAP')){
           actions.innerHTML='<button type="button" data-order-action="protection-edit" data-field="slTriggerPx" data-ord-id="'+esc(id)+'">改止损</button><button type="button" data-order-action="protection-edit" data-field="tpTriggerPx" data-ord-id="'+esc(id)+'">改止盈</button><button type="button" data-order-action="protection-breakeven" data-ord-id="'+esc(id)+'">止损到保本（含双向费）</button><button type="button" data-order-action="protection-r1" data-ord-id="'+esc(id)+'">止损到 1R</button><button type="button" data-order-action="protection-r2" data-ord-id="'+esc(id)+'">止损到 2R</button><input aria-label="N 倍 R" type="number" min="0.1" max="20" step="0.1" value="3" data-r-multiple style="width:58px"><button type="button" data-order-action="protection-rn" data-ord-id="'+esc(id)+'">止损到 N R</button>';
         }
         else if(follow){actions.innerHTML='<button type="button" class="follow-stop" data-order-action="stop-follow" data-ord-id="'+esc(id)+'">停止跟随</button>';}
@@ -108,6 +111,7 @@
     async begin(action,ordId,field,button){
       if(this.busy)return; const revision=this.context()?.accountRevision; const row=this.rowIndex.get(String(ordId))||this.rows.find(r=>String(text(r,'ordId','orderId','id'))===String(ordId)); if(!row)return;
       if(row.isAlgo){if(action==='protection-edit')return this.editProtection(row,field,'manual',null,revision);if(action.startsWith('protection-')){const mode=action.slice('protection-'.length);const multiple=mode==='rn'?button?.parentElement?.querySelector('[data-r-multiple]')?.value:null;return this.previewProtection(row,'slTriggerPx',mode,multiple,revision);}}
+      if(row.isAlgo&&action==='cancel-trigger')return this.cancelTrigger(row,revision);
       if(action==='stop-follow')return this.stopFollow(row,revision);
       if(action==='amend')return this.amend(row,revision);
       if(action==='chase')return this.startFollow(row,revision);
@@ -147,6 +151,14 @@
       }catch(error){if(this.accountCurrent(revision))this.setStatus(error?.message||'止盈止损预览失败',true);}finally{this.busy=false;}
     }
     show(title,body,buttons){this.ensureDialog();this.dialog.querySelector('.rr-order-dialog-body').innerHTML='<h3>'+esc(title)+'</h3>'+body;const actions=this.dialog.querySelector('.rr-order-dialog-actions');actions.replaceChildren();for(const spec of buttons){const b=document.createElement('button');b.type='button';b.textContent=spec.label;b.className=spec.className||'';b.onclick=spec.onClick;actions.append(b);}this.dialog.showModal();}
+    async cancelTrigger(row,revision){
+      this.busy=true;this.setStatus('正在核对活动计划委托…');
+      try{const plan=await this.callNative('previewTriggerCancel',{instId:row.instId,algoId:row.algoId,accountRevision:revision});if(!this.accountCurrent(revision))return;
+        this.show('撤销计划委托','<p>'+esc(row.instId)+' · '+esc(row.side==='buy'?'买入':'卖出')+'</p><p>触发价 '+esc(fmt(row.triggerPx))+' · 触发后委托价 '+esc(fmt(row.orderPx))+'</p><p>数量 '+esc(fmt(row.sz))+' 张</p>',[
+          {label:'返回',onClick:()=>this.dialog.close()},{label:'进入系统确认',className:'primary',onClick:async()=>{this.dialog.close();const result=await this.callNative('submitTriggerCancel',{previewId:plan.previewId,accountRevision:revision});if(!this.accountCurrent(revision))return;if(result?.ok===false)throw new Error(result.message||'撤销失败');this.setStatus('请在系统确认框中再次核对');}}
+        ]);
+      }catch(error){if(this.accountCurrent(revision))this.setStatus(error?.message||'撤销预览失败',true);}finally{this.busy=false;}
+    }
     async amend(row,revision){
       const px=text(row,'px','price'); const id=text(row,'ordId','orderId','id');
       this.show('改单（改价格）','<p>'+esc(text(row,'instId','symbol'))+' · 当前委托价 '+esc(fmt(px))+'</p><label>新委托价<input id="rr-amend-price" type="number" step="any" inputmode="decimal" value="'+esc(px)+'"></label>',[

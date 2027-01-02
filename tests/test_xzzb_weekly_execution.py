@@ -25,6 +25,10 @@ class FakeClient:
         self.order_status_queries = []
         self.position = None
         self.stop_orders = {}
+        self.cancel_calls = []
+        self.cancel_fails = False
+        self.amend_calls = []
+        self.amend_fails = False
 
     def get_account_config(self, *args, **kwargs):
         return SimpleNamespace(position_mode="net_mode", raw={"uid": "mock-account"})
@@ -64,8 +68,20 @@ class FakeClient:
             "ordType": "conditional",
             "slOrdPx": "-1",
             "reduceOnly": True,
-            "cxlOnClosePos": True,
         }
+        return SimpleNamespace(ord_id=f"algo-{algo_cl_ord_id}", cl_ord_id=algo_cl_ord_id)
+
+    def cancel_algo_order(self, credentials, *, environment, inst_id, algo_cl_ord_id):
+        self.cancel_calls.append(algo_cl_ord_id)
+        if self.cancel_fails:
+            raise RuntimeError("cancel not confirmed")
+        self.stop_orders[algo_cl_ord_id]["state"] = "canceled"
+
+    def amend_algo_order(self, credentials, *, environment, inst_id, algo_cl_ord_id, new_size):
+        self.amend_calls.append((algo_cl_ord_id, new_size))
+        if self.amend_fails:
+            raise RuntimeError("amend not confirmed")
+        self.stop_orders[algo_cl_ord_id]["sz"] = str(new_size)
         return SimpleNamespace(ord_id=f"algo-{algo_cl_ord_id}", cl_ord_id=algo_cl_ord_id)
 
     def place_simple_order(self, credentials, config, **kwargs):
@@ -153,6 +169,18 @@ class StopAfterWait:
         return True
 
 
+class StopAfterSecondWait(StopAfterWait):
+    def __init__(self):
+        super().__init__()
+        self.wait_count = 0
+
+    def wait(self, timeout=None):
+        self.wait_count += 1
+        if self.wait_count == 1:
+            return False
+        return super().wait(timeout)
+
+
 class TestXzzbWeeklyLiveExecution(unittest.TestCase):
     def setUp(self):
         self.instrument = SimpleNamespace(
@@ -216,6 +244,98 @@ class TestXzzbWeeklyLiveExecution(unittest.TestCase):
             include_algo=False,
         )
 
+    def test_incomplete_order_read_waits_without_processing_signal(self):
+        client = FakeClient()
+
+        def failed_pending_read(*args, complete_types=None, errors=None, **kwargs):
+            errors.append(("SWAP", "HTTP 403: Cloudflare 拒绝请求或要求验证"))
+            return []
+
+        client.get_pending_orders = failed_pending_read
+        engine, state = self._run_once(
+            client, {"bar": "1D", "atr_period": 10, "startup_entry_skip_pending": False},
+        )
+
+        self.assertEqual(engine.requested_bars, [])
+        self.assertEqual(client.calls, [])
+        self.assertNotIn("last_ts", state)
+        self.assertTrue(any("委托读取未完成" in message and "等待重读" in message for message in engine.logs))
+
+    def test_permanent_okx_code_50119_remains_manual_check(self):
+        client = FakeClient()
+
+        def permanent_error(*args, complete_types=None, errors=None, **kwargs):
+            errors.append(("SWAP", "OKX API error code=50119 msg=permission denied"))
+            return []
+
+        client.get_pending_orders = permanent_error
+        with self.assertRaisesRegex(RuntimeError, "50119"):
+            self._run_once(
+                client, {"bar": "1D", "atr_period": 10, "startup_entry_skip_pending": False},
+            )
+        self.assertEqual(client.calls, [])
+
+    def test_transient_algo_read_incompleteness_retries_then_recovers(self):
+        client = FakeClient()
+        read_count = 0
+
+        def fail_then_succeed(*args, errors=None, complete_types=None, **kwargs):
+            nonlocal read_count
+            read_count += 1
+            if read_count == 1:
+                errors.append(("conditional", "HTTP 502 Bad Gateway"))
+                return []
+            complete_types.update({"conditional", "oco", "trigger", "move_order_stop"})
+            return []
+
+        client._fetch_algo_orders = fail_then_succeed
+        engine, state = self._run_once(
+            client, {"bar": "1D", "atr_period": 10, "startup_entry_skip_pending": False},
+            stop_event=StopAfterSecondWait(),
+        )
+
+        self.assertEqual(read_count, 2)
+        self.assertTrue(engine.requested_bars)
+        self.assertIn("last_ts", state)
+        self.assertTrue(any("委托读取已恢复" in message for message in engine.logs))
+
+    def test_transient_order_read_recovers_and_resumes_after_reread(self):
+        client = FakeClient()
+        read_count = 0
+
+        def fail_then_succeed(*args, complete_types=None, errors=None, **kwargs):
+            nonlocal read_count
+            read_count += 1
+            if read_count == 1:
+                errors.append(("SWAP", "HTTP 429 rate limit"))
+                return []
+            complete_types.add("SWAP")
+            return []
+
+        client.get_pending_orders = fail_then_succeed
+        engine, state = self._run_once(
+            client, {"bar": "1D", "atr_period": 10, "startup_entry_skip_pending": False},
+            stop_event=StopAfterSecondWait(),
+        )
+
+        self.assertEqual(read_count, 2)
+        self.assertTrue(engine.requested_bars)
+        self.assertTrue(any("委托读取已恢复 | 状态=等待信号" in message for message in engine.logs))
+        self.assertIn("last_ts", state)
+
+    def test_confirmed_manual_order_remains_blocking(self):
+        client = FakeClient()
+        client.get_pending_orders = lambda *args, complete_types=None, **kwargs: (
+            complete_types.add("SWAP") or [SimpleNamespace(inst_id=self.instrument.inst_id)]
+        )
+
+        with self.assertRaisesRegex(RuntimeError, "普通活动委托，需人工核查"):
+            self._run_once(
+                client, {"bar": "1D", "atr_period": 10, "startup_entry_skip_pending": False},
+            )
+
+        self.assertEqual(client.calls, [])
+
     def test_missing_order_is_checked_once_against_pending_and_history_then_preserved(self):
         client = SimpleNamespace(
             get_pending_orders=Mock(return_value=[]),
@@ -233,8 +353,10 @@ class TestXzzbWeeklyLiveExecution(unittest.TestCase):
         client.get_pending_orders.assert_called_once()
         client.get_order_history.assert_called_once()
 
-    def _run_once(self, client, state=None, target=1, manual=None):
+    def _run_once(self, client, state=None, target=1, manual=None, stop_event=None):
         engine = FakeEngine(client)
+        if stop_event is not None:
+            engine._stop_event = stop_event
         if manual is not None:
             engine.manual = manual
         with tempfile.TemporaryDirectory() as directory:
@@ -302,9 +424,248 @@ class TestXzzbWeeklyLiveExecution(unittest.TestCase):
                 self.assertEqual(D(raw["slTriggerPx"]), expected_stop)
                 self.assertEqual(raw["slTriggerPxType"], "mark")
                 self.assertTrue(raw["reduceOnly"])
-                self.assertTrue(raw["cxlOnClosePos"])
+                self.assertNotIn("cxlOnClosePos", raw)
                 self.assertEqual(state["owned"]["atr_at_entry"], "1")
                 self.assertEqual(state["owned"]["stop_price"], str(expected_stop))
+
+    def test_stop_readback_allows_omitted_optional_cancel_on_close_but_rejects_false(self):
+        stop_id = "xzzbsl000000001"
+        base_raw = {
+            "instId": self.instrument.inst_id, "algoClOrdId": stop_id,
+            "state": "live", "side": "sell", "sz": "1",
+            "slTriggerPx": "97", "slTriggerPxType": "mark",
+            "ordType": "conditional", "slOrdPx": "-1", "reduceOnly": "true",
+        }
+        for optional_value, should_pass in ((None, True), ("false", False)):
+            with self.subTest(cxlOnClosePos=optional_value):
+                client = FakeClient()
+                raw = dict(base_raw)
+                if optional_value is not None:
+                    raw["cxlOnClosePos"] = optional_value
+                client.stop_orders[stop_id] = raw
+                engine = FakeEngine(client)
+                owned = {
+                    "side": "long", "qty": "1", "price": "100", "atr_at_entry": "1",
+                    "stop_algo_cl_ord_id": stop_id, "stop_price": "97",
+                }
+                with tempfile.TemporaryDirectory() as directory:
+                    base = Path(directory) / "state"
+                    if should_pass:
+                        self.assertEqual(
+                            live._ensure_atr_stop(engine, self.credentials, self.config,
+                                                  self.instrument, base, {"owned": owned}, owned, D("1")),
+                            stop_id,
+                        )
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "参数与持仓不一致"):
+                            live._ensure_atr_stop(engine, self.credentials, self.config,
+                                                  self.instrument, base, {"owned": owned}, owned, D("1"))
+                self.assertEqual(client.cancel_calls, [])
+
+    def test_full_exit_cancels_only_owned_stop_before_discarding_ownership(self):
+        client = FakeClient()
+        client.position = SimpleNamespace(
+            inst_id=self.instrument.inst_id, position=D("1"), pos_side="net",
+            avg_price=D("100"), raw={"posId": "p1", "cTime": "1000"},
+        )
+        stop_id = "xzzbsl000000001"
+        client.stop_orders[stop_id] = {
+            "instId": self.instrument.inst_id, "algoClOrdId": stop_id, "state": "live",
+            "side": "sell", "sz": "1", "slTriggerPx": "97", "slTriggerPxType": "mark",
+            "ordType": "conditional", "slOrdPx": "-1", "reduceOnly": True,
+        }
+        _engine, state = self._run_once(client, state={
+            "bar": "1D", "atr_period": 10, "startup_entry_skip_pending": False,
+            "owned": {"side": "long", "qty": "1", "price": "100", "atr_at_entry": "1",
+                      "stop_algo_cl_ord_id": stop_id, "stop_price": "97"},
+        }, target=0)
+        self.assertEqual(client.cancel_calls, [stop_id])
+        self.assertEqual([call["reduce_only"] for call in client.calls], [True])
+        self.assertNotIn("owned", state)
+        self.assertNotIn("pending", state)
+
+    def test_stop_cancel_failure_keeps_exit_intent_and_recovery_does_not_repeat_close(self):
+        client = FakeClient()
+        client.position = SimpleNamespace(
+            inst_id=self.instrument.inst_id, position=D("1"), pos_side="net",
+            avg_price=D("100"), raw={"posId": "p1", "cTime": "1000"},
+        )
+        stop_id = "xzzbsl000000001"
+        client.stop_orders[stop_id] = {
+            "instId": self.instrument.inst_id, "algoClOrdId": stop_id, "state": "live",
+            "side": "sell", "sz": "1", "slTriggerPx": "97", "slTriggerPxType": "mark",
+            "ordType": "conditional", "slOrdPx": "-1", "reduceOnly": True,
+        }
+        client.cancel_fails = True
+        initial = {
+            "bar": "1D", "confirmation_bar": "1W", "atr_period": 10,
+            "startup_entry_skip_pending": False,
+            "owned": {"side": "long", "qty": "1", "price": "100", "atr_at_entry": "1",
+                      "stop_algo_cl_ord_id": stop_id, "stop_price": "97"},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory) / "state"
+            live.write_state(base, initial)
+            with patch.object(live, "state_path", return_value=base), \
+                 patch("okx_quant.live_instrument_lock.state_dir_path", return_value=Path(directory)), \
+                 patch("okx_quant.strategies.xzzb_weekly.aligned_targets", return_value=[0]), \
+                 patch("okx_quant.indicators.atr", return_value=[D("1")] * 300):
+                with self.assertRaisesRegex(RuntimeError, "cancel not confirmed"):
+                    live.run(FakeEngine(client), self.credentials, self.config,
+                             self.signal_instrument, self.instrument)
+                pending = live.read_state(base)
+                self.assertEqual(pending["pending"]["kind"], "exit")
+                self.assertEqual(pending["owned"]["qty"], "1")
+                self.assertEqual(len(client.calls), 1)
+                client.cancel_fails = False
+                live.run(FakeEngine(client), self.credentials, self.config,
+                         self.signal_instrument, self.instrument)
+                recovered = live.read_state(base)
+        self.assertEqual(len(client.calls), 1)
+        self.assertNotIn("owned", recovered)
+        self.assertNotIn("pending", recovered)
+
+    def _partial_exit_state(self, client, base, *, stop_state="live"):
+        stop_id = "xzzbsl-owned-partial"
+        client.position = SimpleNamespace(
+            # One contract remains owned by XZZB and one belongs to SAR.
+            inst_id=self.instrument.inst_id, position=D("2"), pos_side="net",
+            avg_price=D("100"), raw={"posId": "p1", "cTime": "1000"},
+        )
+        client.stop_orders[stop_id] = {
+            "instId": self.instrument.inst_id, "algoClOrdId": stop_id, "state": stop_state,
+            "side": "sell", "sz": "2", "slTriggerPx": "97", "slTriggerPxType": "mark",
+            "ordType": "conditional", "slOrdPx": "-1", "reduceOnly": True,
+        }
+        exit_id = "xzzbexit-partial"
+        client.statuses[exit_id] = SimpleNamespace(
+            state="filled", filled_size=D("1"), avg_price=D("100"),
+            raw={"fillTime": "2000"},
+        )
+        state = {
+            "bar": "1D", "confirmation_bar": "1W", "atr_period": 10,
+            "owned": {"side": "long", "qty": "2", "price": "100", "atr_at_entry": "1",
+                      "stop_algo_cl_ord_id": stop_id, "stop_price": "97"},
+            "pending": {"kind": "exit", "client_id": exit_id},
+        }
+        live.write_state(base, state)
+        return state, stop_id
+
+    def test_partial_exit_persists_old_qty_then_resizes_stop_to_remaining_quantity(self):
+        client = FakeClient()
+        engine = FakeEngine(client)
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory) / "state"
+            state, old_stop_id = self._partial_exit_state(client, base)
+            owned = live._reconcile(engine, self.credentials, self.config, self.instrument, base, state)
+            persisted = live.read_state(base)
+            self.assertEqual(owned["qty"], "1")
+            self.assertNotIn("stop_resize_from_qty", owned)
+            self.assertNotIn("pending", persisted)
+            self.assertEqual(persisted["owned"]["qty"], "1")
+            self.assertNotIn("stop_resize_from_qty", persisted["owned"])
+
+            new_stop_id = live._ensure_atr_stop(
+                engine, self.credentials, self.config, self.instrument, base, state, owned, D("1"),
+            )
+            self.assertEqual(client.cancel_calls, [])
+            self.assertEqual(client.amend_calls, [(old_stop_id, D("1"))])
+            self.assertEqual(new_stop_id, old_stop_id)
+            self.assertEqual(client.stop_orders[new_stop_id]["state"], "live")
+            self.assertEqual(client.stop_orders[new_stop_id]["sz"], "1")
+            self.assertEqual(client.position.position, D("2"))
+            self.assertNotIn("stop_resize_from_qty", live.read_state(base)["owned"])
+
+    def test_partial_exit_stop_resize_cancel_failure_recovers_exact_remainder(self):
+        client = FakeClient()
+        client.amend_fails = True
+        engine = FakeEngine(client)
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory) / "state"
+            state, old_stop_id = self._partial_exit_state(client, base)
+            with self.assertRaisesRegex(RuntimeError, "amend not confirmed"):
+                live._reconcile(engine, self.credentials, self.config, self.instrument, base, state)
+            interrupted = live.read_state(base)["owned"]
+            self.assertEqual(interrupted["qty"], "1")
+            self.assertEqual(interrupted["stop_resize_from_qty"], "2")
+            self.assertEqual(interrupted["stop_algo_cl_ord_id"], old_stop_id)
+            self.assertEqual(client.stop_orders[old_stop_id]["state"], "live")
+            self.assertEqual(client.stop_orders[old_stop_id]["sz"], "2")
+
+            client.amend_fails = False
+            recovered_state = live.read_state(base)
+            recovered_owned = recovered_state["owned"]
+            live._reconcile(engine, self.credentials, self.config, self.instrument, base, recovered_state)
+            new_stop_id = live._ensure_atr_stop(
+                engine, self.credentials, self.config, self.instrument, base,
+                recovered_state, recovered_owned, D("1"),
+            )
+        self.assertEqual(client.cancel_calls, [])
+        self.assertEqual(client.amend_calls, [(old_stop_id, D("1")), (old_stop_id, D("1"))])
+        self.assertEqual(new_stop_id, old_stop_id)
+        self.assertEqual(client.stop_orders[new_stop_id]["sz"], "1")
+        self.assertEqual(client.stop_orders[new_stop_id]["state"], "live")
+
+    def test_runtime_restart_retries_partial_stop_amend_without_another_close_order(self):
+        client = FakeClient()
+        client.amend_fails = True
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory) / "state"
+            initial, old_stop_id = self._partial_exit_state(client, base)
+            runtime_patches = (
+                patch.object(live, "state_path", return_value=base),
+                patch("okx_quant.live_instrument_lock.state_dir_path", return_value=Path(directory)),
+                patch("okx_quant.strategies.xzzb_weekly.aligned_targets", return_value=[1]),
+                patch("okx_quant.indicators.atr", return_value=[D("1")] * 300),
+            )
+            with runtime_patches[0], runtime_patches[1], runtime_patches[2], runtime_patches[3]:
+                with self.assertRaisesRegex(RuntimeError, "amend not confirmed"):
+                    live.run(FakeEngine(client), self.credentials, self.config,
+                             self.signal_instrument, self.instrument)
+            interrupted = live.read_state(base)
+            self.assertNotIn("pending", interrupted)
+            self.assertEqual(interrupted["owned"]["qty"], "1")
+            self.assertEqual(interrupted["owned"]["stop_resize_from_qty"], "2")
+            self.assertEqual(client.stop_orders[old_stop_id]["state"], "live")
+            self.assertEqual(client.stop_orders[old_stop_id]["sz"], "2")
+
+            client.amend_fails = False
+            runtime_patches = (
+                patch.object(live, "state_path", return_value=base),
+                patch("okx_quant.live_instrument_lock.state_dir_path", return_value=Path(directory)),
+                patch("okx_quant.strategies.xzzb_weekly.aligned_targets", return_value=[1]),
+                patch("okx_quant.indicators.atr", return_value=[D("1")] * 300),
+            )
+            with runtime_patches[0], runtime_patches[1], runtime_patches[2], runtime_patches[3]:
+                live.run(FakeEngine(client), self.credentials, self.config,
+                         self.signal_instrument, self.instrument)
+            recovered = live.read_state(base)
+        self.assertEqual(client.calls, [])
+        self.assertEqual(client.stop_orders[old_stop_id]["state"], "live")
+        self.assertEqual(client.stop_orders[old_stop_id]["sz"], "1")
+        self.assertEqual(client.position.position, D("2"))
+        self.assertNotIn("stop_resize_from_qty", recovered["owned"])
+        self.assertEqual(recovered["owned"]["qty"], "1")
+
+    def test_exchange_canceled_old_stop_is_recreated_only_with_resize_marker(self):
+        client = FakeClient()
+        engine = FakeEngine(client)
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory) / "state"
+            state, old_stop_id = self._partial_exit_state(client, base, stop_state="canceled")
+            # The already confirmed partial exit was checkpointed before the stop
+            # was auto-canceled by the exchange.
+            state["pending"] = {}
+            state["owned"]["qty"] = "1"
+            state["owned"]["stop_resize_from_qty"] = "2"
+            live.write_state(base, state)
+            owned = live._reconcile(engine, self.credentials, self.config, self.instrument, base, state)
+            new_stop_id = live._ensure_atr_stop(
+                engine, self.credentials, self.config, self.instrument, base, state, owned, D("1"),
+            )
+        self.assertNotEqual(new_stop_id, old_stop_id)
+        self.assertEqual(client.stop_orders[new_stop_id]["sz"], "1")
+        self.assertEqual(client.cancel_calls, [])
 
     def test_intraday_live_execution_uses_closed_daily_confirmation(self):
         for bar, period in (("1H", 20), ("4H", 14)):
@@ -470,6 +831,53 @@ class TestXzzbWeeklyLiveExecution(unittest.TestCase):
             self.assertTrue(stop["reduceOnly"])
             self.assertTrue(any("已收盘1D同色过滤" in message for message in engine.logs))
 
+            # A position opened after the legacy recovery change must remain
+            # recoverable on restart, without adopting the historical position.
+            self.assertEqual(state["owned"]["entry_record_revision"], 2)
+            recovered = run_cycle(1)
+            self.assertEqual(recovered["owned"], state["owned"])
+            self.assertEqual(len(client.calls), 1)
+
+    def test_legacy_bnb_requires_own_fill_and_own_working_stop(self):
+        from okx_quant.client_order_id import new_strategy_order_id
+
+        symbol = "BNB-USDT-SWAP"
+        def order_id(role, session="S1"):
+            return new_strategy_order_id(session_id=session, strategy_name="XZZB B", role=role)
+
+        stop_id = order_id("xzzbsl")
+        owned = dict(side="long", qty="1", price="600", fill_time="2000",
+                     stop_algo_cl_ord_id=stop_id, stop_price="597")
+        entry = SimpleNamespace(
+            inst_id=symbol, filled_size=D("1"), avg_price=D("600"), side="buy",
+            td_mode="cross", client_order_id=order_id("entry"), state="filled", raw={"fillTime": "2000"},
+        )
+        raw_stop = dict(
+            algoClOrdId=stop_id, instId=symbol, state="live", ordType="conditional", slOrdPx="-1",
+            side="sell", reduceOnly="true", slTriggerPxType="mark", slTriggerPx="597", sz="1",
+        )
+        client = SimpleNamespace(get_order_history=Mock(return_value=[entry]),
+                                 get_order_algo=Mock(return_value=raw_stop))
+        engine = SimpleNamespace(_client=client, _session_id="S1", _strategy_name="XZZB B")
+        instrument = SimpleNamespace(inst_id=symbol, inst_type="SWAP")
+        positions = [SimpleNamespace(position=D("2"), mgn_mode="cross", pos_side="net", raw={"cTime": "1000"})]
+        config = SimpleNamespace(environment="demo", tp_sl_trigger_type="mark", trade_mode="cross")
+
+        def matches():
+            return live._legacy_bnb_matches_exchange(engine, self.credentials, config, instrument, owned, positions)
+
+        self.assertTrue(matches())
+        raw_stop["sz"] = "2"
+        self.assertFalse(matches())
+        raw_stop["sz"] = "1"
+        client.get_order_history.return_value = [
+            entry, SimpleNamespace(inst_id=symbol, filled_size=D("1"), side="sell", raw={"fillTime": "3000"}),
+        ]
+        self.assertFalse(matches())
+        client.get_order_history.return_value = [entry]
+        entry.client_order_id = order_id("entry", "S2")
+        self.assertFalse(matches())
+
     def test_bnb_historical_position_is_not_adopted_when_exchange_still_has_position(self):
         client = FakeClient(inst_id="BNB-USDT-SWAP")
         client.position = SimpleNamespace(
@@ -502,7 +910,7 @@ class TestXzzbWeeklyLiveExecution(unittest.TestCase):
 
             self.assertEqual(client.calls, [])
             self.assertEqual(live.read_state(base)["owned"], old_state["owned"])
-            self.assertTrue(any("请人工核查后再启动" in message for message in engine.logs))
+            self.assertTrue(any("原成交或保护单无法核验" in message for message in engine.logs))
 
     def test_flat_exchange_keeps_state_when_strategy_stop_is_still_live(self):
         client = FakeClient()

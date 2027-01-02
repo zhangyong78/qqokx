@@ -9,7 +9,7 @@ from okx_quant.models import Instrument
 from okx_quant.pricing import snap_to_increment
 
 Direction = Literal["long", "short"]
-EntryExecutionMode = Literal["limit", "market", "chase_best_quote"]
+EntryExecutionMode = Literal["limit", "market", "chase_best_quote", "trigger"]
 ManagementMode = Literal["fixed_tp", "trail_after_1r", "trail_after_2r", "trail_after_3r"]
 OrderChannel = Literal["order", "algo"]
 TriggerPriceType = Literal["last", "mark", "index"]
@@ -61,6 +61,7 @@ class RRTradePlan:
     trigger_price_type: TriggerPriceType
     risk_amount: Decimal
     entry_price: Decimal
+    trigger_limit_price: Decimal | None
     stop_loss_price: Decimal
     take_profit_price: Decimal
     management_trigger_price: Decimal | None
@@ -91,6 +92,7 @@ class RRTradePlan:
             "trigger_price_type": self.trigger_price_type,
             "risk_amount": _decimal_to_text(self.risk_amount),
             "entry_price": _decimal_to_text(self.entry_price),
+            "trigger_limit_price": _decimal_to_text(self.trigger_limit_price),
             "stop_loss_price": _decimal_to_text(self.stop_loss_price),
             "take_profit_price": _decimal_to_text(self.take_profit_price),
             "management_trigger_price": _decimal_to_text(self.management_trigger_price),
@@ -124,6 +126,7 @@ class RRTradePlan:
             trigger_price_type=_normalize_trigger_price_type(payload.get("trigger_price_type")),
             risk_amount=_parse_decimal(payload.get("risk_amount")) or Decimal("0"),
             entry_price=_parse_decimal(payload.get("entry_price")) or Decimal("0"),
+            trigger_limit_price=_parse_decimal(payload.get("trigger_limit_price")),
             stop_loss_price=_parse_decimal(payload.get("stop_loss_price")) or Decimal("0"),
             take_profit_price=_parse_decimal(payload.get("take_profit_price")) or Decimal("0"),
             management_trigger_price=_parse_decimal(payload.get("management_trigger_price")),
@@ -292,6 +295,7 @@ def build_rr_trade_plan(
     stop_loss_price: Decimal,
     direct_take_profit_r: Decimal,
     round_trip_fee_rate: Decimal,
+    trigger_limit_price: Decimal | None = None,
     created_at: datetime | None = None,
     notification_events: dict[str, bool] | None = None,
     source: str = "rr",
@@ -311,7 +315,20 @@ def build_rr_trade_plan(
     if instrument.lot_size <= 0 or instrument.min_size <= 0:
         raise ValueError("instrument lot_size and min_size must be positive")
 
-    risk_per_contract = abs(entry_price - stop_loss_price) * _instrument_price_delta_multiplier(instrument)
+    sizing_entry = entry_price
+    normalized_mode_for_entry = _normalize_entry_execution_mode(entry_execution_mode)
+    if normalized_mode_for_entry == "trigger" and trigger_limit_price is not None:
+        tick = instrument.tick_size if instrument.tick_size > 0 else Decimal("0.1")
+        entry_price = snap_to_increment(entry_price, tick, "nearest")
+        trigger_limit_price = snap_to_increment(trigger_limit_price, tick, "nearest")
+        if trigger_limit_price <= 0:
+            raise ValueError("trigger_limit_price must be positive")
+        if normalized_direction == "long" and entry_price - trigger_limit_price < tick:
+            raise ValueError("long trigger entry requires the post-trigger limit below the trigger price")
+        if normalized_direction == "short" and trigger_limit_price - entry_price < tick:
+            raise ValueError("short trigger entry requires the post-trigger limit above the trigger price")
+        sizing_entry = max(entry_price, trigger_limit_price) if normalized_direction == "long" else min(entry_price, trigger_limit_price)
+    risk_per_contract = abs(sizing_entry - stop_loss_price) * _instrument_price_delta_multiplier(instrument)
     if risk_per_contract <= 0:
         raise ValueError("risk_per_contract must be positive")
 
@@ -321,8 +338,8 @@ def build_rr_trade_plan(
         raise ValueError("risk_amount is too small for the instrument minimum size")
 
     actual_risk_amount = contract_size * risk_per_contract
-    base_size = _snap_optional_display(_estimate_base_exposure(instrument, contract_size, entry_price))
-    notional_usdt = _snap_optional_display(_estimate_notional_usd(instrument, contract_size, entry_price))
+    base_size = _snap_optional_display(_estimate_base_exposure(instrument, contract_size, sizing_entry))
+    notional_usdt = _snap_optional_display(_estimate_notional_usd(instrument, contract_size, sizing_entry))
 
     normalized_mode = _normalize_management_mode(management_mode)
     tp_r = Decimal("1") if normalized_mode == "fixed_tp" else direct_take_profit_r
@@ -334,7 +351,7 @@ def build_rr_trade_plan(
 
     tick_size = instrument.tick_size if instrument.tick_size > 0 else Decimal("0.1")
     take_profit_price = _target_price(
-        entry_price=entry_price,
+        entry_price=sizing_entry,
         stop_loss_price=stop_loss_price,
         direction=normalized_direction,
         r_multiplier=tp_r,
@@ -363,6 +380,7 @@ def build_rr_trade_plan(
         trigger_price_type=_normalize_trigger_price_type(trigger_price_type),
         risk_amount=risk_amount,
         entry_price=entry_price,
+        trigger_limit_price=trigger_limit_price if _normalize_entry_execution_mode(entry_execution_mode) == "trigger" else None,
         stop_loss_price=stop_loss_price,
         take_profit_price=take_profit_price,
         management_trigger_price=management_trigger_price,
@@ -400,6 +418,8 @@ def _normalize_entry_execution_mode(value: object) -> EntryExecutionMode:
         return "market"
     if normalized == "chase_best_quote":
         return "chase_best_quote"
+    if normalized == "trigger":
+        return "trigger"
     return "limit"
 
 

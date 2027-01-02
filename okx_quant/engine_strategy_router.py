@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from okx_quant.models import Credentials, StrategyConfig
+from okx_quant.okx_client import OkxApiError
 from okx_quant.strategy_runtime_registry import get_strategy_runtime_profile
 
 if TYPE_CHECKING:
@@ -34,6 +35,37 @@ class EngineStrategyRouter:
             if trade_instrument.inst_type == "SPOT":
                 raise RuntimeError("当前版本只支持永续或期权下单，现货暂时仅支持作为触发价格来源")
 
+            if config.run_mode != "signal_only" and profile.family in {"sar_ef", "xzzb_weekly"}:
+                try:
+                    account_available = engine._retry_policy.has_account_instrument(
+                        credentials,
+                        config,
+                        inst_type=trade_instrument.inst_type,
+                        inst_id=trade_instrument.inst_id,
+                    )
+                except Exception as exc:
+                    if isinstance(exc, OkxApiError) and str(exc.code or "").strip() == "51001":
+                        raise RuntimeError(
+                            f"合约在当前环境不可用，已停止自动启动，请核对合约配置 "
+                            f"| 标的={trade_instrument.inst_id} | 环境={config.environment} "
+                            f"| code={exc.code} | {str(exc).strip()}"
+                        ) from exc
+                    raise RuntimeError(
+                        f"核验账户可用合约失败 | 标的={trade_instrument.inst_id} "
+                        f"| 环境={config.environment} | {str(exc).strip() or type(exc).__name__}"
+                    ) from exc
+                if not account_available:
+                    raise RuntimeError(
+                        f"合约在当前环境不可用，已停止自动启动，请核对合约配置 "
+                        f"| 标的={trade_instrument.inst_id} | 环境={config.environment}"
+                    )
+
+            if (config.environment == "demo" and config.run_mode == "trade"
+                    and profile.family in {"sar_ef", "xzzb_weekly"} and trade_instrument.inst_type == "SWAP"):
+                trade_instrument = engine._retry_policy.call_okx_read_with_retry(
+                    f"读取模拟盘合约规格 {trade_inst_id}",
+                    lambda: engine._client.demo_swap_spec(credentials, trade_instrument),
+                )
             engine_module.validate_entry_side_mode_support(config)
             if profile.supports_exchange_trade and engine_module.can_use_exchange_managed_orders(
                 config,

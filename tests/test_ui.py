@@ -25,7 +25,9 @@ from okx_quant.strategy_catalog import (
     STRATEGY_EMA5_EMA8_ID,
     STRATEGY_EMA55_SLOPE_SHORT_ID,
     STRATEGY_EMA_BREAKOUT_LONG_ID,
+    STRATEGY_XZZB_WEEKLY_B_ID,
 )
+from okx_quant.strategies.xzzb_weekly import backtest_confirmation_bar
 from okx_quant.upgrade_launch import (
     UPGRADE_LAUNCH_MODE_AUTO,
     UPGRADE_LAUNCH_MODE_CUSTOM,
@@ -11214,6 +11216,90 @@ class StrategyParameterDraftRestoreTest(TestCase):
         self.assertEqual(app.ema55_slope_lock_profit_trigger_r.get(), 5)
         self.assertEqual(app.ema55_slope_negative_entry_bars.get(), 1)
         self.assertEqual(app.trend_ema_slope_filter_min_ratio.get(), "-0.0005")
+
+    def test_xzzb_launcher_repairs_generic_confirmation_default_to_daily(self) -> None:
+        resolved = QuantApp._resolve_xzzb_launcher_timeframes(
+            "BTC-USDT-SWAP", "1H", "1H", normalize_primary=True,
+        )
+
+        self.assertEqual(resolved, ("1H", "1D"))
+        self.assertEqual(backtest_confirmation_bar(*resolved), "1D")
+
+    def test_xzzb_launcher_uses_symbol_preset_for_unsupported_old_primary_bar(self) -> None:
+        self.assertEqual(
+            QuantApp._resolve_xzzb_launcher_timeframes(
+                "XAU-USDT-SWAP", "15m", "1H", normalize_primary=True,
+            ),
+            ("4H", "1D"),
+        )
+        self.assertEqual(
+            QuantApp._resolve_xzzb_launcher_timeframes(
+                "OTHER-USDT-SWAP", "3m", "1H", normalize_primary=True,
+            ),
+            ("1D", "1W"),
+        )
+
+    def test_xzzb_launcher_preserves_valid_confirmation_and_repairs_daily_self_filter(self) -> None:
+        self.assertEqual(
+            QuantApp._resolve_xzzb_launcher_timeframes("BTC-USDT-SWAP", "4H", "1W"),
+            ("4H", "1W"),
+        )
+        self.assertEqual(
+            QuantApp._resolve_xzzb_launcher_timeframes("BTC-USDT-SWAP", "1D", "1D"),
+            ("1D", "1W"),
+        )
+
+    def test_xzzb_launcher_rejects_unsupported_primary_bar_before_session_start(self) -> None:
+        with self.assertRaisesRegex(ValueError, "实盘周期仅支持 1H、4H、1D"):
+            QuantApp._resolve_xzzb_launcher_timeframes("BTC-USDT-SWAP", "5m", "1D")
+
+    def test_xzzb_collect_inputs_repairs_confirmation_and_forces_net_strategy_config(self) -> None:
+        from okx_quant.strategy_catalog import get_strategy_definition
+
+        app = SimpleNamespace()
+        values = {
+            "api_key": "key", "secret_key": "secret", "passphrase": "pass",
+            "symbol": "BTC-USDT-SWAP", "local_tp_sl_symbol": "",
+            "tp_sl_mode_label": "OKX 托管（仅同标的永续）", "run_mode_label": "交易并下单",
+            "entry_side_mode_label": "跟随信号", "signal_mode_label": "双向",
+            "risk_amount": "100", "order_size": "0", "max_entries_per_trend": "0",
+            "mtf_filter_bar": "1H", "bar": "1H", "atr_period": "14",
+            "trade_mode_label": "全仓 cross", "position_mode_label": "双向持仓 long/short",
+            "environment_label": "模拟盘 demo", "trigger_type_label": "标记价格 mark",
+            "take_profit_mode_label": "动态止盈", "ema_type": "EMA", "ema_period": "21",
+            "trend_ema_type": "EMA", "trend_ema_period": "55", "big_ema_period": "233",
+            "entry_reference_ema_type": "EMA", "entry_reference_ema_period": "0",
+            "daily_filter_enabled": False, "daily_filter_boundary_label": "Exchange 1D",
+            "daily_filter_mode_label": "Disabled", "daily_filter_scope_label": "Both",
+            "daily_filter_ma_type": "EMA", "daily_filter_period": "5",
+            "reentry_confirmation_enabled": False, "reentry_confirmation_min_sequence": "0",
+            "reentry_confirmation_ma_type": "EMA", "reentry_confirmation_ma_period": "21",
+            "startup_chase_window_seconds": "0", "startup_chase_current_signal": False,
+            "trend_ema_slope_filter_enabled": True, "trend_ema_slope_filter_min_ratio": "0",
+            "ema55_slope_exit_enabled": True, "ema55_slope_lock_profit_enabled": False,
+            "ema55_slope_negative_entry_bars": "1", "atr_percentile_filter_max": "0",
+            "body_retest_breakdown_atr_multiplier": "0.2", "body_retest_retest_atr_multiplier": "0.3",
+            "body_retest_stop_buffer_atr_multiplier": "0.3", "body_retest_body_atr_limit": "1.0",
+            "body_retest_watch_bars": "6", "time_stop_break_even_enabled": False,
+            "time_stop_break_even_bars": "0", "trend_ema_close_exit_after_trigger_r_enabled": False,
+            "trend_ema_close_exit_after_trigger_r": "5", "poll_seconds": "5",
+        }
+        for name, value in values.items():
+            setattr(app, name, _Var(value))
+        app._resolve_strategy_parameter_value = lambda _strategy_id, _key, current: current
+        app._parse_positive_int = lambda raw, _field: int(raw or 1)
+        app._parse_nonnegative_int = lambda raw, _field: int(raw or 0)
+        app._parse_optional_positive_decimal = lambda raw, _field: Decimal(raw) if raw else None
+        app._parse_optional_nonnegative_decimal_input = lambda raw, _field: Decimal(raw) if raw else None
+        app._parse_positive_decimal = lambda raw, _field: Decimal(raw)
+        app._collect_notification_config = lambda **_kwargs: SimpleNamespace(enabled=False, notify_signals=False)
+        app._current_credential_profile = lambda: "moni"
+
+        _, config = QuantApp._collect_inputs(app, get_strategy_definition(STRATEGY_XZZB_WEEKLY_B_ID))
+
+        self.assertEqual((config.bar, config.mtf_filter_bar), ("1H", "1D"))
+        self.assertEqual(config.position_mode, "net")
+        self.assertEqual(config.atr_period, 14)
 
 
 class StrategySymbolDefaultsUiSyncTest(TestCase):

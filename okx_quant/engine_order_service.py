@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Callable, Literal
 from okx_quant.models import Credentials, Instrument, StrategyConfig
 from okx_quant.okx_client import OkxApiError, OkxOrderResult
 from okx_quant.client_order_id import new_strategy_order_id
+from okx_quant.strategy_catalog import STRATEGY_SAR_EF_ID
 
 if TYPE_CHECKING:
     from okx_quant.engine import StrategyEngine
@@ -88,6 +89,16 @@ class EngineOrderService:
             if engine._stop_event.is_set():
                 raise RuntimeError(
                     f"OKX {label}请求中断，且回查未确认订单状态 | clOrdId={cl_ord_id}"
+                ) from exc
+
+            if config.strategy_id == STRATEGY_SAR_EF_ID:
+                # SAR persisted this order intent before the POST. If the
+                # response was transient and reconciliation cannot prove the
+                # result, leave that exact clOrdId pending for the SAR
+                # recovery path instead of risking a second order submission.
+                raise RuntimeError(
+                    f"OKX {label}请求结果未确认，SAR 委托意图已保留并等待恢复 | "
+                    f"clOrdId={cl_ord_id}"
                 ) from exc
 
             engine._logger(

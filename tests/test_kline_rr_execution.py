@@ -156,6 +156,17 @@ class _FakeClient:
         self.submitted.append((plan, kwargs))
         return OkxOrderResult(ord_id=f"entry-order-{len(self.submitted)}", cl_ord_id=kwargs.get("cl_ord_id"), s_code="0", s_msg="", raw={})
 
+    def place_trigger_limit_algo_order(self, _credentials, _config, plan: OrderPlan, **kwargs) -> OkxOrderResult:
+        self.submitted.append((plan, kwargs))
+        algo_id = f"entry-algo-{len(self.submitted)}"
+        algo_client_id = kwargs.get("algo_cl_ord_id")
+        self.algos[algo_id] = {
+            "instId": plan.inst_id, "algoId": algo_id, "algoClOrdId": str(algo_client_id),
+            "state": "live", "side": plan.side, "sz": str(plan.size),
+            "orderPx": str(plan.entry_reference),
+        }
+        return OkxOrderResult(ord_id=algo_id, cl_ord_id=algo_client_id, s_code="0", s_msg="", raw={})
+
     def get_order(self, _credentials, _config, **_kwargs) -> OkxOrderStatus:
         return self.statuses.pop(0)
 
@@ -212,6 +223,11 @@ class _FakeClient:
     def get_order_algo(self, _credentials, *, algo_id: str | None, **_kwargs):
         return self.algos.get(str(algo_id or ""))
 
+    def cancel_algo_order(self, _credentials, *, algo_id: str | None, **_kwargs) -> OkxOrderResult:
+        if str(algo_id or "") in self.algos:
+            self.algos[str(algo_id)]["state"] = "canceled"
+        return OkxOrderResult(ord_id=str(algo_id or ""), cl_ord_id=None, s_code="0", s_msg="", raw={})
+
 
 class KlineRRExecutionTest(TestCase):
     def setUp(self) -> None:
@@ -252,6 +268,56 @@ class KlineRRExecutionTest(TestCase):
         self.assertTrue(kwargs["include_attached_protection"])
         self.assertEqual(entry.status, "entry_working")
         self.assertEqual(entry.remaining_size, Decimal("10"))
+
+    def test_activate_trigger_plan_uses_native_algo_and_keeps_trigger_price_distinct(self) -> None:
+        plan = _plan(execution_mode="trigger")
+        plan = __import__("dataclasses").replace(plan, trigger_limit_price=Decimal("59999.9"))
+        client = _FakeClient()
+
+        entry = self.service.activate(client=client, credentials=self.credentials, config=self.config, plan=plan)
+
+        submitted_plan, kwargs = client.submitted[0]
+        self.assertEqual(submitted_plan.entry_reference, Decimal("59999.9"))
+        self.assertEqual(kwargs["trigger_price"], Decimal("60000"))
+        self.assertTrue(kwargs["include_attached_protection"])
+        self.assertEqual(entry.entry_order.channel, "algo")
+        self.assertEqual(entry.entry_order.order_id, "entry-algo-1")
+
+    def test_cancel_trigger_algo_confirms_exchange_terminal_state(self) -> None:
+        plan = __import__("dataclasses").replace(_plan(execution_mode="trigger"), trigger_limit_price=Decimal("59999.9"))
+        client = _FakeClient()
+        entry = self.service.activate(client=client, credentials=self.credentials, config=self.config, plan=plan)
+
+        cancelled = self.service.cancel(client=client, credentials=self.credentials, config=self.config, entry=entry, confirmed_for_filled=False)
+
+        self.assertEqual(cancelled.status, "cancelled")
+        self.assertEqual(cancelled.entry_order.state, "canceled")
+        self.assertEqual(client.algos[entry.entry_order.order_id]["state"], "canceled")
+
+    def test_reconcile_trigger_algo_maps_effective_algo_to_child_limit_order(self) -> None:
+        plan = __import__("dataclasses").replace(_plan(execution_mode="trigger"), trigger_limit_price=Decimal("59999.9"))
+        client = _FakeClient(statuses=[OkxOrderStatus(
+            ord_id="child-1", state="live", side="buy", ord_type="limit", price=Decimal("59999.9"),
+            avg_price=None, size=Decimal("10"), filled_size=Decimal("0"),
+            raw={"instId": "BTC-USDT-SWAP", "ordId": "child-1", "clOrdId": "child-client-1"},
+        )])
+        algo_id = "trigger-1"
+        client.algos[algo_id] = {
+            "instId": plan.inst_id, "algoId": algo_id, "algoClOrdId": "algo-client-1",
+            "state": "effective", "actualOrdId": "child-1", "side": "buy", "sz": "10",
+        }
+        entry = RRTradeLedgerEntry(
+            entry_id=plan.plan_id, status="entry_working", plan=plan,
+            entry_order=RRTradeOrderLink(role="entry", channel="algo", order_id=algo_id,
+                client_id="algo-client-1", state="live", size=Decimal("10"), price=Decimal("59999.9")),
+            remaining_size=Decimal("10"),
+        )
+
+        updated = self.service.reconcile(client=client, credentials=self.credentials, config=self.config, entry=entry)
+
+        self.assertEqual(updated.entry_order.channel, "order")
+        self.assertEqual(updated.entry_order.order_id, "child-1")
+        self.assertEqual(updated.entry_order.state, "live")
 
     def test_client_order_id_is_okx_safe_alphanumeric_and_within_limit(self) -> None:
         client_id = self.service._client_id("rr execution:BTC-USDT-SWAP", "entry", revision=12)

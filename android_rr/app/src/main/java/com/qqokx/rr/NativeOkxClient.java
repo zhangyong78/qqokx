@@ -52,6 +52,7 @@ public final class NativeOkxClient {
     private String actionAccount;
     private long actionRevision, actionTime, actionForegroundRevision;
     private JSONObject protectionDraft;
+    private JSONObject triggerCancelDraft;
     private volatile boolean foreground = true;
     private volatile long foregroundRevision;
     private final Handler mainHandler=new Handler(Looper.getMainLooper());
@@ -101,7 +102,8 @@ public final class NativeOkxClient {
                 || "previewPlainLimitOrder".equals(method) || "submitPlainLimitOrder".equals(method) || "getPositionFees".equals(method)
                 || method.startsWith("previewOrder") || "confirmOrderAction".equals(method)
                 || "previewProtectionAction".equals(method) || "confirmProtectionAction".equals(method)
-                || "getInstrumentOrders".equals(method) || "getInstrumentPositions".equals(method) || "getPlainOrderStatus".equals(method)
+                || "previewTriggerCancel".equals(method) || "submitTriggerCancel".equals(method)
+                || "getInstrumentOrders".equals(method) || "getInstrumentPositions".equals(method) || "getPlainOrderStatus".equals(method) || "getTriggerOrderStatus".equals(method)
                 || "getSpotBookAssets".equals(method)
                 || "getAlgoOrders".equals(method) || "getTodayOrders".equals(method)
                 || method.startsWith("getHistory") || "getPositionHistory".equals(method)) {
@@ -154,6 +156,7 @@ public final class NativeOkxClient {
             case "getPositionHistory": return positionHistory(args,key);
             case "getLastOrder": return ok().put("order",journal.contains(account) ? readRecord(account) : JSONObject.NULL);
             case "getPlainOrderStatus": return plainOrderStatus(args,key,account);
+            case "getTriggerOrderStatus": return triggerOrderStatus(args,key,account);
             case "previewLimitOrder": return prepare(args,key,account);
             case "submitLimitOrder": return confirm(args,key,account);
             case "previewPlainLimitOrder": return preparePlainLimitOrder(args,key,account);
@@ -163,6 +166,8 @@ public final class NativeOkxClient {
             case "confirmOrderAction": return confirmOrderAction(args,key,account);
             case "previewProtectionAction": return previewProtectionAction(args,key,account);
             case "confirmProtectionAction": return confirmProtectionAction(args,key,account);
+            case "previewTriggerCancel": return previewTriggerCancel(args,key,account);
+            case "submitTriggerCancel": return confirmTriggerCancel(args,key,account);
             case "getOrderFollow": return orderFollowStatus(args,account);
             case "stopOrderFollow": return stopOrderFollow(args);
             default: throw new IllegalArgumentException("未知操作");
@@ -454,6 +459,52 @@ public final class NativeOkxClient {
         validateProtectionPrices(p.getString("posSide"),slQuote,tpQuote,sl,tp);
         showProtectionConfirmation(p,account,actionRevision,actionForegroundRevision);
         return ok().put("awaitingNativeConfirmation",true).put("actionId",p.getString("actionId"));
+    }
+
+    private JSONObject previewTriggerCancel(JSONObject args,JSONObject key,String account)throws Exception{
+        triggerCancelDraft=null;
+        String inst=swapInst(args.getString("instId")),algoId=args.getString("algoId");
+        if(algoId.isEmpty()||algoId.length()>32)throw new IllegalArgumentException("触发委托编号无效");
+        JSONObject algo=exactAlgo(inst,algoId,key);
+        if(!"trigger".equals(algo.optString("ordType"))||!"live".equals(algo.optString("state")))throw new IllegalStateException("仅支持撤销活动中的触发委托");
+        JSONObject p=ok().put("previewId",UUID.randomUUID().toString()).put("instId",inst).put("algoId",algoId)
+            .put("side",algo.optString("side")).put("triggerPx",algo.optString("triggerPx"))
+            .put("orderPx",algo.optString("orderPx")).put("sz",algo.optString("sz"))
+            .put("state",algo.optString("state")).put("accountName",credentials.activeName());
+        triggerCancelDraft=p;actionAccount=account;actionRevision=accountRevision;actionTime=SystemClock.elapsedRealtime();
+        actionForegroundRevision=foregroundRevision;
+        return p;
+    }
+
+    private JSONObject confirmTriggerCancel(JSONObject args,JSONObject key,String account)throws Exception{
+        JSONObject p=triggerCancelDraft;triggerCancelDraft=null;
+        if(p==null||!foreground||actionForegroundRevision!=foregroundRevision||!account.equals(actionAccount)||
+                !p.optString("previewId").equals(args.optString("previewId"))||actionRevision!=accountRevision||
+                SystemClock.elapsedRealtime()-actionTime>60000)throw new IllegalStateException("触发委托撤销预览已过期或账户已切换");
+        JSONObject current=exactAlgo(p.getString("instId"),p.getString("algoId"),key);
+        if(!"trigger".equals(current.optString("ordType"))||!p.optString("state").equals(current.optString("state"))||!"live".equals(current.optString("state")))
+            throw new IllegalStateException("触发委托状态已变化，请刷新后重试");
+        activity.runOnUiThread(()->{if(activity.isFinishing()||activity.isDestroyed()||!foreground||actionForegroundRevision!=foregroundRevision||actionRevision!=accountRevision)return;
+            new AlertDialog.Builder(activity).setTitle("确认撤销触发委托")
+                .setMessage("账户  "+p.optString("accountName")+"\n\n"+p.optString("instId")+" · "+p.optString("algoId")+
+                    "\n方向  "+p.optString("side")+"\n触发价  "+p.optString("triggerPx")+"\n委托价  "+p.optString("orderPx")+
+                    "\n数量  "+p.optString("sz")+" 张\n\n仅撤销此活动触发委托。")
+                .setNegativeButton("取消",null).setPositiveButton("确认撤销",(d,w)->worker.execute(()->sendTriggerCancel(p,account,actionRevision,actionForegroundRevision))).show();});
+        return ok().put("awaitingNativeConfirmation",true).put("previewId",p.getString("previewId"));
+    }
+
+    private void sendTriggerCancel(JSONObject p,String account,long rev,long fgRev){
+        try{
+            JSONObject key=credentials.read();if(!foreground||fgRev!=foregroundRevision||rev!=accountRevision||key==null||!account.equals(scope(key)))throw new IllegalStateException("应用或账户状态已变化");
+            JSONObject current=exactAlgo(p.getString("instId"),p.getString("algoId"),key);
+            if(!"trigger".equals(current.optString("ordType"))||!"live".equals(current.optString("state")))throw new IllegalStateException("触发委托状态已变化，未发送撤销");
+            JSONArray cancelItems=new JSONArray().put(new JSONObject().put("instId",p.getString("instId")).put("algoId",p.getString("algoId")));
+            JSONObject ack=request("POST","/api/v5/trade/cancel-algos",cancelItems,key).getJSONArray("data").getJSONObject(0);
+            if(!"0".equals(ack.optString("sCode")))throw new Rejected(ack.optString("sMsg")+" ("+ack.optString("sCode")+")");
+            JSONObject after=exactAlgo(p.getString("instId"),p.getString("algoId"),key);
+            reportOrderAction(rev,"canceled".equals(after.optString("state"))?"交易所已确认撤销触发委托":"撤销请求已受理，交易所最终状态待刷新");
+            activity.evaluateTradingCallback("window.onTradingStateChanged && window.onTradingStateChanged()");
+        }catch(Exception e){reportOrderAction(rev,"触发委托撤销需核实 · "+e.getMessage());}
     }
 
     private void showProtectionConfirmation(JSONObject p,String account,long rev,long fgRev){
@@ -911,6 +962,33 @@ public final class NativeOkxClient {
         return ok().put("order",remote);
     }
 
+    private JSONObject triggerOrderStatus(JSONObject args,JSONObject key,String account)throws Exception{
+        JSONObject row=readRecord(account);String inst=row.optString("instId"),id=row.optString("clOrdId");
+        if(!"trigger".equals(row.optString("ordType"))||inst.isEmpty()||id.isEmpty())return ok().put("order",JSONObject.NULL);
+        if(args.has("instId")&&(!inst.equals(args.optString("instId"))||!id.equals(args.optString("algoClOrdId"))))throw new IllegalArgumentException("触发委托查询标识无效");
+        String algoId=row.optString("algoId");
+        if(!algoId.isEmpty()){
+            try{JSONObject remote=exactAlgo(inst,algoId,key);if(!id.equals(remote.optString("algoClOrdId")))throw new IllegalStateException("交易所返回了其他触发委托");
+                writePlainRecord(account,row.put("state",remote.optString("state")).put("message",remote.optString("state")).put("algoId",algoId));
+                return ok().put("order",remote);
+            }catch(Exception e){return ok().put("order",row).put("pendingVerification",true);}
+        }
+        // Ambiguous POST result: reconcile by the original client ID. Never submit it again.
+        JSONArray pending=get("/api/v5/trade/orders-algo-pending?ordType=trigger&instType=SWAP&instId="+encode(inst)+"&limit=100",key).optJSONArray("data");
+        if(pending!=null)for(int i=0;i<pending.length();i++){JSONObject remote=pending.getJSONObject(i);if(id.equals(remote.optString("algoClOrdId"))){
+            String found=remote.optString("algoId");if(found.isEmpty())return ok().put("order",row).put("pendingVerification",true);
+            writePlainRecord(account,row.put("algoId",found).put("state",remote.optString("state")).put("message",remote.optString("state")));
+            return ok().put("order",remote);
+        }}
+        JSONArray history=get("/api/v5/trade/orders-algo-history?ordType=trigger&instType=SWAP&instId="+encode(inst)+"&limit=100",key).optJSONArray("data");
+        if(history!=null)for(int i=0;i<history.length();i++){JSONObject remote=history.getJSONObject(i);if(id.equals(remote.optString("algoClOrdId"))){
+            String found=remote.optString("algoId");if(found.isEmpty())return ok().put("order",row).put("pendingVerification",true);
+            writePlainRecord(account,row.put("algoId",found).put("state",remote.optString("state")).put("message",remote.optString("state")));
+            return ok().put("order",remote);
+        }}
+        return ok().put("order",row).put("pendingVerification",true);
+    }
+
     private JSONObject prepare(JSONObject p, JSONObject key, String account) throws Exception {
         draft = null;
         String inst = p.getString("instId"), side = p.getString("side"), mode = p.getString("tdMode");
@@ -918,7 +996,8 @@ public final class NativeOkxClient {
                 !("buy".equals(side) || "sell".equals(side)) || !("cross".equals(mode) || "isolated".equals(mode))) {
             throw new IllegalArgumentException("合约、方向或保证金模式无效");
         }
-        if (!"limit".equals(p.optString("ordType","limit"))) throw new IllegalArgumentException("仅支持限价开仓");
+        String orderType=p.optString("ordType","limit");
+        if (!"limit".equals(orderType) && !"trigger".equals(orderType)) throw new IllegalArgumentException("委托类型无效");
         JSONObject cfg=accountConfig(key);
         String posMode = cfg.getString("posMode");
         if (!"net_mode".equals(posMode) && !"long_short_mode".equals(posMode)) throw new IllegalArgumentException("账户持仓模式无效");
@@ -930,22 +1009,42 @@ public final class NativeOkxClient {
                 !inst.substring(0,inst.length()-10).equalsIgnoreCase(spec.getString("ctValCcy"))) {
             throw new IllegalArgumentException("当前合约不满足 USDT 线性合约的风险计算条件");
         }
-        BigDecimal px=number(p,"px"), sl=number(p,"slTriggerPx"), tp=number(p,"tpTriggerPx"), risk=number(p,"riskUsdt");
+        BigDecimal px, sl, tp=null, risk=number(p,"riskUsdt"), sizingPx;
         BigDecimal tick=number(spec,"tickSz");
-        for(BigDecimal price:new BigDecimal[]{px,sl,tp}) {
-            if(price.remainder(tick).signum()!=0) throw new IllegalArgumentException("价格须为最小报价单位 "+tick+" 的整数倍");
+        String triggerText="",orderPxText="";
+        if ("trigger".equals(orderType)) {
+            BigDecimal trigger=number(p,"triggerPx");
+            String rawOrderPx=p.optString("orderPx", "-1");
+            BigDecimal orderPx="-1".equals(rawOrderPx)?null:new BigDecimal(rawOrderPx);
+            sl=number(p,"slTriggerPx");
+            String tpText=p.optString("tpTriggerPx","");
+            if(!tpText.isEmpty())tp=number(new JSONObject().put("v",tpText),"v");
+            if(trigger.remainder(tick).signum()!=0||sl.remainder(tick).signum()!=0||orderPx!=null&&orderPx.remainder(tick).signum()!=0||tp!=null&&tp.remainder(tick).signum()!=0)
+                throw new IllegalArgumentException("价格须为最小报价单位 "+tick+" 的整数倍");
+            if(orderPx!=null&&orderPx.signum()<=0)throw new IllegalArgumentException("触发委托限价必须大于零，市价请使用 -1");
+            if(orderPx!=null&&("buy".equals(side)?trigger.compareTo(orderPx)<=0:trigger.compareTo(orderPx)>=0))
+                throw new IllegalArgumentException("按 OKX 规则，买入触发价须高于触发后限价，卖出触发价须低于触发后限价");
+            BigDecimal last=protectionQuote(inst,"last");
+            if("buy".equals(side)?trigger.compareTo(last)<=0:trigger.compareTo(last)>=0)throw new IllegalArgumentException("开仓触发价须位于当前最新价的触发方向");
+            sizingPx=orderPx==null?trigger:("buy".equals(side)?trigger.max(orderPx):trigger.min(orderPx));
+            if("buy".equals(side)?sl.compareTo(sizingPx)>=0:sl.compareTo(sizingPx)<=0)throw new IllegalArgumentException("止损价与触发开仓方向不匹配");
+            if(tp!=null&&("buy".equals(side)?tp.compareTo(sizingPx)<=0:tp.compareTo(sizingPx)>=0))throw new IllegalArgumentException("止盈价与触发开仓方向不匹配");
+            triggerText=plain(trigger);orderPxText=orderPx==null?"-1":plain(orderPx);
+        } else {
+            px=number(p,"px");sl=number(p,"slTriggerPx");tp=number(p,"tpTriggerPx");sizingPx=px;
+            for(BigDecimal price:new BigDecimal[]{px,sl,tp})if(price.remainder(tick).signum()!=0)throw new IllegalArgumentException("价格须为最小报价单位 "+tick+" 的整数倍");
+            if ("buy".equals(side) ? !(sl.compareTo(px)<0 && tp.compareTo(px)>0) : !(tp.compareTo(px)<0 && sl.compareTo(px)>0)) throw new IllegalArgumentException("请核对多空方向与止损止盈价");
         }
-        if ("buy".equals(side) ? !(sl.compareTo(px)<0 && tp.compareTo(px)>0) : !(tp.compareTo(px)<0 && sl.compareTo(px)>0)) {
-            throw new IllegalArgumentException("请核对多空方向与止损止盈价");
-        }
-        BigDecimal distance=px.subtract(sl).abs(), ct=number(spec,"ctVal");
+        BigDecimal distance=sizingPx.subtract(sl).abs(), ct=number(spec,"ctVal");
         BigDecimal mult=spec.optString("ctMult").isEmpty()?BigDecimal.ONE:number(spec,"ctMult");
-        BigDecimal sz=RrOrder.contracts(risk,distance,ct,mult,number(spec,"lotSz"),number(spec,"minSz"),number(spec,"maxLmtSz"));
+        String maxField="trigger".equals(orderType)&&"-1".equals(orderPxText)?"maxMktSz":"maxLmtSz";
+        BigDecimal sz=RrOrder.contracts(risk,distance,ct,mult,number(spec,"lotSz"),number(spec,"minSz"),number(spec,maxField));
         JSONObject result=ok().put("previewId",UUID.randomUUID().toString()).put("instId",inst)
-            .put("side",side).put("tdMode",mode).put("posSide",pos).put("px",plain(px)).put("slTriggerPx",plain(sl))
-            .put("tpTriggerPx",plain(tp)).put("sz",plain(sz)).put("coinQty",plain(sz.multiply(ct).multiply(mult)))
+            .put("ordType",orderType).put("side",side).put("tdMode",mode).put("posSide",pos).put("px",plain(sizingPx)).put("slTriggerPx",plain(sl))
+            .put("tpTriggerPx",tp==null?"":plain(tp)).put("sz",plain(sz)).put("coinQty",plain(sz.multiply(ct).multiply(mult)))
             .put("coinCcy",spec.getString("ctValCcy")).put("riskDistance",plain(distance))
             .put("riskUsdt",plain(sz.multiply(distance).multiply(ct).multiply(mult)));
+        if("trigger".equals(orderType))result.put("triggerPx",triggerText).put("orderPx",orderPxText).put("lastPx",plain(protectionQuote(inst,"last")));
         draft = result; draftAccount=account; draftName=credentials.activeName(); draftRevision=accountRevision; draftTime=SystemClock.elapsedRealtime();
         result.put("accountName",draftName).put("accountRevision",draftRevision);
         return result;
@@ -960,18 +1059,21 @@ public final class NativeOkxClient {
         if("sending".equals(prior)||"unknown".equals(prior)) throw new IllegalStateException("上一笔提交结果待核实，请在账户页查单");
         String id="RR"+UUID.randomUUID().toString().replace("-","").substring(0,28);
         final long confirmRevision=draftRevision;
+        boolean trigger="trigger".equals(plan.optString("ordType"));
         JSONObject record=new JSONObject().put("instId",plan.getString("instId")).put("clOrdId",id)
+            .put("ordType",plan.optString("ordType","limit"))
             .put("state","confirming").put("message","等待本机确认");
         save(account,record);
         String message="账户  "+draftName+"\n\n"+plan.getString("instId")+"  ·  "+("buy".equals(plan.getString("side"))?"买入开多":"卖出开空")
             +"  ·  "+("cross".equals(plan.getString("tdMode"))?"全仓":"逐仓")
-            +"\n\n限价    "+plan.getString("px")+"\n数量    "+plan.getString("coinQty")+" "+plan.getString("coinCcy")+" ("+plan.getString("sz")+" 张)"
+            +(trigger?"\n\n触发价  "+plan.getString("triggerPx")+"\n触发后限价  "+("-1".equals(plan.getString("orderPx"))?"市价":"FOK "+plan.getString("orderPx")):"\n\n限价    "+plan.getString("px"))
+            +"\n数量    "+plan.getString("coinQty")+" "+plan.getString("coinCcy")+" ("+plan.getString("sz")+" 张)"
             +"\n止损    "+plan.getString("slTriggerPx")+"\n止盈    "+plan.getString("tpTriggerPx")
             +"\n止损价差    "+plan.getString("riskDistance")+" USDT"
-            +"\n价差风险    "+plan.getString("riskUsdt")+" USDT\n\n止盈止损使用 OKX 最新价触发。可在账户页查看入场委托状态。";
+            +"\n价差风险    "+plan.getString("riskUsdt")+" USDT\n\n"+(trigger?"由 OKX 最新价触发；止损保护必填，止盈可选。仅在交易所确认后显示为活动委托。":"止盈止损使用 OKX 最新价触发。可在账户页查看入场委托状态。");
         activity.runOnUiThread(()->{
             if(activity.isFinishing()||activity.isDestroyed()){cancel(account,id);return;}
-            AlertDialog dialog=new AlertDialog.Builder(activity).setTitle("提交 OKX 实盘限价单").setMessage(message)
+            AlertDialog dialog=new AlertDialog.Builder(activity).setTitle(trigger?"提交 OKX 实盘触发委托":"提交 OKX 实盘限价单").setMessage(message)
                 .setNegativeButton("取消",(d,w)->cancel(account,id))
                 .setPositiveButton("提交实盘委托",(d,w)->worker.execute(()->send(plan,account,id,confirmRevision)))
                 .setOnCancelListener(d->cancel(account,id)).create();
@@ -991,15 +1093,17 @@ public final class NativeOkxClient {
             // Commit before the first byte of a possible POST. Recovery uses this same ID for GET only.
             JSONObject payload=RrOrder.payload(plan,id);
             status(account,id,"sending","正在提交，请勿重复报单"); started=true;
-            JSONObject response=request("POST","/api/v5/trade/order",payload,current);
+            JSONObject response=request("POST", "trigger".equals(plan.optString("ordType"))?"/api/v5/trade/order-algo":"/api/v5/trade/order",payload,current);
             JSONObject ack=response.getJSONArray("data").getJSONObject(0);
             String sCode=ack.optString("sCode");
             if (!"0".equals(sCode)) {
                 boolean uncertain="50004".equals(sCode)||"50026".equals(sCode)||"51603".equals(sCode);
                 throw new Rejected(ack.optString("sMsg")+" ("+sCode+")",uncertain);
             }
-            if(ack.optString("ordId").isEmpty()) throw new IllegalStateException("交易所尚未返回委托编号");
-            status(account,id,"accepted","交易所已受理，委托号 "+ack.getString("ordId"));
+            String remoteId=ack.optString("ordId");if(remoteId.isEmpty())remoteId=ack.optString("algoId");
+            if(remoteId.isEmpty()) throw new IllegalStateException("交易所尚未返回委托编号");
+            status(account,id,"accepted","交易所已受理，委托号 "+remoteId);
+            if("trigger".equals(plan.optString("ordType")))statusRemoteId(account,id,remoteId);
         } catch(Rejected e) {recordError(account,id,e.uncertain?"unknown":"rejected",e);}
         catch(Exception e) {recordError(account,id,started?"unknown":"rejected",e);}
     }
@@ -1031,9 +1135,13 @@ public final class NativeOkxClient {
         save(account,row.put("state",state).put("message",message));
         activity.evaluateTradingCallback("window.onTradingStateChanged && window.onTradingStateChanged()");
     }
+    private void statusRemoteId(String account,String id,String remoteId)throws Exception{
+        JSONObject row=readRecord(account);if(!id.equals(row.optString("clOrdId")))return;
+        save(account,row.put("algoId",remoteId));
+    }
 
     private JSONObject get(String path,JSONObject key) throws Exception {return request("GET",path,null,key);}
-    private JSONObject request(String method,String path,JSONObject body,JSONObject key) throws Exception {
+    private JSONObject request(String method,String path,Object body,JSONObject key) throws Exception {
         if(key!=null && (timeChecked==0 || SystemClock.elapsedRealtime()-timeChecked>180000)) {
             long before=System.currentTimeMillis();
             long server=get("/api/v5/public/time",null).getJSONArray("data").getJSONObject(0).getLong("ts");

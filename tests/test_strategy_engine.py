@@ -46,6 +46,7 @@ from okx_quant.strategy_catalog import (
     STRATEGY_DYNAMIC_SHORT_ID,
     STRATEGY_EMA5_EMA8_ID,
     STRATEGY_EMA55_SLOPE_SHORT_ID,
+    STRATEGY_SAR_EF_ID,
 )
 
 
@@ -5229,6 +5230,72 @@ class StrategyEngineTest(TestCase):
         self.assertEqual(client.cl_ord_ids[0], client.cl_ord_ids[1])
         self.assertEqual(waits, [1.0, 2.0])
         self.assertTrue(any("准备使用同一 clOrdId 补发一次" in message for message in messages))
+
+    def test_sar_entry_does_not_resubmit_when_transient_result_is_unconfirmed(self) -> None:
+        class _StubClient:
+            def __init__(self) -> None:
+                self.place_calls = 0
+                self.cl_ord_ids: list[str | None] = []
+
+            def place_simple_order(self, credentials, config, *, inst_id: str, side: str, size: Decimal, ord_type: str, pos_side=None, price=None, cl_ord_id=None):  # noqa: ANN001,E501
+                self.place_calls += 1
+                self.cl_ord_ids.append(cl_ord_id)
+                raise OkxApiError("SSL handshake timed out")
+
+        client = _StubClient()
+        engine = StrategyEngine(
+            client,  # type: ignore[arg-type]
+            lambda _message: None,
+            strategy_name="SAR 趋势反手 E/F",
+            session_id="S01",
+        )
+        recovered_client_ids: list[str] = []
+
+        def _not_found(_credentials, _config, *, inst_id: str, cl_ord_id: str, label: str):  # noqa: ANN001
+            recovered_client_ids.append(cl_ord_id)
+            return None
+
+        engine._recover_submitted_order_result = _not_found  # type: ignore[assignment]
+        config = StrategyConfig(
+            inst_id="ETH-USDT-SWAP",
+            bar="1H",
+            ema_period=3,
+            trend_ema_period=5,
+            big_ema_period=233,
+            atr_period=3,
+            atr_stop_multiplier=Decimal("2"),
+            atr_take_multiplier=Decimal("4"),
+            order_size=Decimal("0.01"),
+            trade_mode="cross",
+            signal_mode="long_only",
+            position_mode="long_short",
+            environment="demo",
+            tp_sl_trigger_type="last",
+            strategy_id=STRATEGY_SAR_EF_ID,
+        )
+        instrument = Instrument(
+            inst_id="ETH-USDT-SWAP",
+            inst_type="SWAP",
+            tick_size=Decimal("0.01"),
+            lot_size=Decimal("0.01"),
+            min_size=Decimal("0.01"),
+            state="live",
+        )
+
+        with self.assertRaisesRegex(RuntimeError, "SAR 委托意图已保留并等待恢复"):
+            engine._place_entry_order(
+                None,  # type: ignore[arg-type]
+                config,
+                instrument,
+                "buy",
+                Decimal("0.01"),
+                "long",
+                cl_ord_id="sar-intent-001",
+            )
+
+        self.assertEqual(client.place_calls, 1)
+        self.assertEqual(client.cl_ord_ids, ["sar-intent-001"])
+        self.assertEqual(recovered_client_ids, ["sar-intent-001"])
 
     def test_place_entry_order_non_transient_rejection_shows_clear_reason(self) -> None:
         messages: list[str] = []

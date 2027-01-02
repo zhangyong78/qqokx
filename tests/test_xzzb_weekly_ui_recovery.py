@@ -1,13 +1,30 @@
 import unittest
+import builtins
+import dis
 from types import SimpleNamespace
+from types import FunctionType
 from unittest.mock import MagicMock, patch
 
 from okx_quant.engine_strategy_router import EngineStrategyRouter
 from okx_quant.strategy_catalog import STRATEGY_XZZB_WEEKLY_B_ID, get_strategy_definition
-from okx_quant.ui_strategy_sessions import UiStrategySessionsMixin
+from okx_quant.ui_shell import UiStrategySessionsMixin, _infer_session_runtime_status
 
 
 class TestXzzbWeeklyUiRecovery(unittest.TestCase):
+    def test_rebound_session_methods_resolve_their_runtime_globals(self) -> None:
+        for name, method in vars(UiStrategySessionsMixin).items():
+            function = method.__func__ if isinstance(method, (staticmethod, classmethod)) else method
+            if not isinstance(function, FunctionType):
+                continue
+            missing = {
+                instruction.argval for instruction in dis.get_instructions(function)
+                if instruction.opname == "LOAD_GLOBAL"
+                and instruction.argval not in function.__globals__
+                and instruction.argval not in vars(builtins)
+            }
+            with self.subTest(method=name):
+                self.assertFalse(missing, f"Runtime globals missing from rebound UI method: {sorted(missing)}")
+
     def test_xzzb_session_name_matches_resolved_confirmation_period(self) -> None:
         definition = get_strategy_definition(STRATEGY_XZZB_WEEKLY_B_ID)
         self.assertEqual(definition.name, "XZZB B 多周期过滤")
@@ -82,6 +99,119 @@ class TestXzzbWeeklyUiRecovery(unittest.TestCase):
         self.assertTrue(UiStrategySessionsMixin._durable_recovery_needs_manual_check(session))
         session.ended_reason = "网络超时"
         self.assertFalse(UiStrategySessionsMixin._durable_recovery_needs_manual_check(session))
+
+    def test_invalid_instrument_does_not_enter_automatic_recovery_loop(self) -> None:
+        for strategy_id in ("sar_ef", "xzzb_weekly_b"):
+            for reason in (
+                "Instrument ID、Instrument ID code 或 Spread ID 不存在",
+                "未找到可交易标的：SOXL-USDT-SWAP",
+                "合约在当前环境不可用 | SOXL-USDT-SWAP | demo",
+            ):
+                with self.subTest(strategy_id=strategy_id, reason=reason):
+                    session = self._session()
+                    session.config.strategy_id = strategy_id
+                    session.ended_reason = reason
+                    self.assertTrue(UiStrategySessionsMixin._durable_recovery_needs_manual_check(session))
+                    app = SimpleNamespace(sessions={session.session_id: session})
+                    self.assertFalse(UiStrategySessionsMixin._recover_session(app, session.session_id, auto=True))
+
+    def test_net_position_mode_precondition_stops_without_creating_recovery(self) -> None:
+        for reason in (
+            "XZZB B 需要交易所净持仓模式",
+            "XZZB B 实盘仅支持净持仓模式",
+        ):
+            with self.subTest(reason=reason):
+                session = self._session()
+                session.status = "运行中"
+                session.engine.last_run_error = reason
+                app = SimpleNamespace(
+                    _remove_recoverable_strategy_session=MagicMock(),
+                    _upsert_session_row=MagicMock(),
+                    _sync_strategy_history_from_session=MagicMock(),
+                    _log_session_message=MagicMock(),
+                    _upsert_recoverable_strategy_session=MagicMock(),
+                )
+
+                self.assertTrue(UiStrategySessionsMixin._mark_durable_strategy_run_failure(app, session))
+
+                self.assertEqual(session.status, "已停止")
+                self.assertEqual(session.runtime_status, "已停止")
+                self.assertEqual(session.ended_reason, reason)
+                app._remove_recoverable_strategy_session.assert_called_once_with(session.session_id)
+                app._upsert_recoverable_strategy_session.assert_not_called()
+                app._sync_strategy_history_from_session.assert_called_once_with(session)
+
+    def test_hydration_removes_legacy_net_mode_recovery_record(self) -> None:
+        history_record = SimpleNamespace(
+            ended_reason="XZZB B 需要交易所净持仓模式",
+            status="待恢复",
+            stopped_at=None,
+        )
+        recovery_record = SimpleNamespace(
+            session_id="XAU-OLD",
+            history_record_id="HIST-OLD",
+            updated_at=None,
+        )
+        app = SimpleNamespace(
+            _recoverable_strategy_sessions={"XAU-OLD": recovery_record},
+            sessions={},
+            _strategy_history_by_id={"HIST-OLD": history_record},
+            _remove_recoverable_strategy_session=MagicMock(),
+            _upsert_strategy_history_record=MagicMock(),
+        )
+
+        UiStrategySessionsMixin._hydrate_recoverable_strategy_sessions(app)
+
+        app._remove_recoverable_strategy_session.assert_called_once_with("XAU-OLD")
+        app._upsert_strategy_history_record.assert_called_once_with(history_record)
+        self.assertEqual(history_record.status, "已停止")
+        self.assertIsNotNone(history_record.stopped_at)
+        self.assertNotIn("XAU-OLD", app.sessions)
+
+    def test_hydration_rechecks_legacy_blocks_and_preserves_new_manual_checks(self) -> None:
+        for reason, expected_status in (
+            ("XZZB B 无法确认标的无其他委托，禁止操作", "待恢复"),
+            ("BNB XZZB 历史持仓不再自动恢复；交易所当前仍有持仓，策略未接管、未下单，请人工核查后再启动", "待恢复"),
+            ("BNB XZZB 历史持仓不再自动恢复；原成交或保护单无法核验，请人工核查", "待人工核对"),
+            ("XZZB B 检测到标的普通活动委托，需人工核查", "待人工核对"),
+            ("XZZB B 委托尚未确认终态，保留意图等待恢复", "待人工核对"),
+        ):
+            with self.subTest(reason=reason):
+                record = SimpleNamespace(
+                    session_id="XAU-OLD", history_record_id="HIST-OLD",
+                    strategy_id=STRATEGY_XZZB_WEEKLY_B_ID, config_snapshot={},
+                    api_name="paper", symbol="XAU-USDT-SWAP", log_file_path=None,
+                    direction_label="双向", run_mode_label="自动交易", started_at=None,
+                    updated_at=None, recovery_root_dir=None, runtime_state={},
+                )
+                app = SimpleNamespace(
+                    _recoverable_strategy_sessions={record.session_id: record},
+                    sessions={}, _strategy_history_by_id={record.history_record_id: SimpleNamespace(ended_reason=reason)},
+                    _build_notifier=MagicMock(), _build_session_notifier=MagicMock(return_value=None),
+                    _create_session_engine=MagicMock(), _strategy_session_supports_recovery=MagicMock(return_value=True),
+                    _update_session_counter_from_session_id=MagicMock(),
+                    _refresh_session_financials_from_trade_ledger=MagicMock(),
+                )
+                config = self._session().config
+                config.bar = "4H"
+                config.mtf_filter_bar = None
+                with patch("okx_quant.ui_shell._deserialize_strategy_config_snapshot", return_value=config):
+                    UiStrategySessionsMixin._hydrate_recoverable_strategy_sessions(app)
+
+                session = app.sessions[record.session_id]
+                self.assertEqual(session.runtime_status, expected_status)
+                self.assertEqual(UiStrategySessionsMixin._durable_recovery_needs_manual_check(session), expected_status == "待人工核对")
+
+    def test_order_recheck_retry_and_recovery_update_session_status(self) -> None:
+        self.assertEqual(
+            _infer_session_runtime_status("XZZB B 委托读取未完成 | HTTP 403", "等待信号"),
+            "委托核验重试中",
+        )
+        for status in ("持仓监控中", "等待信号"):
+            self.assertEqual(
+                _infer_session_runtime_status(f"XZZB B 委托读取已恢复 | 状态={status}", "委托核验重试中"),
+                status,
+            )
 
     def test_router_stop_reason_survives_delayed_ui_logging_and_blocks_auto_recovery(self) -> None:
         for strategy_id, reason in (

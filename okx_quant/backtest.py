@@ -3390,7 +3390,7 @@ def _run_sar_ef_backtest(
             stop, direction, high=candle.high, low=candle.low,
         )
         if crossed:
-            raw_exit = stop
+            raw_exit = sar_ef.atr_stop_fill_price(stop, direction, open_price=candle.open)
             price = _apply_slippage_price(raw_exit, signal=position.signal,
                 tick_size=instrument.tick_size, slippage_rate=config.resolved_backtest_exit_slippage_rate(),
                 is_entry=False)

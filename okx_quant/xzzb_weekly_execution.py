@@ -4,6 +4,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import random
+import re
 import sqlite3
 import tempfile
 from contextlib import contextmanager
@@ -109,6 +111,29 @@ def _history_through_cursor(engine, inst_id, bar, rows, cursor_close_ts):
             return rows
         before = rows[0].ts
     raise RuntimeError(f"XZZB B {bar} 历史补查超过安全页数，禁止跳过信号")
+
+
+def _transient_order_read_errors(errors) -> bool:
+    """Only retry known transport, rate-limit, and temporary server failures."""
+    if not errors:
+        return False
+    for _, error in errors:
+        message = str(error).lower()
+        cloudflare_403 = "cloudflare" in message and "403" in message
+        http_5xx = re.search(r"\bhttp(?:/\d(?:\.\d)?)?\s*5\d\d\b", message)
+        okx_rate_limit = (
+            re.search(r"\bcode\s*[=:]?\s*50011\b", message)
+            or ("50011" in message and any(word in message for word in ("rate", "频繁", "限流")))
+        )
+        transient = cloudflare_403 or http_5xx or okx_rate_limit or any(token in message for token in (
+            "http 429", "429 too many requests", "rate limit", "too many requests", "限流",
+            "网络错误", "timeout", "timed out", "connection reset", "connection aborted",
+            "connection refused", "remote end closed", "server disconnected", "temporarily unavailable",
+        ))
+        if transient:
+            continue
+        return False
+    return True
 
 
 def _confirm_order_status_from_item(item):
@@ -249,6 +274,38 @@ def _algo_filled_size(raw: dict | None) -> Decimal:
     return Decimal(0)
 
 
+def _optional_true_matches(value) -> bool:
+    """Accept omitted optional response fields, while rejecting explicit false."""
+    if value is None or str(value).strip() == "":
+        return True
+    return str(value).strip().lower() in {"true", "1"}
+
+
+def _cancel_owned_stop_after_exit(engine, credentials, config, instrument, owned):
+    stop_id = str(owned.get("stop_algo_cl_ord_id") or "").strip()
+    if not stop_id:
+        return
+    raw = engine._client.get_order_algo(
+        credentials, environment=config.environment, inst_id=instrument.inst_id,
+        algo_cl_ord_id=stop_id,
+    )
+    status = str((raw or {}).get("state") or "").lower()
+    if status == "live":
+        engine._client.cancel_algo_order(
+            credentials, environment=config.environment, inst_id=instrument.inst_id,
+            algo_cl_ord_id=stop_id,
+        )
+        raw = engine._client.get_order_algo(
+            credentials, environment=config.environment, inst_id=instrument.inst_id,
+            algo_cl_ord_id=stop_id,
+        )
+        status = str((raw or {}).get("state") or "").lower()
+    if status not in {"canceled", "order_failed", "partially_failed"}:
+        raise RuntimeError(
+            f"XZZB B 完整平仓已成交，但本策略保护单撤销状态无法确认 | 委托={stop_id} | 状态={status or '未知'}；保留平仓意图等待恢复"
+        )
+
+
 def _record_triggered_stop(engine, base, state, owned, raw):
     filled = _algo_filled_size(raw)
     if filled <= 0:
@@ -296,22 +353,60 @@ def _ensure_atr_stop(engine, credentials, config, instrument, base, state, owned
             raise RuntimeError("XZZB B ATR×3止损已触发，等待持仓与成交回报核对")
         if status == "live":
             actual_trigger = Decimal(str(raw.get("slTriggerPx") or raw.get("triggerPx") or "0"))
-            stop_matches = not (
+            other_stop_fields_match = not (
                 str(raw.get("instId") or "").upper() != instrument.inst_id.upper()
                 or str(raw.get("side") or "").lower() != close_side
                 or actual_trigger != stop_price
-                or Decimal(str(raw.get("sz") or "0")) != Decimal(str(owned["qty"]))
                 or str(raw.get("slTriggerPxType") or "").lower() != str(config.tp_sl_trigger_type).lower()
                 or str(raw.get("reduceOnly") or "").lower() not in {"true", "1"}
-                or str(raw.get("cxlOnClosePos") or "").lower() not in {"true", "1"}
+                or not _optional_true_matches(raw.get("cxlOnClosePos"))
                 or str(raw.get("ordType") or "").lower() != "conditional"
                 or str(raw.get("slOrdPx") or "") != "-1"
             )
-            if not stop_matches and not migrating_legacy_stop:
+            actual_size = Decimal(str(raw.get("sz") or "0"))
+            expected_size = Decimal(str(owned["qty"]))
+            resize_from = Decimal(str(owned.get("stop_resize_from_qty") or "0"))
+            resize_matches = resize_from > expected_size and actual_size == resize_from
+            stop_matches = other_stop_fields_match and actual_size == expected_size
+            if not other_stop_fields_match and not migrating_legacy_stop:
                 raise RuntimeError("XZZB B ATR×3止损参数与持仓不一致，暂停自动交易")
             if stop_matches:
+                owned.pop("stop_resize_from_qty", None)
+                owned.pop("stop_resize_cancel_confirmed", None)
                 write_state(base, state)
                 return stop_id
+            if other_stop_fields_match and resize_matches:
+                amend = getattr(engine._client, "amend_algo_order", None)
+                if not callable(amend):
+                    raise RuntimeError("XZZB B 交易所不支持安全调整保护单数量，保留旧保护并暂停")
+                amend(
+                    credentials, environment=config.environment, inst_id=instrument.inst_id,
+                    algo_cl_ord_id=stop_id, new_size=expected_size,
+                )
+                resized = engine._client.get_order_algo(
+                    credentials, environment=config.environment, inst_id=instrument.inst_id,
+                    algo_cl_ord_id=stop_id,
+                )
+                if (
+                    not isinstance(resized, dict)
+                    or str(resized.get("state") or "").lower() != "live"
+                    or Decimal(str(resized.get("sz") or "0")) != expected_size
+                    or str(resized.get("instId") or "").upper() != instrument.inst_id.upper()
+                    or str(resized.get("side") or "").lower() != close_side
+                    or Decimal(str(resized.get("slTriggerPx") or resized.get("triggerPx") or "0")) != stop_price
+                    or str(resized.get("slTriggerPxType") or "").lower() != str(config.tp_sl_trigger_type).lower()
+                    or str(resized.get("reduceOnly") or "").lower() not in {"true", "1"}
+                    or not _optional_true_matches(resized.get("cxlOnClosePos"))
+                    or str(resized.get("ordType") or "").lower() != "conditional"
+                    or str(resized.get("slOrdPx") or "") != "-1"
+                ):
+                    raise RuntimeError("XZZB B ATR×3止损数量调整未能确认，保留调整意图并暂停")
+                owned.pop("stop_resize_from_qty", None)
+                owned.pop("stop_resize_cancel_confirmed", None)
+                write_state(base, state)
+                return stop_id
+            if not migrating_legacy_stop:
+                raise RuntimeError("XZZB B ATR×3止损参数与持仓不一致，暂停自动交易")
             engine._client.cancel_algo_order(
                 credentials, environment=config.environment,
                 inst_id=instrument.inst_id, algo_cl_ord_id=stop_id,
@@ -323,8 +418,15 @@ def _ensure_atr_stop(engine, credentials, config, instrument, base, state, owned
             if str((canceled or {}).get("state") or "").lower() != "canceled":
                 raise RuntimeError("XZZB B 旧止损撤销未确认，暂停ATR止损迁移")
             owned.pop("stop_algo_cl_ord_id", None)
+            owned.pop("stop_resize_cancel_confirmed", None)
             stop_id = ""
             status = "canceled"
+        elif status in {"canceled", "order_failed", "partially_failed"} and owned.get("stop_resize_from_qty"):
+            # A partial strategy exit can cancel its old reduce-only protection.
+            # The durable resize marker authorizes recreating only the remainder.
+            owned.pop("stop_algo_cl_ord_id", None)
+            owned["stop_resize_cancel_confirmed"] = True
+            stop_id = ""
         if status not in {"", "canceled", "order_failed", "partially_failed"}:
             raise RuntimeError("XZZB B ATR×3止损状态无法识别，暂停自动交易")
         owned.pop("stop_algo_cl_ord_id", None)
@@ -351,11 +453,13 @@ def _ensure_atr_stop(engine, credentials, config, instrument, base, state, owned
         or str(raw.get("side") or "").lower() != close_side
         or str(raw.get("slTriggerPxType") or "").lower() != str(config.tp_sl_trigger_type).lower()
         or str(raw.get("reduceOnly") or "").lower() not in {"true", "1"}
-        or str(raw.get("cxlOnClosePos") or "").lower() not in {"true", "1"}
+        or not _optional_true_matches(raw.get("cxlOnClosePos"))
         or str(raw.get("ordType") or "").lower() != "conditional"
         or str(raw.get("slOrdPx") or "") != "-1"
     ):
         raise RuntimeError("XZZB B 交易所ATR×3止损参数与请求不一致，暂停自动交易")
+    owned.pop("stop_resize_from_qty", None)
+    owned.pop("stop_resize_cancel_confirmed", None)
     write_state(base, state)
     engine._logger(
         f"XZZB B ATR×3止损已确认 | 方向={owned['side']} | 开仓均价={entry_price} | "
@@ -389,17 +493,24 @@ def _reconcile(engine, credentials, config, instrument, base, state):
             state["owned"] = {
                 "side": pending["side"], "qty": str(qty), "price": str(price),
                 "fill_time": fill_time, "atr_at_entry": str(pending.get("atr_at_entry") or ""),
+                "entry_record_revision": pending.get("entry_record_revision", 1),
             }
         elif pending["kind"] == "exit" and qty > 0:
             owned = state.get("owned")
             if not owned or qty > Decimal(owned["qty"]):
                 raise RuntimeError("XZZB B 平仓成交数量与记录不符")
-            remaining = Decimal(owned["qty"]) - qty
+            previous_qty = Decimal(owned["qty"])
+            remaining = previous_qty - qty
             if remaining:
                 owned["qty"] = str(remaining)
+                if str(owned.get("stop_algo_cl_ord_id") or "").strip():
+                    owned["stop_resize_from_qty"] = str(previous_qty)
+                state.pop("pending")
+                write_state(base, state)
             else:
+                _cancel_owned_stop_after_exit(engine, credentials, config, instrument, owned)
                 state.pop("owned", None)
-        state.pop("pending")
+        state.pop("pending", None)
     owned = state.get("owned")
     positions = _position(engine, credentials, config, instrument)
     if owned is None:
@@ -499,14 +610,88 @@ def _reconcile(engine, credentials, config, instrument, base, state):
             if abs(position.position) < remaining:
                 raise RuntimeError("XZZB B 止损后合计持仓不足本策略剩余数量，需人工核对")
             write_state(base, state)
-        elif stop_state != "live":
+        elif stop_state != "live" and not (
+            owned.get("stop_resize_from_qty")
+            and stop_state in {"canceled", "order_failed", "partially_failed"}
+        ):
             raise RuntimeError("XZZB B 本策略止损状态无法确认，暂停操作并核对委托")
+        if owned.get("stop_resize_from_qty"):
+            if stop_state in {"canceled", "order_failed", "partially_failed"}:
+                owned["stop_resize_cancel_confirmed"] = True
+            else:
+                owned.pop("stop_resize_cancel_confirmed", None)
+            write_state(base, state)
 
     if abs(position.position) < Decimal(owned["qty"]):
         raise RuntimeError("XZZB B 合计持仓小于本策略持仓数量，禁止超量平仓并需人工核对")
+    if owned.get("stop_resize_from_qty"):
+        resize_atr = Decimal(str(owned.get("atr_at_entry") or "0"))
+        if resize_atr <= 0 and owned.get("stop_price"):
+            entry_price = Decimal(str(owned["price"]))
+            resize_atr = abs(entry_price - Decimal(str(owned["stop_price"]))) / ATR_STOP_MULTIPLIER
+        if resize_atr <= 0:
+            raise RuntimeError("XZZB B 部分平仓后无法恢复原止损价，保留数量调整意图并暂停")
+        _ensure_atr_stop(engine, credentials, config, instrument, base, state, owned, resize_atr)
     if pending:
         write_state(base, state)
     return owned
+
+
+def _legacy_bnb_matches_exchange(engine, credentials, config, instrument, owned, positions):
+    identity = strategy_order_identity(engine._session_id, engine._strategy_name)
+    stop_id = str(owned.get("stop_algo_cl_ord_id") or "")
+    if not session_order_id_matches(stop_id, identity) or session_order_role(stop_id) != "xzz":
+        return False
+    filled_at = str(owned.get("fill_time") or "")
+    if len(positions) != 1 or not filled_at.isdecimal() or owned.get("side") not in {"long", "short"}:
+        return False
+    position = positions[0]
+    opened_at = str((position.raw or {}).get("cTime") or "")
+    quantity = Decimal(owned["qty"])
+    entry_side, exit_side = ("buy", "sell") if owned["side"] == "long" else ("sell", "buy")
+    if (
+        not opened_at.isdecimal() or not 0 < int(opened_at) <= int(filled_at)
+        or quantity <= 0 or abs(position.position) < quantity
+        or (position.position > 0) != (entry_side == "buy")
+        or position.mgn_mode != config.trade_mode or position.pos_side != "net"
+    ):
+        return False
+    orders = engine._client.get_order_history(
+        credentials, environment=config.environment, inst_types=(instrument.inst_type,),
+        limit=100, include_algo=False,
+    )
+    matches = []
+    for order in orders:
+        if order.inst_id != instrument.inst_id or not order.filled_size:
+            continue
+        order_time = str((order.raw or {}).get("fillTime") or (order.raw or {}).get("uTime") or "")
+        if not order_time.isdecimal():
+            return False
+        if order.side == exit_side and int(order_time) >= int(filled_at):
+            return False
+        if (order_time == filled_at and order.side == entry_side and order.td_mode == config.trade_mode
+                and order.state in {"filled", "canceled"} and order.filled_size == quantity
+                and order.avg_price == Decimal(owned["price"])
+                and session_order_id_matches(order.client_order_id, identity)
+                and session_order_role(order.client_order_id) == "ent"):
+            matches.append(order)
+    if len(matches) != 1:
+        return False
+    stop = engine._client.get_order_algo(
+        credentials, environment=config.environment,
+        inst_id=instrument.inst_id, algo_cl_ord_id=stop_id,
+    ) or {}
+    stop_price = Decimal(str(owned.get("stop_price") or "0"))
+    return (
+        stop_price > 0 and stop.get("algoClOrdId") == stop_id
+        and stop.get("instId") == instrument.inst_id and stop.get("state") == "live"
+        and stop.get("ordType") == "conditional" and stop.get("slOrdPx") == "-1"
+        and stop.get("side") == exit_side and str(stop.get("reduceOnly")).lower() in {"true", "1"}
+        and _optional_true_matches(stop.get("cxlOnClosePos"))
+        and stop.get("slTriggerPxType") == config.tp_sl_trigger_type
+        and Decimal(str(stop.get("slTriggerPx") or "0")) == stop_price
+        and Decimal(str(stop.get("sz") or "0")) == quantity
+    )
 
 
 def run(engine, credentials, config, signal_instrument, instrument):
@@ -536,7 +721,12 @@ def run(engine, credentials, config, signal_instrument, instrument):
         raise RuntimeError("XZZB B 需要正数参考风险金及跟随信号下单")
     if config.position_mode != "net":
         raise RuntimeError("XZZB B 实盘仅支持净持仓模式")
-    account = engine._client.get_account_config(credentials, environment=config.environment)
+    account_reader = lambda: engine._client.get_account_config(credentials, environment=config.environment)
+    retry_policy = getattr(engine, "_retry_policy", None)
+    if callable(getattr(retry_policy, "call_okx_read_with_retry", None)):
+        account = retry_policy.call_okx_read_with_retry("读取XZZB B账户配置", account_reader)
+    else:
+        account = account_reader()
     if account.position_mode != "net_mode":
         raise RuntimeError("XZZB B 需要交易所净持仓模式")
     multiplier = engine._instrument_price_delta_multiplier(instrument) if hasattr(engine, "_instrument_price_delta_multiplier") else instrument.ct_val * (instrument.ct_mult or Decimal(1))
@@ -548,15 +738,21 @@ def run(engine, credentials, config, signal_instrument, instrument):
     base = state_path(account_uid, config.environment, instrument.inst_id)
     with execution_lock(base):
         state = read_state(base)
-        if base_ccy == "BNB" and state.get("owned") and not state.get("pending"):
+        if (
+            base_ccy == "BNB" and state.get("owned") and not state.get("pending")
+            and state["owned"].get("entry_record_revision", 1) != 2
+        ):
             existing_positions = _position(engine, credentials, config, instrument)
             if existing_positions:
-                reason = (
-                    "BNB XZZB 历史持仓不再自动恢复；交易所当前仍有持仓，"
-                    "策略未接管、未下单，请人工核查后再启动"
-                )
-                engine._logger(reason)
-                raise RuntimeError(reason)
+                if not _legacy_bnb_matches_exchange(
+                    engine, credentials, config, instrument, state["owned"], existing_positions,
+                ):
+                    reason = "BNB XZZB 历史持仓不再自动恢复；原成交或保护单无法核验，请人工核查"
+                    engine._logger(reason)
+                    raise RuntimeError(reason)
+                state["owned"]["entry_record_revision"] = 2
+                write_state(base, state)
+                engine._logger("BNB XZZB 历史持仓已核对原成交与保护单，按原记录数量恢复")
         if "startup_entry_skip_pending" not in state:
             state["startup_entry_skip_pending"] = bool(
                 state.get("last_ts") is None and not state.get("owned") and not state.get("pending")
@@ -581,6 +777,22 @@ def run(engine, credentials, config, signal_instrument, instrument):
         state.update(bar=config.bar, confirmation_bar=confirmation_bar, atr_period=config.atr_period)
         write_state(base, state)
         cycle_wait = float(config.poll_seconds)
+        order_read_failures = 0
+        order_read_warning_at = None
+
+        def defer_transient_order_read(reason):
+            nonlocal order_read_failures, order_read_warning_at
+            now_mono = time.monotonic()
+            if order_read_warning_at is None or now_mono - order_read_warning_at >= 30:
+                engine._logger(reason)
+                order_read_warning_at = now_mono
+            base_wait = max(
+                cycle_wait,
+                min(60.0, max(cycle_wait, 1.0) * 2 ** min(order_read_failures, 6)),
+            )
+            order_read_failures += 1
+            engine._stop_event.wait(base_wait + random.uniform(0.0, min(1.0, base_wait * 0.1)))
+
         engine._logger(
             f"XZZB B 启动 | 信号周期={config.bar} | 已收盘{confirmation_bar}同色过滤 | "
             f"固定开仓ATR{config.atr_period}×3止损 | 交易所条件单保护"
@@ -598,11 +810,32 @@ def run(engine, credentials, config, signal_instrument, instrument):
                 credentials, environment=config.environment, inst_types=("SWAP",), limit=100, include_algo=False,
                 inst_id=instrument.inst_id, complete_types=complete, errors=errors,
             )
+            if errors or "SWAP" not in complete:
+                if not _transient_order_read_errors(errors):
+                    raise RuntimeError(
+                        f"XZZB B 委托读取返回永久错误或未完整分页，需人工核查；禁止自动操作 | "
+                        f"{errors or f'complete={sorted(complete)} expected=SWAP'}"
+                    )
+                reason = f"XZZB B 委托读取未完成，保持保护并暂停新操作；等待重读 | {errors or 'SWAP 查询未完整'}"
+                defer_transient_order_read(reason)
+                continue
+            if pending:
+                raise RuntimeError("XZZB B 检测到标的普通活动委托，需人工核查；禁止自动操作")
             algo_complete: set[str] = set()
             algo_pending = engine._client._fetch_algo_orders(
                 credentials=credentials, environment=config.environment, limit=100, history=False,
                 errors=errors, complete_types=algo_complete,
             )
+            expected_algo_types = {"conditional", "oco", "trigger", "move_order_stop"}
+            if errors or algo_complete != expected_algo_types:
+                if not _transient_order_read_errors(errors):
+                    raise RuntimeError(
+                        f"XZZB B 算法委托读取返回永久错误或未完整分页，需人工核查；禁止自动操作 | "
+                        f"{errors or f'complete={sorted(algo_complete)} expected={sorted(expected_algo_types)}'}"
+                    )
+                reason = f"XZZB B 算法委托读取未完成，保持现有保护并暂停新操作；等待重读 | {errors or sorted(expected_algo_types - algo_complete)}"
+                defer_transient_order_read(reason)
+                continue
             algo_pending = [item for item in algo_pending if item.inst_id.upper() == instrument.inst_id.upper()]
             stop_id = str(owned.get("stop_algo_cl_ord_id") or "") if owned else ""
             from okx_quant.client_order_id import session_order_id_matches, strategy_order_identity
@@ -620,15 +853,20 @@ def run(engine, credentials, config, signal_instrument, instrument):
                     or session_order_role(item.algo_client_order_id or item.client_order_id) in {"ent", "exi"}
                 )
             ]
-            if (
-                errors
-                or "SWAP" not in complete
-                or algo_complete != {"conditional", "oco", "trigger", "move_order_stop"}
-                or pending
-                or foreign_algo_orders
-                or (stop_id and len(owned_stop_orders) != 1)
+            if foreign_algo_orders:
+                raise RuntimeError("XZZB B 检测到其他策略算法委托，需人工核查；禁止自动操作")
+            if stop_id and len(owned_stop_orders) != 1 and not (
+                len(owned_stop_orders) == 0
+                and owned
+                and owned.get("stop_resize_from_qty")
+                and owned.get("stop_resize_cancel_confirmed")
             ):
-                raise RuntimeError("XZZB B 无法确认标的无其他委托，禁止操作")
+                raise RuntimeError("XZZB B 检测到记录保护单缺失或重复，需人工核查；禁止自动操作")
+            if order_read_failures:
+                status = "持仓监控中" if owned else "等待信号"
+                engine._logger(f"XZZB B 委托读取已恢复 | 状态={status}")
+                order_read_failures = 0
+                order_read_warning_at = None
             now = int(time.time() * 1000)
             cursor = state.get("last_ts")
             rows = engine._get_candles_with_retry(config.inst_id, config.bar, limit=300)
@@ -762,6 +1000,7 @@ def run(engine, credentials, config, signal_instrument, instrument):
                             state["pending"] = {
                                 "kind": "entry", "client_id": cid, "side": side,
                                 "atr_at_entry": str(distance),
+                                "entry_record_revision": 2,
                             }
                             write_state(base, state)
                             result = engine._client.place_simple_order(

@@ -223,6 +223,7 @@ from okx_quant.strategy_live_chart import (
     layout_price_to_y_unclamped,
     layout_y_to_price,
     render_strategy_live_chart,
+    strategy_live_chart_price_bounds,
 )
 from okx_quant.strategies.ema_atr import EmaAtrStrategy
 from okx_quant.strategies.ema_cross_ema_stop import EmaCrossEmaStopStrategy
@@ -255,6 +256,7 @@ from okx_quant.strategy_catalog import (
 )
 from okx_quant.strategy_parameters import (
     iter_strategy_parameter_keys,
+    normalize_signal_mode_value,
     strategy_fixed_value,
     strategy_is_parameter_editable,
     strategy_uses_parameter,
@@ -2903,6 +2905,10 @@ def _infer_session_runtime_status(message: str, current_status: str = "") -> str
     text = str(message or "").strip()
     if not text:
         return None
+    if text.startswith(("XZZB B 委托读取未完成", "XZZB B 算法委托读取未完成")):
+        return "委托核验重试中"
+    if text.startswith("XZZB B 委托读取已恢复"):
+        return "持仓监控中" if "状态=持仓监控中" in text else "等待信号"
     if (
         "OKX 读取异常，准备重试" in text
         or "OKX 读取异常，进入重试" in text
