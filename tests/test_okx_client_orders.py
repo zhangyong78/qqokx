@@ -1282,6 +1282,16 @@ class OkxClientOrderRequestTest(TestCase):
         self.assertEqual(len(body["attachAlgoOrds"]), 1)
         self.assertTrue(body["attachAlgoOrds"][0]["attachAlgoClOrdId"].startswith(CUSTOM_ORDER_ID_PREFIX))
 
+        client.place_trigger_limit_algo_order(
+            Credentials(api_key="", secret_key="", passphrase=""),
+            config, plan, algo_cl_ord_id="a-2", trigger_price=Decimal("75300"), market_on_trigger=True,
+        )
+        market_body = captured["body"]
+        self.assertEqual(market_body["ordType"], "trigger")
+        self.assertEqual(market_body["triggerPx"], "75300")
+        self.assertEqual(market_body["orderPx"], "-1")
+        self.assertNotIn("advanceOrdType", market_body)
+
     def test_place_limit_net_mode_skips_pos_side_despite_launcher_long_short(self) -> None:
         """OKX net_mode 下发 posSide 会拒单；须以账户 /account/config 为准。"""
         client = OkxRestClient()
@@ -1851,6 +1861,23 @@ class OkxClientOrderRequestTest(TestCase):
 
         self.assertEqual(context.exception.code, "51000")
         self.assertEqual(str(context.exception), "OKX API 错误 code=51000")
+
+    def test_order_failure_preserves_matching_item_code_from_exchange(self) -> None:
+        client = OkxRestClient()
+        failed = {"code": "1", "msg": "操作全部失败", "data": [
+            {"ordId": "", "clOrdId": "RRfixture", "sCode": "51046", "sMsg": "止盈价格应高于开仓价格"},
+        ]}
+        response = MagicMock()
+        response.__enter__.return_value.read.return_value = json.dumps(failed).encode()
+        with patch("okx_quant.okx_client.request.urlopen", return_value=response):
+            with self.assertRaises(OkxApiError) as context:
+                client._request("POST", "/api/v5/trade/order", body={"clOrdId": "RRfixture"})
+            self.assertEqual(context.exception.code, "1")
+            self.assertEqual(context.exception.order_code, "51046")
+            self.assertIn("止盈价格应高于开仓价格", str(context.exception))
+            with self.assertRaises(OkxApiError) as mismatch:
+                client._request("POST", "/api/v5/trade/order", body={"clOrdId": "OtherFixture"})
+            self.assertIsNone(mismatch.exception.order_code)
 
     def test_request_wraps_remote_disconnected_as_okx_api_error(self) -> None:
         client = OkxRestClient()

@@ -102,7 +102,7 @@ from okx_quant.deribit_volatility_ui import (
 from okx_quant.kline_rr_execution import (
     RRTradeExecutionService, clear_rr_submission_intent, pending_rr_submission_intents,
 )
-from okx_quant.kline_rr_trade import RRTradeLedgerEntry, RRTradePlan, build_rr_trade_plan
+from okx_quant.kline_rr_trade import RRTradeLedgerEntry, RRTradePlan, build_rr_trade_plan, select_rr_entry_mode
 from okx_quant.area_shape_trade import (
     AREA_DYNAMIC_TAKE_PROFIT_R, AREA_MIN_ENTRY_SPACE_R, AreaShapeConfig, AreaShapePlan,
     area_shape_pattern_candle_count,
@@ -1347,17 +1347,6 @@ def _normalize_rr_management_mode(value: object) -> str:
     return "fixed_tp"
 
 
-def _rr_trigger_limit_price(trigger_price: Decimal, side: str, tick_size: Decimal, entered: object = None) -> Decimal:
-    parsed = _parse_rr_optional_decimal(entered)
-    if parsed is not None and parsed > 0:
-        return snap_to_increment(parsed, tick_size, "nearest")
-    tick = tick_size if tick_size > 0 else Decimal("0.1")
-    # OKX trigger order validation requires buy trigger > orderPx and sell
-    # trigger < orderPx. The default limit is therefore one tick more favorable.
-    raw = trigger_price - tick if side == "long" else trigger_price + tick
-    return snap_to_increment(raw, tick, "nearest")
-
-
 def _rr_management_trigger_r(value: object) -> Decimal | None:
     mode = _normalize_rr_management_mode(value)
     if mode == "trail_after_1r":
@@ -1648,6 +1637,7 @@ class RRCardDialog(QDialog):
         active_profile: str = "",
         active_environment: str = "demo",
         show_binding: bool = False,
+        planned_entry: bool = True,
     ) -> None:
         super().__init__(parent)
         self._original_item = dict(item)
@@ -1810,11 +1800,12 @@ class RRCardDialog(QDialog):
             max(0, self._management_mode_combo.findData(_normalize_rr_management_mode(item.get("management_mode"))))
         )
         self._entry_execution_mode_combo = QComboBox()
-        self._entry_execution_mode_combo.addItem("限价", "limit")
-        self._entry_execution_mode_combo.addItem("市价", "market")
-        self._entry_execution_mode_combo.addItem("最优盘口限价（单次）", "chase_best_quote")
-        self._entry_execution_mode_combo.addItem("计划委托（触发后 FOK 限价）", "trigger")
-        self._entry_execution_mode_combo.setToolTip("提交时读取一次最优盘口并按限价提交，不会持续追价。")
+        if planned_entry:
+            self._entry_execution_mode_combo.addItem("按最新价自动选择", "auto")
+        else:
+            self._entry_execution_mode_combo.addItem("限价", "limit")
+            self._entry_execution_mode_combo.addItem("市价", "market")
+            self._entry_execution_mode_combo.addItem("最优盘口限价（单次）", "chase_best_quote")
         self._management_hint = QLabel("")
         self._management_hint.setWordWrap(True)
         self._management_hint.setObjectName("CardSubtle")
@@ -1823,9 +1814,6 @@ class RRCardDialog(QDialog):
         )
         self._risk_edit = QLineEdit(str(item.get("risk_amount", "100") or "100"))
         self._entry_edit = QLineEdit(_format_rr_table_price(item.get("price_entry", ""), price_increment))
-        self._trigger_limit_edit = QLineEdit(_format_rr_table_price(item.get("trigger_limit_price", ""), price_increment))
-        self._trigger_limit_auto_value = ""
-        self._trigger_limit_edit.setPlaceholderText("默认触发价向有利方向偏移 1 tick")
         self._stop_edit = QLineEdit(_format_rr_table_price(item.get("price_stop", ""), price_increment))
         self._r_edit = RMultipleSpinBox()
         self._r_edit.setValue(float(str(item.get("r_multiple", "2") or "2")))
@@ -1877,9 +1865,9 @@ class RRCardDialog(QDialog):
         parameter_layout.addRow("方向", self._side_combo)
         parameter_layout.addRow("管理方式", self._management_mode_combo)
         parameter_layout.addRow("入场方式", self._entry_execution_mode_combo)
+        self._entry_execution_mode_combo.setEnabled(not planned_entry)
         parameter_layout.addRow("风险金(U)", self._risk_edit)
-        parameter_layout.addRow("入场价", self._entry_edit)
-        parameter_layout.addRow("触发后委托价", self._trigger_limit_edit)
+        parameter_layout.addRow("设定价" if planned_entry else "入场价", self._entry_edit)
         parameter_layout.addRow("止损价", self._stop_edit)
         parameter_layout.addRow("R 倍数", self._r_edit)
         parameter_layout.addRow("杠杆", self._leverage_edit)
@@ -1936,7 +1924,7 @@ class RRCardDialog(QDialog):
         buttons.rejected.connect(self.reject)
         root.addWidget(buttons)
 
-        for widget in (self._side_combo, self._management_mode_combo, self._entry_execution_mode_combo, self._risk_edit, self._entry_edit, self._trigger_limit_edit, self._stop_edit, self._r_edit, self._leverage_edit):
+        for widget in (self._side_combo, self._management_mode_combo, self._risk_edit, self._entry_edit, self._stop_edit, self._r_edit, self._leverage_edit):
             if isinstance(widget, QComboBox):
                 widget.currentIndexChanged.connect(self._refresh_summary)
             elif isinstance(widget, QDoubleSpinBox):
@@ -1945,37 +1933,7 @@ class RRCardDialog(QDialog):
                 widget.textChanged.connect(self._refresh_summary)
         self._fee_offset_check.toggled.connect(self._refresh_summary)
         self._locked_check.toggled.connect(self._refresh_summary)
-        self._entry_execution_mode_combo.currentIndexChanged.connect(self._sync_trigger_limit_visibility)
-        self._side_combo.currentIndexChanged.connect(self._sync_trigger_limit_visibility)
-        self._entry_edit.textChanged.connect(self._sync_trigger_limit_visibility)
-        self._trigger_limit_edit.textChanged.connect(self._mark_trigger_limit_manual)
-        self._sync_trigger_limit_visibility()
         self._refresh_summary()
-
-    def _sync_trigger_limit_visibility(self) -> None:
-        active = self._entry_execution_mode_combo.currentData() == "trigger"
-        self._trigger_limit_edit.setVisible(active)
-        label = self._trigger_limit_edit.parentWidget().layout().labelForField(self._trigger_limit_edit)
-        if label is not None:
-            label.setVisible(active)
-        current = self._trigger_limit_edit.text().strip()
-        if active and (not current or current == self._trigger_limit_auto_value):
-            try:
-                entry = Decimal(self._entry_edit.text().strip())
-                side = str(self._side_combo.currentData() or "long")
-                value = _format_rr_table_price(
-                    _rr_trigger_limit_price(entry, side, self._price_increment), self._price_increment
-                )
-                self._trigger_limit_edit.blockSignals(True)
-                self._trigger_limit_edit.setText(value)
-                self._trigger_limit_edit.blockSignals(False)
-                self._trigger_limit_auto_value = value
-            except Exception:
-                pass
-
-    def _mark_trigger_limit_manual(self, value: str) -> None:
-        if value.strip() != self._trigger_limit_auto_value:
-            self._trigger_limit_auto_value = ""
 
     def _bind_current_api(self) -> None:
         profile = self._active_profile
@@ -2038,20 +1996,6 @@ class RRCardDialog(QDialog):
             )
             position_text = str(snapshot["card_position_text"])
             actual_risk_text = str(snapshot["card_actual_risk_text"])
-            if self._entry_execution_mode_combo.currentData() == "trigger":
-                limit_price = _rr_trigger_limit_price(
-                    entry_price, side, self._price_increment, self._trigger_limit_edit.text().strip()
-                )
-                trigger_plan = build_rr_trade_plan(
-                    plan_id="rr-preview", profile_name="preview", environment="demo",
-                    instrument=self._instrument, direction=side, entry_execution_mode="trigger",
-                    management_mode=management_mode, trigger_price_type="last", risk_amount=risk_amount,
-                    entry_price=entry_price, trigger_limit_price=limit_price,
-                    stop_loss_price=stop_price, direct_take_profit_r=r_multiple,
-                    round_trip_fee_rate=Decimal("0"),
-                )
-                position_text = _rr_plan_position_text(trigger_plan)
-                actual_risk_text = format_decimal(trigger_plan.sizing.actual_risk_amount)
             self._summary_label.setText(
                 "\n".join(
                     [
@@ -2089,7 +2033,6 @@ class RRCardDialog(QDialog):
             "r_multiple": decimal_to_text(_normalize_rr_multiple_step(r_multiple)),
             "management_mode": management_mode,
             "entry_execution_mode": str(self._entry_execution_mode_combo.currentData() or "limit"),
-            "trigger_limit_price": self._trigger_limit_edit.text().strip(),
             "direct_take_profit_r": decimal_to_text(_normalize_rr_multiple_step(r_multiple)),
             "risk_amount": self._risk_edit.text().strip() or "100",
             "leverage": self._leverage_edit.text().strip() or "1",
@@ -8896,7 +8839,7 @@ class RRTradeExecutionThread(QThread):
     completed = Signal(object)
     failed = Signal(str)
 
-    def __init__(self, action: Callable[[], RRTradeLedgerEntry], parent: QObject | None = None) -> None:
+    def __init__(self, action: Callable[[], object], parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._action = action
 
@@ -9177,6 +9120,7 @@ class KlineAnalysisWindow(QMainWindow):
         self._rr_trade_ledger_snapshot = load_kline_rr_trade_ledger_snapshot()
         self._rr_trade_execution_service = RRTradeExecutionService()
         self._rr_execution_thread: QThread | None = None
+        self._rr_entry_preview_thread: QThread | None = None
         self._rr_execution_in_flight = False
         self._rr_monitor_cursor = 0
         self._pending_rr_execution_requests: list[dict[str, object]] = []
@@ -9721,6 +9665,7 @@ class KlineAnalysisWindow(QMainWindow):
             getattr(self, "_cvd_loader", None),
             getattr(self, "_symbol_prices_loader", None),
             getattr(self, "_rr_execution_thread", None),
+            getattr(self, "_rr_entry_preview_thread", None),
             *tuple(getattr(self, "_area_shape_demo_workers", ())),
             *tuple(self._retired_loaders),
         )
@@ -11487,7 +11432,7 @@ class KlineAnalysisWindow(QMainWindow):
             rr_draw_row.addWidget(button)
             self._rr_draw_buttons[tool] = button
         rr_layout.addLayout(rr_draw_row)
-        rr_workflow_hint = _WrappedStatusLabel("绘制多单/空单并依次点入场、止损；方案会自动保存。选中后设置参数，再预览并提交订单。")
+        rr_workflow_hint = _WrappedStatusLabel("绘制 RR 多或空，依次选择设定价和止损价。预览时按 OKX 最新价选择限价挂单或触发市价。")
         rr_workflow_hint.setObjectName("Subtle")
         rr_layout.addWidget(rr_workflow_hint)
         rr_manage_row = QVBoxLayout()
@@ -11557,39 +11502,21 @@ class KlineAnalysisWindow(QMainWindow):
         self._rr_management_mode_combo.addItem("1:2 到保本", "trail_after_2r")
         self._rr_management_mode_combo.addItem("1:3 到保本", "trail_after_3r")
         self._rr_entry_edit = QLineEdit()
-        self._rr_trigger_limit_edit = QLineEdit()
-        self._rr_trigger_limit_auto_value = ""
-        self._rr_trigger_limit_edit.setPlaceholderText("默认按OKX规则向有利方向偏移 1 tick")
         self._rr_stop_edit = QLineEdit()
         self._rr_r_edit = RMultipleSpinBox()
         self._rr_bar_edit = QLineEdit("0")
         self._rr_fee_offset_check = QCheckBox("2倍手续费偏移")
         self._rr_locked_check = QCheckBox("锁定")
-        self._rr_execution_mode_combo = QComboBox()
-        self._rr_execution_mode_combo.addItem("限价", "limit")
-        self._rr_execution_mode_combo.addItem("市价", "market")
-        self._rr_execution_mode_combo.addItem("最优盘口限价（单次）", "chase_best_quote")
-        self._rr_execution_mode_combo.addItem("计划委托（触发后 FOK 限价）", "trigger")
-        self._rr_execution_mode_combo.setToolTip("按 RR 入场价触发后提交 FOK 限价单；若不能一次全部成交，该子单会撤销。")
         self._rr_management_mode_combo.setToolTip("监控观察到所选 R 档后先移至保本；之后每跨整数 R 锁入前一整数 R，RR 目标止盈保留。")
         self._rr_preview = QLabel("止盈会按入场、止损和 R 倍数自动计算。")
         self._rr_preview.setObjectName("Subtle")
         self._rr_preview.setWordWrap(True)
         rr_form_layout.addRow("方向", self._rr_side_combo)
         rr_form_layout.addRow("管理方式", self._rr_management_mode_combo)
-        rr_form_layout.addRow("入场价", self._rr_entry_edit)
-        rr_form_layout.addRow("触发后委托价", self._rr_trigger_limit_edit)
+        rr_form_layout.addRow("设定价", self._rr_entry_edit)
         rr_form_layout.addRow("止损价", self._rr_stop_edit)
         rr_form_layout.addRow("R 倍数", self._rr_r_edit)
         rr_form_layout.addRow("K线序号", self._rr_bar_edit)
-        rr_form_layout.addRow("入场方式", self._rr_execution_mode_combo)
-        self._rr_execution_mode_combo.currentIndexChanged.connect(self._sync_rr_trigger_limit_visibility)
-        self._rr_execution_mode_combo.currentIndexChanged.connect(self._refresh_rr_trigger_preview)
-        self._rr_trigger_limit_edit.textChanged.connect(self._refresh_rr_trigger_preview)
-        self._rr_trigger_limit_edit.textChanged.connect(self._mark_rr_trigger_limit_manual)
-        self._rr_entry_edit.textChanged.connect(self._sync_rr_trigger_limit_visibility)
-        self._rr_side_combo.currentIndexChanged.connect(self._sync_rr_trigger_limit_visibility)
-        self._sync_rr_trigger_limit_visibility()
         rr_form_layout.addRow(self._rr_fee_offset_check)
         rr_form_layout.addRow(self._rr_locked_check)
         rr_form_layout.addRow(self._rr_preview)
@@ -11601,8 +11528,8 @@ class KlineAnalysisWindow(QMainWindow):
         self._rr_tracking_summary.setObjectName("Subtle")
         rr_layout.addWidget(self._rr_tracking_summary)
         rr_execution_row = QHBoxLayout()
-        self._rr_enable_trade_btn = QPushButton("提交订单")
-        self._rr_enable_trade_btn.setToolTip("立即按当前 RR 参数向交易所提交入场委托，并由 RR 交易服务管理止盈止损。")
+        self._rr_enable_trade_btn = QPushButton("预览 RR 委托")
+        self._rr_enable_trade_btn.setToolTip("按 OKX 最新价选择限价挂单或触发市价委托。")
         self._rr_enable_trade_btn.setEnabled(False)
         self._rr_enable_trade_btn.setObjectName("Primary")
         self._rr_enable_trade_btn.clicked.connect(self._enable_selected_rr_trade)
@@ -20550,6 +20477,7 @@ class KlineAnalysisWindow(QMainWindow):
             period=self._period_combo.currentText().strip(),
             price_increment=self._current_rr_price_increment(),
             show_email_option=False,
+            planned_entry=False,
         )
         dialog.setWindowTitle(f"线条交易参数 | {str(line.get('label', '') or '线条')}")
         dialog._side_combo.setEnabled(False)
@@ -20593,19 +20521,14 @@ class KlineAnalysisWindow(QMainWindow):
             max(0, self._rr_management_mode_combo.findData(_normalize_rr_management_mode(item.get("management_mode"))))
         )
         self._rr_entry_edit.setText(_format_rr_table_price(item.get("price_entry", ""), price_increment))
-        self._rr_trigger_limit_edit.setText(_format_rr_table_price(item.get("trigger_limit_price", ""), price_increment))
         self._rr_stop_edit.setText(_format_rr_table_price(item.get("price_stop", ""), price_increment))
         self._rr_r_edit.setValue(float(str(item.get("r_multiple", "") or "2")))
         self._rr_risk_edit.setText(str(item.get("risk_amount", "100") or "100"))
         self._rr_bar_edit.setText(str(item.get("bar_entry", "") or "0"))
-        self._rr_execution_mode_combo.setCurrentIndex(
-            max(0, self._rr_execution_mode_combo.findData(str(item.get("entry_execution_mode", "limit") or "limit")))
-        )
         self._rr_fee_offset_check.setChecked(_rr_fee_offset_enabled(item.get("fee_offset_enabled", True)))
         self._rr_locked_check.setChecked(bool(item.get("locked", False)))
         price_tp_text = _format_rr_table_price(item.get("price_tp", ""), price_increment) or "-"
         self._rr_preview.setText(f"自动止盈：{price_tp_text}")
-        self._refresh_rr_trigger_preview()
         self._refresh_rr_tracking_summary(item)
         self._refresh_plan_execution_context()
 
@@ -20635,34 +20558,28 @@ class KlineAnalysisWindow(QMainWindow):
         if not rr_id:
             raise RuntimeError("RR 缺少标识，请先保存该 RR。")
         risk_amount = _parse_rr_optional_decimal(payload.get("risk_amount")) or Decimal("100")
-        entry_price = self._parse_rr_decimal(str(payload.get("price_entry", "") or ""), "入场价")
+        entry_price = self._parse_rr_decimal(str(payload.get("price_entry", "") or ""), "设定价")
+        tick = getattr(instrument, "tick_size", None)
+        if tick is not None and tick > 0:
+            entry_price = snap_to_increment(entry_price, tick, "nearest")
         stop_price = self._parse_rr_decimal(str(payload.get("price_stop", "") or ""), "止损价")
         take_profit = self._parse_rr_decimal(str(payload.get("price_tp", "") or ""), "止盈价")
         r_multiple = self._parse_rr_decimal(str(payload.get("r_multiple", "") or ""), "R 倍数")
         round_trip_fee_rate = Decimal("0")
         if _rr_fee_offset_enabled(payload.get("fee_offset_enabled", True)):
             round_trip_fee_rate = _dynamic_two_taker_fee_offset_live(entry_price, enabled=True) / entry_price
-        execution_mode = str(self._rr_execution_mode_combo.currentData() or "limit")
-        trigger_limit = None
-        if execution_mode == "trigger":
-            tick = getattr(instrument, "tick_size", None) or Decimal("0.1")
-            trigger_limit = _rr_trigger_limit_price(
-                entry_price, "short" if str(payload.get("side", "") or "").lower() == "short" else "long",
-                tick, self._rr_trigger_limit_edit.text().strip() or payload.get("trigger_limit_price"),
-            )
         plan = build_rr_trade_plan(
             plan_id=f"{profile_name}:{str(getattr(instrument, 'inst_id', '') or '')}:{trade_ref or rr_id}",
             profile_name=profile_name,
             environment=environment,
             instrument=instrument,
             direction="short" if str(payload.get("side", "") or "").lower() == "short" else "long",
-            entry_execution_mode=execution_mode,
+            entry_execution_mode="limit",
             management_mode=_normalize_rr_management_mode(payload.get("management_mode")),
             trigger_price_type="last",
             risk_amount=risk_amount,
             entry_price=entry_price,
             stop_loss_price=stop_price,
-            trigger_limit_price=trigger_limit,
             direct_take_profit_r=r_multiple,
             round_trip_fee_rate=round_trip_fee_rate,
             notification_events=normalize_plan_notification_events(
@@ -20672,47 +20589,6 @@ class KlineAnalysisWindow(QMainWindow):
             api_key_fingerprint=str(payload.get("api_key_fingerprint", "") or ""),
         )
         return replace(plan, take_profit_price=take_profit)
-
-    def _sync_rr_trigger_limit_visibility(self) -> None:
-        active = self._rr_execution_mode_combo.currentData() == "trigger"
-        self._rr_trigger_limit_edit.setVisible(active)
-        form = self._rr_trigger_limit_edit.parentWidget().layout()
-        label = form.labelForField(self._rr_trigger_limit_edit) if isinstance(form, QFormLayout) else None
-        if label is not None:
-            label.setVisible(active)
-        current = self._rr_trigger_limit_edit.text().strip()
-        if active and (not current or current == self._rr_trigger_limit_auto_value):
-            try:
-                entry = Decimal(self._rr_entry_edit.text().strip())
-                instrument = self._instrument_for_symbol()
-                tick = getattr(instrument, "tick_size", None) or Decimal("0.1")
-                side = str(self._rr_side_combo.currentData() or "long")
-                value = _rr_trigger_limit_price(entry, side, tick)
-                formatted = _format_rr_table_price(value, tick)
-                self._rr_trigger_limit_edit.blockSignals(True)
-                self._rr_trigger_limit_edit.setText(formatted)
-                self._rr_trigger_limit_edit.blockSignals(False)
-                self._rr_trigger_limit_auto_value = formatted
-            except Exception:
-                pass
-
-    def _mark_rr_trigger_limit_manual(self, value: str) -> None:
-        if value.strip() != self._rr_trigger_limit_auto_value:
-            self._rr_trigger_limit_auto_value = ""
-
-    def _refresh_rr_trigger_preview(self) -> None:
-        if self._rr_execution_mode_combo.currentData() != "trigger":
-            return
-        base = self._rr_preview.text().split("｜计划委托", 1)[0]
-        try:
-            entry = Decimal(self._rr_entry_edit.text().strip())
-            stop = Decimal(self._rr_stop_edit.text().strip())
-            side = str(self._rr_side_combo.currentData() or "long")
-            tick = self._current_rr_price_increment(self._selected_rr_payload()) if self._selected_rr_index >= 0 else Decimal("0.1")
-            limit = _rr_trigger_limit_price(entry, side, tick, self._rr_trigger_limit_edit.text().strip())
-            self._rr_preview.setText(f"{base}｜计划委托：触发 {format_decimal(entry)}，触发后限价 {format_decimal(limit)}，止损 {format_decimal(stop)}")
-        except Exception:
-            self._rr_preview.setText(f"{base}｜计划委托：触发价和触发后委托价待校验")
 
     def _build_line_trade_plan_from_event(self, event: dict[str, object]):
         if str(event.get("kind", "") or "") != "line_alert":
@@ -21173,48 +21049,82 @@ class KlineAnalysisWindow(QMainWindow):
 
     @Slot()
     def _enable_selected_rr_trade(self) -> None:
+        if self._rr_entry_preview_thread is not None:
+            return
         try:
             plan = self._build_selected_rr_trade_plan()
-            email_enabled = bool(self._selected_rr_payload().get("email_enabled", False))
+            selected = self._selected_rr_payload()
             if plan.plan_id in self._pending_rr_activation_plan_ids:
                 raise RuntimeError("该 RR 的订单提交请求正在处理，请勿重复提交。")
             existing = self._find_rr_trade_ledger_entry(plan.plan_id)
             if existing is not None and existing.status not in {"cancelled", "manual_review"}:
                 raise RuntimeError(f"该 RR 已有交易记录，当前状态：{existing.status}。")
-            entry_text = (
-                f"触发价：{format_decimal(plan.entry_price)}｜触发后限价：{format_decimal(plan.trigger_limit_price)}"
-                if plan.entry_execution_mode == "trigger"
-                else f"入场：{format_decimal(plan.entry_price)}｜方式：{plan.entry_execution_mode}"
-            )
-            confirmed = QMessageBox.question(
-                self,
-                "提交 RR 订单",
-                (
-                    f"账户：{plan.profile_name}（{'实盘' if plan.environment == 'live' else '模拟盘'}）\n"
-                    f"合约：{plan.inst_id}｜方向：{'多头' if plan.direction == 'long' else '空头'}\n"
-                    f"{entry_text}\n"
-                    f"数量：{_rr_plan_position_text(plan)}\n"
-                    f"风险金：目标 {format_decimal(plan.risk_amount)} U，预计实际 {format_decimal(plan.sizing.actual_risk_amount)} U\n"
-                    f"止损：{format_decimal(plan.stop_loss_price)}｜止盈：{format_decimal(plan.take_profit_price)}\n"
-                    f"2倍手续费偏移：{'开启' if plan.round_trip_fee_rate > 0 else '关闭'}\n\n"
-                    "确认后会立即向交易所提交入场委托。计划委托由 OKX 原生触发单等待触发，随后提交 FOK 限价单；若不能一次全部成交，子单会撤销。OKX 要求触发后限价按方向与触发价保持至少一个 tick 的价差。"
-                    if plan.entry_execution_mode == "trigger"
-                    else "确认后会立即向交易所提交入场委托。"
-                ),
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No,
-            )
-            if confirmed != QMessageBox.StandardButton.Yes:
-                self._set_status("已取消提交 RR 订单。")
-                return
-            plan_profile = str(getattr(plan, "profile_name", "") or "").strip()
-            runtime = self._runtime_for_task_profile(plan_profile) if plan_profile else self._runtime
-            if runtime is None:
+            runtime = self._runtime_for_task_profile(plan.profile_name)
+            if runtime is None or runtime.environment != plan.environment:
                 raise RuntimeError(f"API {plan.profile_name} 不可用。")
+            client = self._rr_client(runtime)
         except Exception as exc:  # noqa: BLE001
-            message = f"无法提交 RR 订单：{exc}"
-            self._set_rr_activation_status(message)
+            self._set_rr_activation_status(f"无法提交 RR 订单：{exc}")
             QMessageBox.warning(self, "无法提交 RR 订单", str(exc))
+            return
+
+        self._set_rr_activation_status("正在读取 OKX 最新价…", pending=True)
+        thread = RRTradeExecutionThread(
+            lambda: client.get_trade_last_price(plan.inst_id, environment=plan.environment), self,
+        )
+        self._rr_entry_preview_thread = thread
+
+        def failed(message: str) -> None:
+            if not getattr(self, "_shutdown_requested", False):
+                self._set_rr_activation_status(f"无法提交 RR 订单：{message}")
+
+        def ready(last: Decimal) -> None:
+            if getattr(self, "_shutdown_requested", False):
+                return
+            try:
+                if self._selected_rr_payload() != selected:
+                    raise ValueError("RR 方案已变化，请重新预览。")
+                mode = select_rr_entry_mode(plan.direction, plan.entry_price, last)
+            except (ValueError, RuntimeError) as exc:
+                failed(str(exc))
+                return
+            self._confirm_rr_trade(
+                replace(plan, entry_execution_mode=mode), runtime, last,
+                email_enabled=bool(selected.get("email_enabled", False)),
+            )
+
+        def finished() -> None:
+            self._rr_entry_preview_thread = None
+            thread.deleteLater()
+
+        thread.completed.connect(ready)
+        thread.failed.connect(failed)
+        thread.finished.connect(finished)
+        thread.start()
+
+    def _confirm_rr_trade(self, plan: RRTradePlan, runtime, last: Decimal, *, email_enabled: bool) -> None:
+        is_market_trigger = plan.entry_execution_mode == "trigger_market"
+        order_type = "OKX 计划委托，到价后市价入场" if is_market_trigger else "普通限价委托，确认后挂单"
+        price_label = "触发价" if is_market_trigger else "挂单价"
+        risk_label = "按触发价估算，市价成交可能有滑点。" if is_market_trigger else "按挂单价估算。"
+        confirmed = QMessageBox.question(
+            self,
+            "核对 RR 委托",
+            (
+                f"账户：{plan.profile_name}（{'实盘' if plan.environment == 'live' else '模拟盘'}）\n"
+                f"合约：{plan.inst_id}｜方向：{'多头' if plan.direction == 'long' else '空头'}\n"
+                f"委托方式：{order_type}\n"
+                f"OKX 最新价：{format_decimal(last)}｜{price_label}：{format_decimal(plan.entry_price)}\n"
+                f"数量：{_rr_plan_position_text(plan)}\n"
+                f"风险金：目标 {format_decimal(plan.risk_amount)} U，预计 {format_decimal(plan.sizing.actual_risk_amount)} U\n"
+                f"止损：{format_decimal(plan.stop_loss_price)}｜止盈：{format_decimal(plan.take_profit_price)}\n\n"
+                f"{risk_label}"
+            ),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if confirmed != QMessageBox.StandardButton.Yes:
+            self._set_rr_activation_status("已取消提交 RR 委托。")
             return
 
         requested_at = time.perf_counter()
@@ -21230,7 +21140,7 @@ class KlineAnalysisWindow(QMainWindow):
         except Exception:
             pass
         self._pending_rr_activation_plan_ids.add(plan.plan_id)
-        self._set_rr_activation_status("正在提交 RR 交易…", pending=True)
+        self._set_rr_activation_status("正在向 OKX 提交 RR 委托…", pending=True)
         self._start_rr_execution_action(
             action=lambda: self._activate_rr_trade(plan, runtime, requested_at),
             on_success=lambda entry: self._handle_rr_activation_success(
@@ -21276,10 +21186,16 @@ class KlineAnalysisWindow(QMainWindow):
         self._refresh_rr_workspace_other_status()
 
     def _activate_rr_trade(self, plan: RRTradePlan, runtime, requested_at: float) -> RRTradeLedgerEntry:
+        if runtime.environment != plan.environment:
+            raise ValueError("RR 委托的账户环境已变化，请重新预览。")
+        client = self._rr_client(runtime)
+        last = client.get_trade_last_price(plan.inst_id, environment=plan.environment)
+        if select_rr_entry_mode(plan.direction, plan.entry_price, last) != plan.entry_execution_mode:
+            raise ValueError("最新价已跨过设定价，委托方式已变化，请重新预览。")
         append_log_line(f"[rr_latency] start plan={plan.plan_id} queue_ms={(time.perf_counter() - requested_at) * 1000:.1f}")
         with measure_ui_step("rr.submit", profile=plan.profile_name, environment=plan.environment, plan=plan.plan_id):
             return self._rr_trade_execution_service.activate(
-                client=self._rr_client(runtime), credentials=runtime.credentials,
+                client=client, credentials=runtime.credentials,
                 config=_build_strategy_config(plan.inst_id, runtime), plan=plan,
             )
 
@@ -21288,7 +21204,12 @@ class KlineAnalysisWindow(QMainWindow):
     ) -> None:
         self._pending_rr_activation_plan_ids.discard(entry.plan.plan_id)
         order = entry.entry_order
-        if order is not None and order.order_id:
+        is_trigger = order is not None and order.channel == "algo"
+        if is_trigger and order.order_id:
+            get_shared_order_store().request_refresh(
+                runtime=runtime, profile_name=entry.plan.profile_name, include_history=False,
+            )
+        elif order is not None and order.order_id:
             plan = entry.plan
             view = OrderStatusView(
                 inst_id=plan.inst_id, inst_type="SWAP", ord_id=order.order_id,
@@ -21322,7 +21243,10 @@ class KlineAnalysisWindow(QMainWindow):
                 )
             except Exception:
                 pass
-        self._set_rr_activation_status("RR 下单已收到回执，委托已发布；确认状态见下方委托列表。")
+        if is_trigger:
+            self._set_rr_activation_status(f"OKX 已返回 RR 计划委托回执 {order.order_id}，触发状态见 RR 跟踪。")
+        else:
+            self._set_rr_activation_status("RR 下单已收到回执，委托已发布；确认状态见下方委托列表。")
         append_log_line(f"[rr_latency] ack_published plan={entry.plan.plan_id} total_ms={(time.perf_counter() - requested_at) * 1000:.1f}")
 
     def _handle_rr_activation_failure(self, plan_id: str, message: str, *, plan: RRTradePlan | None = None) -> None:
@@ -21668,15 +21592,10 @@ class KlineAnalysisWindow(QMainWindow):
             max(0, self._rr_management_mode_combo.findData(_normalize_rr_management_mode(payload.get("management_mode"))))
         )
         self._rr_entry_edit.setText(str(payload.get("price_entry", "") or ""))
-        self._rr_trigger_limit_edit.setText(str(payload.get("trigger_limit_price", "") or ""))
         self._rr_stop_edit.setText(str(payload.get("price_stop", "") or ""))
         self._rr_r_edit.setValue(float(str(payload.get("r_multiple", "") or "2")))
         self._rr_fee_offset_check.setChecked(_rr_fee_offset_enabled(payload.get("fee_offset_enabled", True)))
         self._rr_locked_check.setChecked(bool(payload.get("locked", False)))
-        self._rr_execution_mode_combo.setCurrentIndex(
-            max(0, self._rr_execution_mode_combo.findData(str(payload.get("entry_execution_mode", "limit") or "limit")))
-        )
-        self._sync_rr_trigger_limit_visibility()
         self._save_rr_item(extra_payload=payload)
 
     def _set_draw_tool(self, tool: str) -> None:
@@ -22810,7 +22729,7 @@ class KlineAnalysisWindow(QMainWindow):
         try:
             entry = self._workspace_entry()
             side = str(self._rr_side_combo.currentData() or "long")
-            price_entry = self._parse_rr_decimal(self._rr_entry_edit.text(), "入场价")
+            price_entry = self._parse_rr_decimal(self._rr_entry_edit.text(), "设定价")
             price_stop = self._parse_rr_decimal(self._rr_stop_edit.text(), "止损价")
             r_multiple = self._parse_rr_decimal(self._rr_r_edit.text(), "R 倍数")
             risk_amount = self._parse_rr_decimal(self._rr_risk_edit.text(), "风险金")
@@ -22840,6 +22759,8 @@ class KlineAnalysisWindow(QMainWindow):
                 payload["notification_events"] = {"signal": False, "accepted": False, "filled": True, "error": True}
             if isinstance(extra_payload, dict):
                 payload.update(extra_payload)
+            payload["entry_execution_mode"] = "auto"
+            payload.pop("trigger_limit_price", None)
             payload = self._normalized_rr_payload(payload)
             rr_items = entry.get("rr")
             if not isinstance(rr_items, list):

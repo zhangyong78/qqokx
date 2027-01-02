@@ -452,6 +452,16 @@ def test_definite_permission_rejection_is_not_left_as_an_unknown_post(monkeypatc
     assert plan.plan_id not in rr_execution._load_submission_intents(_path)
 
 
+def test_nested_price_rejection_clears_only_the_rejected_submission(monkeypatch, tmp_path):
+    service, plan, credentials, config, path = _submission_fixture(monkeypatch, tmp_path)
+    config.position_mode = "net"
+    error = OkxApiError("操作全部失败 | 止盈价格应高于开仓价格", code="1", order_code="51046")
+    with patch.object(service, "_submit_entry", side_effect=error):
+        with pytest.raises(rr_execution.RRSubmissionRejected, match="51046"):
+            service.activate(client=SimpleNamespace(), credentials=credentials, config=config, plan=plan)
+    assert plan.plan_id not in rr_execution._load_submission_intents(path)
+
+
 def test_quote_preflight_failure_does_not_leave_an_unknown_order(monkeypatch, tmp_path):
     service, plan, credentials, config, _path = _submission_fixture(monkeypatch, tmp_path)
     with patch.object(service, "_entry_price", side_effect=ValueError("missing quote")), \

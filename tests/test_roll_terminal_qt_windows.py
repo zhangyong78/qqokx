@@ -9,6 +9,7 @@ import time
 from types import SimpleNamespace
 import textwrap
 import unittest
+from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
 from unittest.mock import MagicMock, call, patch
@@ -3634,7 +3635,7 @@ class RollTerminalQtWindowHelperTests(QtWidgetTestCase):
             finally:
                 self.__class__.dispose_widget(window)
 
-    def test_kline_build_selected_rr_trade_plan_requires_explicit_execution_mode(self) -> None:
+    def test_kline_build_selected_rr_trade_plan_ignores_legacy_order_type(self) -> None:
         instrument = SimpleNamespace(
             inst_id="BTC-USDT-SWAP",
             inst_type="SWAP",
@@ -3671,13 +3672,21 @@ class RollTerminalQtWindowHelperTests(QtWidgetTestCase):
                 window._rr_r_edit.setValue(2.0)
                 window._rr_bar_edit.setText("12")
                 window._save_rr_item(extra_payload={"trade_profile_name": "moni", "trade_environment": "demo", "api_key_fingerprint": "offline-test-fingerprint"})
-                window._rr_execution_mode_combo.setCurrentIndex(
-                    window._rr_execution_mode_combo.findData("chase_best_quote")
-                )
+                self.assertEqual(window._workspace_entry()["rr"][0]["entry_execution_mode"], "auto")
+                window._workspace_entry()["rr"][0]["entry_execution_mode"] = "trigger"
                 with patch.object(window, "_instrument_for_symbol", return_value=instrument):
                     plan = window._build_selected_rr_trade_plan()
 
-                self.assertEqual(plan.entry_execution_mode, "chase_best_quote")
+                self.assertEqual(plan.entry_execution_mode, "limit")
+                self.assertIsNone(plan.trigger_limit_price)
+                with (
+                    patch.object(window, "_rr_client") as client,
+                    patch.object(window._rr_trade_execution_service, "activate") as activate,
+                ):
+                    client.return_value.get_trade_last_price.return_value = Decimal("59999")
+                    with self.assertRaisesRegex(ValueError, "委托方式已变化"):
+                        window._activate_rr_trade(plan, runtime, time.perf_counter())
+                    activate.assert_not_called()
                 self.assertEqual(plan.environment, "demo")
                 trade_ref = window._workspace_entry()["rr"][0]["trade_ref"]
                 self.assertTrue(trade_ref)
@@ -4012,7 +4021,7 @@ class RollTerminalQtWindowHelperTests(QtWidgetTestCase):
             environment="demo",
             inst_id="BTC-USDT-SWAP",
             direction="long",
-            entry_execution_mode="limit",
+            entry_execution_mode="trigger_market",
             entry_price=Decimal("63535.6"),
             stop_loss_price=Decimal("62924.4"),
             take_profit_price=Decimal("64757.9"),
@@ -4054,7 +4063,7 @@ class RollTerminalQtWindowHelperTests(QtWidgetTestCase):
                     patch("roll_terminal_qt.kline_analysis_window.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes),
                     patch("roll_terminal_qt.kline_analysis_window.QMessageBox.warning", return_value=QMessageBox.StandardButton.Ok),
                 ):
-                    window._enable_selected_rr_trade()
+                    window._confirm_rr_trade(plan, window._runtime, Decimal("63500"), email_enabled=False)
                     self.assertIn("已排队", window._status.text())
                     window._enable_selected_rr_trade()
 
@@ -4460,6 +4469,24 @@ class RollTerminalQtWindowHelperTests(QtWidgetTestCase):
                 self.assertTrue(window._rr_enable_trade_btn.isEnabled())
                 store.publish_current_orders(profile_name="moni", environment="demo", orders=[], started_revision=0)
                 self.assertEqual(len(drawer._snapshot.orders), 1)
+
+                trigger_plan = replace(plan, entry_execution_mode="trigger", trigger_limit_price=plan.entry_price)
+                trigger_entry = replace(
+                    entry, plan=trigger_plan,
+                    entry_order=replace(entry.entry_order, channel="algo", order_id="ack-trigger"),
+                )
+                runtime = SimpleNamespace(trade_mode="cross", environment="demo")
+                with (
+                    patch("roll_terminal_qt.kline_analysis_window.get_shared_order_store", return_value=store),
+                    patch.object(store, "request_refresh") as refresh,
+                    patch.object(store, "confirm_submitted_order") as confirm,
+                    patch.object(store, "publish_order_updates") as publish,
+                ):
+                    window._handle_rr_activation_success(trigger_entry, runtime, time.perf_counter())
+                    refresh.assert_called_once_with(runtime=runtime, profile_name="moni", include_history=False)
+                    confirm.assert_not_called()
+                    publish.assert_not_called()
+                self.assertIn("计划委托回执 ack-trigger", window._rr_action_status.text())
             finally:
                 self.__class__.dispose_widget(window)
 
@@ -4957,7 +4984,7 @@ class RollTerminalQtWindowHelperTests(QtWidgetTestCase):
                 window._rr_table.setCurrentCell(0, 0)
                 self.assertEqual(window._rr_entry_edit.text(), "65492.4")
                 self.assertEqual(window._rr_stop_edit.text(), "61890.4")
-                self.assertEqual(window._rr_preview.text(), "自动止盈：72696.5")
+                self.assertIn("自动止盈：72696.5", window._rr_preview.text())
             finally:
                 self.__class__.dispose_widget(window)
 
@@ -5121,7 +5148,7 @@ class RollTerminalQtWindowHelperTests(QtWidgetTestCase):
             finally:
                 self.__class__.dispose_widget(window)
 
-    def test_rr_card_execution_mode_is_saved_and_reflected_in_trade_form(self) -> None:
+    def test_rr_card_migrates_saved_draft_to_automatic_entry_mode(self) -> None:
         rr_payload = {
             "rr_id": "rr-mode-roundtrip", "side": "long", "bar_entry": 1,
             "price_entry": "60000", "price_stop": "59000", "price_tp": "62000",
@@ -5141,15 +5168,15 @@ class RollTerminalQtWindowHelperTests(QtWidgetTestCase):
                 window._rr_workspace_mode_combo.setCurrentIndex(window._rr_workspace_mode_combo.findData("area"))
                 window._populate_rr_table(selected_index=0)
                 self.assertEqual(window._rr_workspace_mode_combo.currentData(), "area")
-                edited = {**rr_payload, "entry_execution_mode": "chase_best_quote"}
+                edited = {**rr_payload, "trigger_limit_price": "60010"}
                 dialog = MagicMock()
                 dialog.exec.return_value = 1
                 dialog.result_payload.return_value = edited
                 with patch("roll_terminal_qt.kline_analysis_window.RRCardDialog", return_value=dialog):
                     window._open_rr_card_for_selected()
                 saved = window._workspace_entry()["rr"][0]
-                self.assertEqual(saved["entry_execution_mode"], "chase_best_quote")
-                self.assertEqual(window._rr_execution_mode_combo.currentData(), "chase_best_quote")
+                self.assertEqual(saved["entry_execution_mode"], "auto")
+                self.assertNotIn("trigger_limit_price", saved)
             finally:
                 self.__class__.dispose_widget(window)
 
@@ -5293,7 +5320,7 @@ class RollTerminalQtWindowHelperTests(QtWidgetTestCase):
         try:
             label_texts = {label.text() for label in dialog.findChildren(QLabel)}
             self.assertNotIn("账户规模", label_texts)
-            self.assertIn("最优盘口限价（单次）", [
+            self.assertEqual(["按最新价自动选择"], [
                 dialog._entry_execution_mode_combo.itemText(index)
                 for index in range(dialog._entry_execution_mode_combo.count())
             ])
@@ -5304,14 +5331,11 @@ class RollTerminalQtWindowHelperTests(QtWidgetTestCase):
             )
             self.assertIn("保本", dialog._management_hint.text())
             self.assertIn("整数 R", dialog._management_hint.text())
-            dialog._entry_execution_mode_combo.setCurrentIndex(
-                dialog._entry_execution_mode_combo.findData("chase_best_quote")
-            )
             dialog.accept()
             payload = dialog.result_payload()
             self.assertIsInstance(payload, dict)
             self.assertNotIn("account_size", payload)
-            self.assertEqual(payload["entry_execution_mode"], "chase_best_quote")
+            self.assertEqual(payload["entry_execution_mode"], "auto")
         finally:
             self.__class__.dispose_widget(dialog)
 

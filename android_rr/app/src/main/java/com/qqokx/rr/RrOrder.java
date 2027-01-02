@@ -43,32 +43,45 @@ final class RrOrder {
         return size;
     }
 
+    static String entryType(String side, BigDecimal entry, BigDecimal last) {
+        int relation = entry.compareTo(last);
+        if (relation == 0) throw new IllegalArgumentException("设定价与最新价相同，请调整一个最小价位后重新预览");
+        if ("buy".equals(side)) return relation > 0 ? "trigger" : "limit";
+        if ("sell".equals(side)) return relation < 0 ? "trigger" : "limit";
+        throw new IllegalArgumentException("RR 委托方向无效");
+    }
+
+    static String submitPath(String type) {
+        if ("trigger".equals(type)) return "/api/v5/trade/order-algo";
+        if ("limit".equals(type)) return "/api/v5/trade/order";
+        throw new IllegalArgumentException("RR 委托类型无效");
+    }
+
     static JSONObject payload(JSONObject preview, String clientId) throws JSONException {
+        String type=preview.getString("ordType");
         JSONObject order = new JSONObject();
         for (String key : new String[]{"instId","tdMode","posSide","side","sz"}) order.put(key, preview.getString(key));
         JSONObject exits = new JSONObject();
         exits.put("slTriggerPx", preview.getString("slTriggerPx"));
         exits.put("slTriggerPxType", "last");
         exits.put("slOrdPx", "-1");
-        String tp=optional(preview,"tpTriggerPx"),type=optional(preview,"ordType");
+        String tp=preview.getString("tpTriggerPx");
         if (!tp.isEmpty()) {
             exits.put("tpTriggerPx", preview.getString("tpTriggerPx"));
             exits.put("tpTriggerPxType", "last");
             exits.put("tpOrdPx", "-1");
         }
+        exits.put("attachAlgoClOrdId", "SL" + clientId);
         if ("trigger".equals(type)) {
             order.put("ordType", "trigger").put("algoClOrdId", clientId)
-                .put("triggerPx", preview.getString("triggerPx")).put("triggerPxType", "last")
-                .put("orderPx", preview.getString("orderPx"));
-            if (!"-1".equals(preview.getString("orderPx"))) order.put("advanceOrdType", "fok");
-            return order.put("attachAlgoOrds", new JSONArray().put(exits));
+                .put("triggerPx", preview.getString("entryPx")).put("triggerPxType", "last")
+                .put("orderPx", "-1");
+        } else if ("limit".equals(type)) {
+            order.put("ordType", "limit").put("clOrdId", clientId).put("px", preview.getString("entryPx"));
+        } else {
+            throw new IllegalArgumentException("RR 委托类型无效");
         }
-        order.put("px", preview.getString("px"));
-        return order.put("ordType", "limit").put("clOrdId", clientId).put("attachAlgoOrds", new JSONArray().put(exits));
-    }
-
-    private static String optional(JSONObject object,String key) {
-        try { return object.getString(key); } catch (JSONException ignored) { return ""; }
+        return order.put("attachAlgoOrds", new JSONArray().put(exits));
     }
 
     private RrOrder() {}

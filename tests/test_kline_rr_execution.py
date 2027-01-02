@@ -304,7 +304,7 @@ class KlineRRExecutionTest(TestCase):
         algo_id = "trigger-1"
         client.algos[algo_id] = {
             "instId": plan.inst_id, "algoId": algo_id, "algoClOrdId": "algo-client-1",
-            "state": "effective", "actualOrdId": "child-1", "side": "buy", "sz": "10",
+            "state": "effective", "ordId": "child-1", "ordIdList": ["child-1"], "side": "buy", "sz": "10",
         }
         entry = RRTradeLedgerEntry(
             entry_id=plan.plan_id, status="entry_working", plan=plan,

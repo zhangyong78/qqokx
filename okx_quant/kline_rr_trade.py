@@ -9,7 +9,7 @@ from okx_quant.models import Instrument
 from okx_quant.pricing import snap_to_increment
 
 Direction = Literal["long", "short"]
-EntryExecutionMode = Literal["limit", "market", "chase_best_quote", "trigger"]
+EntryExecutionMode = Literal["limit", "market", "chase_best_quote", "trigger", "trigger_market"]
 ManagementMode = Literal["fixed_tp", "trail_after_1r", "trail_after_2r", "trail_after_3r"]
 OrderChannel = Literal["order", "algo"]
 TriggerPriceType = Literal["last", "mark", "index"]
@@ -79,6 +79,10 @@ class RRTradePlan:
     notification_events: dict[str, bool] = field(default_factory=dict)
     source: str = "rr"
     api_key_fingerprint: str = ""
+
+    @property
+    def is_trigger_entry(self) -> bool:
+        return self.entry_execution_mode in {"trigger", "trigger_market"}
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -321,12 +325,12 @@ def build_rr_trade_plan(
         tick = instrument.tick_size if instrument.tick_size > 0 else Decimal("0.1")
         entry_price = snap_to_increment(entry_price, tick, "nearest")
         trigger_limit_price = snap_to_increment(trigger_limit_price, tick, "nearest")
-        if trigger_limit_price <= 0:
-            raise ValueError("trigger_limit_price must be positive")
-        if normalized_direction == "long" and entry_price - trigger_limit_price < tick:
-            raise ValueError("long trigger entry requires the post-trigger limit below the trigger price")
-        if normalized_direction == "short" and trigger_limit_price - entry_price < tick:
-            raise ValueError("short trigger entry requires the post-trigger limit above the trigger price")
+        if trigger_limit_price <= 0 or entry_price <= 0:
+            raise ValueError("trigger price and post-trigger limit must be positive")
+        if normalized_direction == "long" and stop_loss_price >= min(entry_price, trigger_limit_price):
+            raise ValueError("做多止损须低于触发价和触发后限价")
+        if normalized_direction == "short" and stop_loss_price <= max(entry_price, trigger_limit_price):
+            raise ValueError("做空止损须高于触发价和触发后限价")
         sizing_entry = max(entry_price, trigger_limit_price) if normalized_direction == "long" else min(entry_price, trigger_limit_price)
     risk_per_contract = abs(sizing_entry - stop_loss_price) * _instrument_price_delta_multiplier(instrument)
     if risk_per_contract <= 0:
@@ -420,7 +424,19 @@ def _normalize_entry_execution_mode(value: object) -> EntryExecutionMode:
         return "chase_best_quote"
     if normalized == "trigger":
         return "trigger"
+    if normalized == "trigger_market":
+        return "trigger_market"
     return "limit"
+
+
+def select_rr_entry_mode(direction: Direction, entry: Decimal, last: Decimal) -> EntryExecutionMode:
+    if not last.is_finite() or last <= 0:
+        raise ValueError("未取得有效的 OKX 最新价")
+    if entry == last:
+        raise ValueError("设定价与最新价相同。请调整一个最小价位后重新预览。")
+    buy_breakout = direction == "long" and entry > last
+    sell_breakout = direction == "short" and entry < last
+    return "trigger_market" if buy_breakout or sell_breakout else "limit"
 
 
 def _normalize_management_mode(value: object) -> ManagementMode:

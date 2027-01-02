@@ -90,10 +90,14 @@ def _candles_have_internal_gaps(candles: list[Candle], bar: str) -> bool:
 
 
 class OkxApiError(RuntimeError):
-    def __init__(self, message: str, *, code: str | None = None, status: int | None = None) -> None:
+    def __init__(
+        self, message: str, *, code: str | None = None, status: int | None = None,
+        order_code: str | None = None,
+    ) -> None:
         super().__init__(message)
         self.code = code
         self.status = status
+        self.order_code = order_code
 
 
 def _okx_order_data_reject_message(item: dict[str, Any]) -> str:
@@ -239,7 +243,9 @@ def _raise_order_error_with_request(exc: OkxApiError, order: dict[str, Any]) -> 
     if "请求=" in msg:
         raise exc
     req = _okx_trade_order_request_log_fragment(order)
-    raise OkxApiError(f"{msg} | 请求={req}", code=exc.code, status=exc.status) from exc
+    raise OkxApiError(
+        f"{msg} | 请求={req}", code=exc.code, status=exc.status, order_code=exc.order_code,
+    ) from exc
 
 
 @dataclass
@@ -1983,6 +1989,18 @@ class OkxRestClient:
             return ticker.index
         raise ValueError(f"Unsupported trigger price type: {price_type}")
 
+    def get_trade_last_price(self, inst_id: str, *, environment: str) -> Decimal:
+        payload = self._request(
+            "GET", "/api/v5/market/ticker", params={"instId": inst_id},
+            simulated=environment == "demo", timeout_seconds=5.0,
+        )
+        rows = payload.get("data") or []
+        row = rows[0] if len(rows) == 1 else {}
+        last = _first_decimal(row.get("last"))
+        if row.get("instId") != inst_id or last is None or not last.is_finite() or last <= 0:
+            raise OkxApiError(f"{inst_id} 未取得有效的 OKX 最新成交价")
+        return last
+
     def get_positions(
         self,
         credentials: Credentials,
@@ -3503,8 +3521,9 @@ class OkxRestClient:
         stop_loss_algo_cl_ord_id: str | None = None,
         include_attached_protection: bool = True,
         trigger_price: Decimal | None = None,
+        market_on_trigger: bool = False,
     ) -> OkxOrderResult:
-        """POST /api/v5/trade/order-algo — ordType=trigger: when triggerPx is touched, place a limit at orderPx (entry)."""
+        """Place an OKX trigger order with a market or limit child order."""
         algo_cl_ord_id = algo_cl_ord_id or new_custom_order_id("trg")
         if include_attached_protection:
             stop_loss_algo_cl_ord_id = stop_loss_algo_cl_ord_id or new_custom_order_id("att")
@@ -3517,12 +3536,12 @@ class OkxRestClient:
             raise OkxApiError(f"{plan.inst_id} 缺少有效 tick，无法计算触发价与限价关系")
 
         entry = snap_to_increment(plan.entry_reference, tick, "nearest")
+        if market_on_trigger and trigger_price is None:
+            raise ValueError("触发市价单需要明确的触发价")
         if trigger_price is not None:
             trigger_px = snap_to_increment(trigger_price, tick, "nearest")
-            if plan.side == "buy" and trigger_px <= entry:
-                raise OkxApiError("做多计划委托的触发价必须高于触发后委托价")
-            if plan.side == "sell" and trigger_px >= entry:
-                raise OkxApiError("做空计划委托的触发价必须低于触发后委托价")
+            if trigger_px <= 0 or entry <= 0:
+                raise OkxApiError("计划委托触发价及限价必须大于零")
         elif plan.side == "buy":
             # OKX: buy stop — triggerPx must be strictly above orderPx (limit entry).
             trigger_px = snap_to_increment(entry + tick, tick, "up")
@@ -3545,10 +3564,11 @@ class OkxRestClient:
             "sz": _format_exchange_contract_sz(instrument, plan.size),
             "triggerPx": format_decimal(trigger_px),
             "triggerPxType": config.tp_sl_trigger_type,
-            "orderPx": format_decimal(entry),
-            "advanceOrdType": "fok",
+            "orderPx": "-1" if market_on_trigger else format_decimal(entry),
             "tag": OKX_BROKER_TAG,
         }
+        if not market_on_trigger:
+            order["advanceOrdType"] = "fok"
         if include_attached_protection:
             order["attachAlgoOrds"] = [
                 _build_attached_algo_order(
@@ -4238,11 +4258,20 @@ class OkxRestClient:
             message = str(payload.get("msg") or "").strip() or f"OKX API 错误 code={payload.get('code')}"
             data = payload.get("data")
             first = data[0] if isinstance(data, list) and data and isinstance(data[0], dict) else None
+            order_code = None
             if isinstance(first, dict):
                 detail = _okx_order_data_reject_message(first)
                 if detail and detail not in message:
                     message = f"{message} | {detail}"
-            raise OkxApiError(message, code=payload.get("code"))
+                if (str(payload.get("code")) == "1" and method.upper() == "POST"
+                        and relay_path in {"/api/v5/trade/order", "/api/v5/trade/order-algo"}
+                        and isinstance(body, dict) and len(data) == 1
+                        and not (first.get("ordId") or first.get("algoId"))):
+                    request_id = body.get("algoClOrdId") or body.get("clOrdId")
+                    response_id = first.get("algoClOrdId") or first.get("clOrdId")
+                    if not response_id or response_id == request_id:
+                        order_code = str(first.get("sCode") or "") or None
+            raise OkxApiError(message, code=payload.get("code"), order_code=order_code)
         return payload
 
 

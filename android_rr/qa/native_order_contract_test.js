@@ -22,15 +22,17 @@ test('production order helper signs OKX prehash and builds fixed last-trigger ex
   assert.match(order, /timestamp\s*\+\s*method\s*\+\s*path\s*\+\s*body/);
   assert.match(order, /HmacSHA256/);
   assert.match(order, /"triggerPxType",\s*"last"/);
-  assert.match(order, /"orderPx",\s*preview\.getString\("orderPx"\)/);
+  assert.match(order, /"orderPx",\s*"-1"/);
   assert.match(order, /"last"/);
   assert.match(order, /"-1"/);
-  assert.match(order, /"ordType",\s*"limit"/);
   assert.match(order, /"ordType",\s*"trigger"/);
-  assert.match(order, /"advanceOrdType",\s*"fok"/);
+  assert.doesNotMatch(order, /"advanceOrdType"/);
   assert.match(client, /triggerCancelDraft/);
   assert.match(client, /previewTriggerCancel/);
   assert.match(client, /triggerOrderStatus/);
+  const send=client.slice(client.indexOf('private void send(JSONObject plan'),client.indexOf('private JSONObject query(JSONObject args'));
+  assert.match(send, /RrOrder\.entryType\(/);
+  assert.match(send, /request\("POST",RrOrder\.submitPath\(type\),payload,current\)/);
 });
 
 test('risk sizing uses decimal lot math and instrument limits', () => {

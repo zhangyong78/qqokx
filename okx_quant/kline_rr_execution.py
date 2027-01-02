@@ -25,7 +25,11 @@ _WORKING_STATES = {"live", "partially_filled"}
 _CANCELLED_STATES = {"canceled", "mmp_canceled"}
 _MINUTE_MS = 60_000
 _HOUR_MS = 60 * _MINUTE_MS
-_DEFINITE_SUBMIT_REJECTIONS = {"50120", "51000", "51008"}
+_DEFINITE_SUBMIT_REJECTIONS = {
+    "50120", "51000", "51004", "51006", "51008", "51044",
+    "51046", "51047", "51048", "51049", "51050", "51051", "51052", "51053",
+    "51121", "51131",
+}
 
 
 class RRSubmissionRejected(RuntimeError):
@@ -100,6 +104,13 @@ def _parse_optional_decimal(value: object) -> Decimal | None:
         return None
 
 
+def _trigger_child_order_id(algo: dict[str, Any]) -> str:
+    order_ids = algo.get("ordIdList")
+    candidates = order_ids if isinstance(order_ids, list) else []
+    ids = {str(value).strip() for value in (*candidates, algo.get("ordId"), algo.get("actualOrdId")) if value}
+    return next(iter(ids)) if len(ids) == 1 else ""
+
+
 def _position_matches_direction(position: Any, direction: str) -> bool:
     size = _parse_optional_decimal(getattr(position, "position", None))
     if size is None or size == 0:
@@ -172,16 +183,26 @@ class RRTradeExecutionService:
                     if intent.get("plan") != _plan_fingerprint(plan):
                         raise RuntimeError("RR待核实提交的冻结计划参数已变化；禁止用新参数接管原委托")
                     raw = recovered.raw if isinstance(recovered.raw, dict) else {}
-                    expected_id_key = "algoId" if plan.entry_execution_mode == "trigger" else "ordId"
-                    expected_client_key = "algoClOrdId" if plan.entry_execution_mode == "trigger" else "clOrdId"
+                    expected_client_key = "algoClOrdId" if plan.is_trigger_entry else "clOrdId"
                     if (str(raw.get("instId") or "").upper() != plan.inst_id.upper()
                             or str(raw.get(expected_client_key) or "") != client_id
-                            or str(recovered.ord_id or "") != str(intent.get("order_id", recovered.ord_id) or "")):
+                            or not recovered.ord_id
+                            or (intent.get("order_id") and recovered.ord_id != intent["order_id"])):
                         raise RuntimeError("原client ID回查返回订单身份不匹配；禁止重复提交")
                     return self._entry_from_order_status(plan=plan, status=recovered, client_id=client_id)
         if intent is None:
             entry_price = self._entry_price(client=client, plan=plan)
             order_plan = self._order_plan(plan=plan, entry_price=entry_price, config=config)
+            trigger_limit = plan.trigger_limit_price if plan.entry_execution_mode == "trigger" else None
+            if plan.entry_execution_mode == "trigger" and trigger_limit is None:
+                raise ValueError("计划委托缺少触发后限价，请重新保存 RR 参数。")
+            if plan.entry_execution_mode in {"limit", "trigger", "trigger_market"}:
+                limit = trigger_limit if trigger_limit is not None else entry_price
+                low, high = min(entry_price, limit), max(entry_price, limit)
+                stop, target = plan.stop_loss_price, plan.take_profit_price
+                valid = stop < low and target > high if plan.direction == "long" else target < low and stop > high
+                if not valid:
+                    raise ValueError("止盈或止损与开仓价格的方向不符，请核对入场价、触发后限价和止盈止损。")
             with _RR_INTENT_LOCK:
                 intents = _load_submission_intents(self._intent_path)
                 if plan.plan_id in intents:
@@ -195,10 +216,12 @@ class RRTradeExecutionService:
             result = self._submit_entry(client=client, credentials=credentials, config=config,
                                         plan=plan, order_plan=order_plan, client_id=client_id)
         except OkxApiError as exc:
-            if str(exc.code or "") in _DEFINITE_SUBMIT_REJECTIONS:
+            rejection_code = str(exc.order_code or exc.code or "")
+            if rejection_code in _DEFINITE_SUBMIT_REJECTIONS:
                 clear_rr_submission_intent(plan.plan_id, self._intent_path)
-                raise RRSubmissionRejected(f"RR_SUBMISSION_REJECTED: OKX明确拒绝(code={exc.code}, http={exc.status})：{exc}") from exc
-            raise RRSubmissionUnknown(f"RR_SUBMISSION_UNKNOWN: 提交响应不确定(code={exc.code}, http={exc.status})；保留原client ID，不重复提交") from exc
+                raise RRSubmissionRejected(f"RR_SUBMISSION_REJECTED: OKX明确拒绝(code={rejection_code})：{exc}") from exc
+            detail = str(exc).split(" | 请求=", 1)[0]
+            raise RRSubmissionUnknown(f"RR_SUBMISSION_UNKNOWN: 提交响应不确定(code={exc.code}, http={exc.status})；{detail}；保留原client ID，不重复提交") from exc
         except Exception as exc:
             raise RRSubmissionUnknown(f"RR_SUBMISSION_UNKNOWN: 提交请求异常，保留原client ID并禁止重复提交：{exc}") from exc
         order_id = str(getattr(result, "ord_id", "") or "").strip()
@@ -210,7 +233,7 @@ class RRTradeExecutionService:
                 intents[plan.plan_id].update(status="accepted", order_id=order_id)
                 _save_submission_intents(intents, self._intent_path)
         return self._entry_from_order_status(plan=plan, status=None, client_id=client_id,
-                                             order_id=order_id, price=entry_price,
+                                             order_id=order_id, price=plan.trigger_limit_price or entry_price,
                                              returned_client_id=str(getattr(result, "cl_ord_id", "") or client_id))
 
     def _entry_from_order_status(self, *, plan: RRTradePlan, status: Any | None, client_id: str,
@@ -222,7 +245,7 @@ class RRTradeExecutionService:
             returned_client_id = str(status.client_order_id or client_id)
         size = plan.sizing.contract_size
         now = _utc_now()
-        channel = "algo" if plan.entry_execution_mode == "trigger" else "order"
+        channel = "algo" if plan.is_trigger_entry else "order"
         return RRTradeLedgerEntry(
             entry_id=plan.plan_id,
             status="entry_working",
@@ -347,7 +370,8 @@ class RRTradeExecutionService:
                 credentials, environment=entry.plan.environment, inst_id=entry.plan.inst_id,
                 algo_id=order.order_id, algo_cl_ord_id=order.client_id or None,
             )
-            if not isinstance(algo, dict):
+            if (not isinstance(algo, dict) or algo.get("instId") != entry.plan.inst_id
+                    or algo.get("algoId") != order.order_id or algo.get("algoClOrdId") != order.client_id):
                 return self._with_event(entry, status="manual_review", kind="cancel_unconfirmed", message="触发委托回查不到；保留ledger并停止撤单重试")
             if str(algo.get("state") or "").lower() == "live":
                 client.cancel_algo_order(
@@ -363,7 +387,7 @@ class RRTradeExecutionService:
                 return self._with_event(entry, status="cancelled", kind="entry_cancelled", message="OKX已确认触发委托撤销", filled_size=Decimal("0"), remaining_size=entry.remaining_size, entry_order=replace(order, state="canceled"))
             if str(algo.get("state") or "").lower() not in {"effective", "partially_effective"}:
                 return self._with_event(entry, status="manual_review", kind="cancel_state_unknown", message=f"触发委托状态无法安全撤销：{algo.get('state') or '-'}")
-            actual_order_id = str(algo.get("actualOrdId") or "").strip()
+            actual_order_id = _trigger_child_order_id(algo)
             if not actual_order_id:
                 return self._with_event(entry, status="manual_review", kind="cancel_child_missing", message="触发已生效但找不到子委托ID；请在OKX核验")
             entry = replace(entry, entry_order=RRTradeOrderLink(role="entry", channel="order", order_id=actual_order_id, client_id=str(algo.get("clOrdId") or ""), state="live", size=order.size, price=order.price))
@@ -502,11 +526,12 @@ class RRTradeExecutionService:
                 entry_order=refreshed_order,
             )
         if state not in _WORKING_STATES:
+            fail_code = (exchange_status.raw or {}).get("failCode") if isinstance(exchange_status.raw, dict) else None
             return self._with_event(
                 entry,
                 status="manual_review",
                 kind="entry_state_unknown",
-                message=f"RR entry has unexpected exchange state: {state or '-'}",
+                message=f"RR 委托状态：{state or '-'}" + (f"（OKX {fail_code}）" if fail_code else ""),
                 filled_size=filled_size,
                 remaining_size=remaining_size,
                 entry_order=refreshed_order,
@@ -587,36 +612,30 @@ class RRTradeExecutionService:
 
     def _lookup_entry_status(self, *, client: Any, credentials: Any, config: Any, plan: RRTradePlan,
                              order_id: str, client_id: str) -> OkxOrderStatus:
-        if plan.entry_execution_mode != "trigger":
+        if not plan.is_trigger_entry:
             return client.get_order(credentials, config, inst_id=plan.inst_id, cl_ord_id=client_id)
         status, _ = self._lookup_trigger_status(
             client=client, credentials=credentials, config=config, plan=plan,
-            order_id=order_id, client_id=client_id,
+            order_id=order_id, client_id=client_id, resolve_child=False,
         )
-        if order_id and status.ord_id != order_id:
-            status = replace(
-                status,
-                ord_id=order_id,
-                raw={**(status.raw if isinstance(status.raw, dict) else {}),
-                     "instId": plan.inst_id, "algoId": order_id, "algoClOrdId": client_id},
-            )
         return status
 
     def _lookup_trigger_status(self, *, client: Any, credentials: Any, config: Any, plan: RRTradePlan,
-                               order_id: str, client_id: str) -> tuple[OkxOrderStatus, RRTradeOrderLink | None]:
+                               order_id: str, client_id: str,
+                               resolve_child: bool = True) -> tuple[OkxOrderStatus, RRTradeOrderLink | None]:
         algo = client.get_order_algo(
             credentials, environment=plan.environment, inst_id=plan.inst_id,
             algo_id=order_id or None, algo_cl_ord_id=client_id or None,
         )
         if not isinstance(algo, dict):
-            raise OkxApiError("51603: RR触发委托回查暂未找到，保留原意图")
+            raise OkxApiError("RR触发委托回查暂未找到，保留原意图", code="51603")
         if (str(algo.get("instId") or "").upper() != plan.inst_id.upper()
                 or str(algo.get("algoClOrdId") or "") != client_id
                 or (order_id and str(algo.get("algoId") or "") != order_id)):
             raise RuntimeError("RR触发委托身份与冻结计划不匹配")
         state = str(algo.get("state") or "").strip().lower()
-        actual_id = str(algo.get("actualOrdId") or "").strip()
-        if state in {"effective", "partially_effective"}:
+        if resolve_child and state in {"effective", "partially_effective"}:
+            actual_id = _trigger_child_order_id(algo)
             if not actual_id:
                 raise RuntimeError("RR触发委托已触发但OKX未返回子委托ID")
             child = client.get_order(credentials, config, inst_id=plan.inst_id, ord_id=actual_id)
@@ -631,16 +650,18 @@ class RRTradeExecutionService:
             )
             return child, child_link
         mapped_state = "canceled" if state in _CANCELLED_STATES else state
-        if state not in _WORKING_STATES and state not in _CANCELLED_STATES:
+        if state not in _WORKING_STATES | _CANCELLED_STATES | {"effective", "partially_effective", "order_failed"}:
             raise RuntimeError(f"RR触发委托处于未支持状态：{state or '-'}")
         size = _parse_optional_decimal(algo.get("sz")) or plan.sizing.contract_size
-        filled = _parse_optional_decimal(algo.get("actualSz")) or Decimal("0")
-        price = _parse_optional_decimal(algo.get("orderPx")) or plan.trigger_limit_price or plan.entry_price
+        price = plan.trigger_limit_price or plan.entry_price
+        reported_price = _parse_optional_decimal(algo.get("ordPx") or algo.get("orderPx"))
+        if reported_price is not None and reported_price > 0:
+            price = reported_price
         return OkxOrderStatus(
             ord_id=str(algo.get("algoId") or order_id), state=mapped_state,
             side=str(algo.get("side") or "") or None, ord_type="trigger", price=price,
             avg_price=_parse_optional_decimal(algo.get("actualPx")), size=size,
-            filled_size=filled,
+            filled_size=Decimal("0"),
             raw={**algo, "ordId": str(algo.get("algoId") or order_id), "clOrdId": str(algo.get("algoClOrdId") or client_id)},
         ), None
 
@@ -663,13 +684,15 @@ class RRTradeExecutionService:
         )
 
     def _submit_entry(self, *, client: Any, credentials: Any, config: Any, plan: RRTradePlan, order_plan: OrderPlan, client_id: str) -> Any:
-        if plan.entry_execution_mode == "trigger":
+        if plan.is_trigger_entry:
+            market_kwargs = {"market_on_trigger": True} if plan.entry_execution_mode == "trigger_market" else {}
             return client.place_trigger_limit_algo_order(
                 credentials, config, order_plan,
                 algo_cl_ord_id=client_id,
                 stop_loss_algo_cl_ord_id=self._client_id(plan.plan_id, "stop_loss", revision=0),
                 include_attached_protection=True,
                 trigger_price=plan.entry_price,
+                **market_kwargs,
             )
         submit = client.place_market_order if plan.entry_execution_mode == "market" else client.place_limit_order
         return submit(

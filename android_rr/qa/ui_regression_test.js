@@ -123,8 +123,9 @@ test('chart display settings show current position cost line when the position p
   assert.match(terminal, /displayInputs=\{average:'showAverageCandles',averageLine:'showAverageKlineLine',reverse:'showReverseCandles',ema:'showEmaLines',ema15ma50:'showEma15Ma50',xzzb:'showXzzb',xzzbMa:'showXzzbMa',structure:'showStructure',structureLevels:'showStructureLevels'\}/);
   assert.match(html,/id="showAverageKlineLine" type="checkbox">平均K线线/);
   assert.match(chart,/data-average-kline-line/);
-  assert.match(terminal,/rrOrderType/);
-  assert.match(terminal,/ordType:triggerMode\?'trigger':'limit'/);
+  assert.doesNotMatch(html,/id="rrOrderType"/);
+  assert.match(terminal,/entryPx:plan\.entry\.toFixed/);
+  assert.match(terminal,/const trigger=result\.ordType==='trigger'/);
   assert.match(html,/id="showAverageCandles" type="checkbox">平均K线/);
   assert.match(html,/id="showXzzbMa" type="checkbox">XZZB均线/);
   assert.match(html,/id="showStructureLevels" type="checkbox">结构前高\/前低/);

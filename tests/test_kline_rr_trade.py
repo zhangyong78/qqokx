@@ -11,6 +11,7 @@ from okx_quant.kline_rr_trade import (
     RRTradeLedgerEntry,
     RRTradeOrderLink,
     build_rr_trade_plan,
+    select_rr_entry_mode,
 )
 from okx_quant.models import Instrument
 from okx_quant.persistence import (
@@ -38,6 +39,15 @@ def _sample_swap_instrument() -> Instrument:
 
 
 class KlineRRTradeTest(TestCase):
+    def test_entry_mode_depends_on_side_and_latest_price(self) -> None:
+        below, last, above = Decimal("59000"), Decimal("60000"), Decimal("61000")
+        self.assertEqual(select_rr_entry_mode("long", below, last), "limit")
+        self.assertEqual(select_rr_entry_mode("long", above, last), "trigger_market")
+        self.assertEqual(select_rr_entry_mode("short", above, last), "limit")
+        self.assertEqual(select_rr_entry_mode("short", below, last), "trigger_market")
+        with self.assertRaisesRegex(ValueError, "与最新价相同"):
+            select_rr_entry_mode("long", last, last)
+
     def test_build_rr_trade_plan_computes_linear_swap_size_from_risk(self) -> None:
         plan = build_rr_trade_plan(
             plan_id="rr-1",
@@ -107,27 +117,30 @@ class KlineRRTradeTest(TestCase):
             plan_id="rr-trigger-size", profile_name="moni", environment="demo",
             instrument=_sample_swap_instrument(), direction="long", entry_execution_mode="trigger",
             management_mode="fixed_tp", trigger_price_type="last", risk_amount=Decimal("100"),
-            entry_price=Decimal("60000"), trigger_limit_price=Decimal("59900"),
+            entry_price=Decimal("60000"), trigger_limit_price=Decimal("60100"),
             stop_loss_price=Decimal("59000"), direct_take_profit_r=Decimal("2"),
             round_trip_fee_rate=Decimal("0"),
         )
-        self.assertEqual(plan.trigger_limit_price, Decimal("59900"))
-        self.assertEqual(plan.sizing.contract_size, Decimal("10"))
+        self.assertEqual(plan.trigger_limit_price, Decimal("60100"))
+        self.assertEqual(plan.sizing.contract_size, Decimal("9"))
         self.assertLessEqual(plan.sizing.actual_risk_amount, Decimal("100"))
 
-    def test_trigger_plan_rejects_invalid_okx_trigger_limit_relation_for_both_sides(self) -> None:
+    def test_trigger_plan_can_use_same_price_but_stop_must_protect_both_prices(self) -> None:
         base = dict(
             plan_id="rr-trigger-invalid", profile_name="moni", environment="demo",
             instrument=_sample_swap_instrument(), entry_execution_mode="trigger",
             management_mode="fixed_tp", trigger_price_type="last", risk_amount=Decimal("100"),
             direct_take_profit_r=Decimal("2"), round_trip_fee_rate=Decimal("0"),
         )
-        with self.assertRaisesRegex(ValueError, "below the trigger"):
+        equal = build_rr_trade_plan(**base, direction="long", entry_price=Decimal("60000"),
+            trigger_limit_price=Decimal("60000"), stop_loss_price=Decimal("59000"))
+        self.assertEqual(equal.sizing.contract_size, Decimal("10"))
+        with self.assertRaisesRegex(ValueError, "止损须低于"):
             build_rr_trade_plan(**base, direction="long", entry_price=Decimal("60000"),
-                trigger_limit_price=Decimal("60000"), stop_loss_price=Decimal("59000"))
-        with self.assertRaisesRegex(ValueError, "above the trigger"):
+                trigger_limit_price=Decimal("58900"), stop_loss_price=Decimal("59000"))
+        with self.assertRaisesRegex(ValueError, "止损须高于"):
             build_rr_trade_plan(**base, direction="short", entry_price=Decimal("60000"),
-                trigger_limit_price=Decimal("60000"), stop_loss_price=Decimal("61000"))
+                trigger_limit_price=Decimal("61100"), stop_loss_price=Decimal("61000"))
 
     def test_build_rr_trade_plan_supports_three_r_break_even_trigger(self) -> None:
         plan = build_rr_trade_plan(

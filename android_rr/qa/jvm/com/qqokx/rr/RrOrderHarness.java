@@ -13,7 +13,8 @@ public final class RrOrderHarness {
         signatureMatchesOkxHmac();
         sizingRespectsRiskLotAndLimits();
         amendmentCannotWidenTotalStopRisk();
-        payloadContainsLimitAndAttachedLastExitOrders();
+        triggerPayloadCarriesItsProtectionReference();
+        classifiesLimitAndBreakoutForBothSides();
         System.out.println("PASS: RrOrder production JVM helper checks");
     }
     private static void signatureMatchesOkxHmac() throws Exception {
@@ -34,18 +35,37 @@ public final class RrOrderHarness {
         expectIllegal(() -> RrOrder.contracts(new BigDecimal("1000"),BigDecimal.ONE,BigDecimal.ONE,
                 BigDecimal.ONE,BigDecimal.ONE,BigDecimal.ONE,new BigDecimal("10")));
     }
-    private static void payloadContainsLimitAndAttachedLastExitOrders() throws Exception {
+    private static void triggerPayloadCarriesItsProtectionReference() throws Exception {
+        String clientId="RR0123456789012345678901234567";
         JSONObject preview=new JSONObject().put("instId","BTC-USDT-SWAP").put("tdMode","cross")
-                .put("posSide","long").put("side","buy").put("px","60000")
-                .put("sz","0.1").put("slTriggerPx","59000").put("tpTriggerPx","62000");
-        JSONObject payload=RrOrder.payload(preview,"RRfixture");
-        check("limit".equals(payload.getString("ordType")),"not limit");
-        check("RRfixture".equals(payload.getString("clOrdId")),"clOrdId missing");
+                .put("posSide","net").put("side","buy").put("ordType","trigger")
+                .put("entryPx","60000")
+                .put("sz","0.01").put("slTriggerPx","59000").put("tpTriggerPx","62000");
+        JSONObject payload=RrOrder.payload(preview,clientId);
+        check(clientId.equals(payload.getString("algoClOrdId")),"trigger ID mismatch");
+        check("-1".equals(payload.getString("orderPx")),"market child order missing");
+        check("60000".equals(payload.getString("triggerPx")),"trigger price mismatch");
         JSONArray exits=payload.getJSONArray("attachAlgoOrds");
         check(exits.length()==1,"expected one attached algo group");
         JSONObject exit=exits.getJSONObject(0);
+        check(("SL"+clientId).equals(exit.getString("attachAlgoClOrdId")),"protection ID mismatch");
         check("last".equals(exit.getString("slTriggerPxType"))&&"-1".equals(exit.getString("slOrdPx")),"SL payload mismatch");
         check("last".equals(exit.getString("tpTriggerPxType"))&&"-1".equals(exit.getString("tpOrdPx")),"TP payload mismatch");
+    }
+    private static void classifiesLimitAndBreakoutForBothSides() throws Exception {
+        BigDecimal below=new BigDecimal("59000"),last=new BigDecimal("60000"),above=new BigDecimal("61000");
+        check("limit".equals(RrOrder.entryType("buy",below,last)),"buy below last must be limit");
+        check("trigger".equals(RrOrder.entryType("buy",above,last)),"buy above last must trigger");
+        check("limit".equals(RrOrder.entryType("sell",above,last)),"sell above last must be limit");
+        check("trigger".equals(RrOrder.entryType("sell",below,last)),"sell below last must trigger");
+        expectIllegal(() -> RrOrder.entryType("buy",last,last));
+        check("/api/v5/trade/order-algo".equals(RrOrder.submitPath("trigger")),"wrong trigger endpoint");
+        check("/api/v5/trade/order".equals(RrOrder.submitPath("limit")),"wrong limit endpoint");
+        JSONObject preview=new JSONObject().put("instId","BTC-USDT-SWAP").put("tdMode","cross")
+                .put("posSide","net").put("side","sell").put("ordType","limit").put("entryPx","61000")
+                .put("sz","0.01").put("slTriggerPx","62000").put("tpTriggerPx","");
+        JSONObject order=RrOrder.payload(preview,"RRfixture");
+        check("61000".equals(order.getString("px"))&&"RRfixture".equals(order.getString("clOrdId")),"bad limit payload");
     }
     private static void amendmentCannotWidenTotalStopRisk() {
         BigDecimal size = new BigDecimal("1.7"), distance = new BigDecimal("13");
